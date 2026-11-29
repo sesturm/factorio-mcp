@@ -3,6 +3,7 @@
 -- clear rectangle) and describe_prototype (geometry/energy facts about items,
 -- entities and recipes). All instant methods — no tasks, no side effects.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local placement = require("scripts.placement")
 
@@ -867,7 +868,7 @@ local function describe_recipe(rec, force)
     ingredients = ingredients,
     products = products,
     energy = rec.energy,
-    category = rec.category,
+    category = table.concat(compat.recipe_categories(rec), "/"),
     enabled = (force_recipe and force_recipe.enabled) or false,
   }
 end
@@ -877,7 +878,7 @@ local function describe_item(it)
   local ok, v = pcall(function() return it.fuel_value end)
   if ok and type(v) == "number" and v > 0 then
     out.fuel_value_mj = v / 1e6
-    pcall(function() out.fuel_category = it.fuel_category end)
+    pcall(function() local cats = {}; for k in pairs(compat.fuel_categories(it)) do cats[#cats + 1] = k end; table.sort(cats); out.fuel_category = table.concat(cats, "/") end)
   end
   pcall(function() if it.place_result then out.places = it.place_result.name end end)
   return out

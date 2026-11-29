@@ -7,6 +7,7 @@
 -- single tick once in reach, so cancelling mid-plan never leaves a step
 -- half-done.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local placement = require("scripts.placement")
 local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
@@ -246,7 +247,7 @@ end
 local function unpaired_note(task)
   local notes = {}
   for _, e in ipairs(task._undergrounds or {}) do
-    if e.valid and not e.neighbours and #notes < 3 then
+    if e.valid and not compat.ug_partner(e) and #notes < 3 then
       notes[#notes + 1] = string.format("the underground at (%.1f, %.1f) is an %s", e.position.x, e.position.y,
         belts.underground_note(e))
     end

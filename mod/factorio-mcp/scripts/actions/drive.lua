@@ -3,6 +3,7 @@
 -- tick: continuous orientation control, braking near the goal, one reverse
 -- attempt when stuck. Cars can't path around lakes — honest failure instead.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 
@@ -36,7 +37,7 @@ local function fuel_car(c, car)
     pcall(function()
       local proto = prototypes.item[item.name]
       if proto.fuel_value and proto.fuel_value > 0
-        and proto.fuel_category and car.burner.fuel_categories[proto.fuel_category] then
+        and compat.burner_accepts(car.burner.fuel_categories, proto) then
         inserted = car.burner.inventory.insert({ name = item.name, count = math.min(item.count, 10) })
       end
     end)

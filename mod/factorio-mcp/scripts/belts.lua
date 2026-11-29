@@ -11,6 +11,7 @@
 -- Lanes are named from the direction of travel ("left"/"right") with the
 -- compass side they are on. Known ground only.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 
@@ -84,7 +85,7 @@ local UNIT = { [0] = { 0, -1 }, [4] = { 1, 0 }, [8] = { 0, 1 }, [12] = { -1, 0 }
 function M.underground_note(e)
   if not (e and e.valid and e.type == "underground-belt") then return nil end
   local input = e.belt_to_ground_type == "input"
-  local other = e.neighbours
+  local other = compat.ug_partner(e)
   if other then
     return string.format("%s paired with the %s at (%.1f, %.1f)", input and "entrance" or "exit",
       input and "exit" or "entrance", other.position.x, other.position.y), true
@@ -107,9 +108,10 @@ function M.underground_note(e)
         elseif tin == input then
           return string.format("%s; %s is in between (two %ss can't pair; the one nearer the %s takes it)",
             text, what, input and "entrance" or "exit", want), false
-        elseif t.neighbours then
+        elseif compat.ug_partner(t) then
+          local tp = compat.ug_partner(t)
           return string.format("%s; %s is already paired with the %s at (%.1f, %.1f), which is closer", text, what,
-            input and "entrance" or "exit", t.neighbours.position.x, t.neighbours.position.y), false
+            input and "entrance" or "exit", tp.position.x, tp.position.y), false
         end
       end
     end
@@ -120,7 +122,7 @@ end
 
 local function next_down(e)
   if e.type == "underground-belt" and e.belt_to_ground_type == "input" then
-    local n = e.neighbours
+    local n = compat.ug_partner(e)
     if n then return { n } end
   end
   return e.belt_neighbours.outputs or {}
@@ -130,7 +132,7 @@ end
 -- input of a curve); other inputs are side-loads.
 local function next_up(e)
   if e.type == "underground-belt" and e.belt_to_ground_type == "output" then
-    local n = e.neighbours
+    local n = compat.ug_partner(e)
     if n then return { n } end
   end
   local ins = e.belt_neighbours.inputs or {}
@@ -379,8 +381,10 @@ function M.measure.tick(task)
   local e = m.e
   local cap = lane_capacity(e, c.force) * 60 -- items/min per lane
   local sides = SIDES[e.direction] or { "?", "?" }
+  local held, now = lanes(e)
   local parts, total = {}, 0
   for i = 1, 2 do
+    local side = i == 1 and "left" or "right"
     local n, what = 0, {}
     for name, k in pairs(m.count[i]) do
       n = n + k
@@ -389,11 +393,22 @@ function M.measure.tick(task)
     table.sort(what)
     local per_min = n * 60 / m.secs
     total = total + per_min
-    parts[#parts + 1] = string.format("%s lane (%s side): %s%.0f/min (%d%% of %.0f)",
-      i == 1 and "left" or "right", sides[i], #what > 0 and (table.concat(what, "+") .. " ") or "empty, ",
-      per_min, cap > 0 and math.floor(100 * per_min / cap + 0.5) or 0, cap)
+    -- a lane where nothing passed is only "empty" when nothing is on it either;
+    -- a backed-up lane says what its line holds instead
+    local label, holds = "empty, ", ""
+    if #what > 0 then
+      label = table.concat(what, "+") .. " "
+    elseif now[side] > 0 then
+      local names = {}
+      for name in pairs(held[side]) do names[#names + 1] = name end
+      table.sort(names)
+      for k, name in ipairs(names) do names[k] = string.format("%s x%d", name, held[side][name]) end
+      label = "nothing passed, "
+      holds = " — its line holds " .. table.concat(names, ", ") .. (m.changed and "" or ", standing")
+    end
+    parts[#parts + 1] = string.format("%s lane (%s side): %s%.0f/min (%d%% of %.0f)%s",
+      side, sides[i], label, per_min, cap > 0 and math.floor(100 * per_min / cap + 0.5) or 0, cap, holds)
   end
-  local _, now = lanes(e)
   local state
   if not m.changed and (now.left + now.right) > 0 then
     state = "NOT MOVING — the items on it stayed put the whole time (backed up: blocked or a dead end downstream)"

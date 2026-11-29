@@ -1,6 +1,7 @@
 -- route_belt / route_pipe RPCs: resolve endpoints, scan the area, search,
 -- validate, and return build steps (usable by build_plan). Read-only.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local core = require("scripts.route.core")
 local scan = require("scripts.route.scan")
@@ -75,9 +76,10 @@ local function resolve(c, spec, role, kind)
     return { belt = e, label = e.name }
   elseif port == "fluid" then
     local e = own_entity(c, pos, nil)
-    if not (e and e.fluidbox and #e.fluidbox > 0) then error(role .. ": no fluid entity of your force at that position") end
-    for k = 1, #e.fluidbox do
-      for _, conn in ipairs(e.fluidbox.get_pipe_connections(k)) do
+    local nfb = e and compat.fluid_count(e) or 0
+    if nfb == 0 then error(role .. ": no fluid entity of your force at that position") end
+    for k = 1, nfb do
+      for _, conn in ipairs(compat.pipe_connections(e, k)) do
         if conn.connection_type ~= "underground" and conn.target_position and not conn.target then
           local tp = conn.target_position
           return { tile = { math.floor(tp.x), math.floor(tp.y) }, src = { math.floor(conn.position.x), math.floor(conn.position.y) },

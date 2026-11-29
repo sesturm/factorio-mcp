@@ -2,6 +2,7 @@
 -- anchor, walks to any running low and tops them up from the companion's own
 -- inventory. Never finishes on its own — cancel/replace ends it.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 local chat = require("scripts.chat")
@@ -32,8 +33,7 @@ local function pick_fuel(c, burner, preferred)
       local ok = pcall(function()
         local proto = prototypes.item[item.name]
         local value = proto.fuel_value or 0
-        local cat = proto.fuel_category
-        if value > 0 and cat and categories[cat] and value > best_value then
+        if value > 0 and compat.burner_accepts(categories, proto) and value > best_value then
           best, best_value = item.name, value
         end
       end)

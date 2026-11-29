@@ -111,6 +111,13 @@ for _ = 1, 3 * 60 + 2 do
 end
 check(res2 and res2.detail:find("NOT MOVING", 1, true) and res2.detail:find("0/min", 1, true),
   "measure: items that stay put are reported as backed up, 0/min")
+check(res2 and res2.detail:find("left lane (east side): nothing passed, 0/min", 1, true)
+  and res2.detail:find("holds iron-ore x3, standing", 1, true),
+  "measure: a lane that holds items but passes none names what it holds instead of saying empty")
+check(res2 and not res2.detail:find("left lane (east side): empty", 1, true),
+  "measure: a backed-up lane is never called empty")
+check(res2 and res2.detail:find("right lane (west side): empty, 0/min", 1, true),
+  "measure: a lane with nothing on it is still called empty")
 
 -- underground pairing, the P4 case: entrances at x=31.5 and 30.5 facing west,
 -- an entrance at 28.5 paired with the exit at 27.5

@@ -6,6 +6,7 @@
 -- states items MADE separately from items in POCKET, because the character
 -- can use items while the queue runs.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local events = require("scripts.events")
 local items = require("scripts.items")
 local stats = require("scripts.stats")
@@ -79,12 +80,12 @@ function M.start(task)
         .. "chests): " .. missing)
     end
     local handcraftable = false
-    pcall(function() handcraftable = c.prototype.crafting_categories[r.category] == true end)
+    pcall(function() handcraftable = compat.can_craft_category(c.prototype.crafting_categories, r) end)
     if handcraftable then
       error("can't craft " .. task.recipe .. " — not enough ingredients for its intermediates (the whole chain is "
         .. "checked); craftable now: " .. tostring(chainable))
     end
-    error("can't craft " .. task.recipe .. " — this recipe can't be crafted by hand (category " .. tostring(r.category) .. ")")
+    error("can't craft " .. task.recipe .. " — this recipe can't be crafted by hand (category " .. table.concat(compat.recipe_categories(r), "/") .. ")")
   end
 
   local note = capped and string.format(" (capped at %d per job)", MAX_COUNT) or ""
