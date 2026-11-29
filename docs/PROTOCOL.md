@@ -78,6 +78,10 @@ All results are filtered by fog of war (`scripts/vision.lua`):
 
 `say {text}`, `start_research {technology}`, `cancel_research {technology}`, `equip {gun?, ammo?, armor?}`, `exit_vehicle`, `set_train_schedule {train_id, stops}`.
 
+Robot orders (0.3.3), like a player with a deconstruction planner in map view — no reach limit, no planner item, explored ground only, own force only:
+- `order_deconstruction {targets?: [{x,y}], area?: {center, radius≤32}, allow_power_cut?, include_natural?}` marks the own building covering each target point and/or every own building in the area (at most 1000, nearest first) with `order_deconstruction`; trees and rocks only with `include_natural`. Power guard as in the hand `deconstruct` job, over the whole selection: a pole goes only if its removal cuts nothing that stays (poles that only feed marked buildings peel off); a single guarded point raises an error, otherwise guarded poles come back in `kept`. Returns `{marked, already, by_name, kept, missed, refused, unexplored, truncated, outside_count, outside, construction_robots, available_robots}` — `outside` are targets no construction area of a logistic network covers (robots won't come), the robot counts are those of the covering networks.
+- `cancel_deconstruction {targets?, area?, include_natural?}` takes the marks back. Returns `{cancelled, by_name, missed, unexplored, truncated}`.
+
 ## Jobs
 
 | Method | Params | Result |

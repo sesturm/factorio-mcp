@@ -138,6 +138,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "set_splitter": (0, 2, 24),  # introduced in mod 0.2.24
     "factory_overview": (0, 3, 2),  # introduced in mod 0.3.2
     "area_report": (0, 3, 2),  # introduced in mod 0.3.2
+    "cancel_deconstruction": (0, 3, 3),  # introduced in mod 0.3.3 (deconstruct mode="robots" checks itself)
 }
 
 
@@ -1133,18 +1134,105 @@ def register(app: MCPServer, game: Game) -> None:
             raise ToolError("\n".join(lines) + f"\nJob #{failed.job_id} ({failed.type}) failed; the steps after it were cancelled.")
         return "\n".join(lines)
 
-    @tool("Mine your force's own buildings back into your inventory (vanilla mining time): the nearest one at x,y, "
-          "or all within area_radius (max 10 tiles, 50 buildings). Power guard: a pole that is the only wire link "
-          "of its network or the only pole powering a building is refused (single) or kept and reported (area; "
-          "poles go last) unless allow_power_cut=true.")
-    async def deconstruct(x: Coord, y: Coord, area_radius: Annotated[float | None, Field(ge=1, le=10)] = None,
+    ROBOTS_MIN_MOD = (0, 3, 3)
+
+    def robot_targets(x: float, y: float, area_radius: float | None, points: list[Point] | None,
+                      include_natural: bool) -> dict[str, Any]:
+        p: dict[str, Any] = {}
+        if area_radius:
+            p["area"] = {"center": {"x": x, "y": y}, "radius": area_radius}
+            if points:
+                p["targets"] = [{"x": q.x, "y": q.y} for q in points]
+        else:
+            p["targets"] = [{"x": x, "y": y}] + [{"x": q.x, "y": q.y} for q in points or []]
+        if include_natural:
+            p["include_natural"] = True
+        return p
+
+    def need_robot_mod(what: str) -> None:
+        v = getattr(game, "mod_version", None)
+        if v is not None and v < ROBOTS_MIN_MOD:
+            raise ToolError(f"{what} needs factorio-mcp mod {fmt_version(ROBOTS_MIN_MOD)} on the game server "
+                            f"(it runs {fmt_version(v)})")
+
+    def by_name_text(by_name: Any) -> str:
+        if not isinstance(by_name, dict) or not by_name:
+            return ""
+        parts = sorted(by_name.items(), key=lambda kv: (-kv[1], kv[0]))
+        return " (" + ", ".join(f"{n} x {name}" for name, n in parts) + ")"
+
+    def capped(items: list[Any], n: int = 12) -> str:
+        return "; ".join(str(i) for i in items[:n]) + (" …" if len(items) > n else "")
+
+    @tool("Take down your force's own buildings at x,y (the one covering that point) or all within area_radius. "
+          "mode=\"hand\" (default): a job — walk there and mine them into your inventory (vanilla mining time; "
+          "area_radius max 10 tiles, 50 buildings). mode=\"robots\": instantly mark them for construction robots, "
+          "like a deconstruction planner in map view — any distance, no planner item, explored ground only "
+          "(area_radius max 32, up to 1000 targets; points adds more single points); robots carry the items to "
+          "the network's storage chests. The answer names targets outside every construction robot area and the "
+          "robots available. include_natural (robots only) marks trees and rocks too. Power guard: a pole that "
+          "is the only wire link of its network or the only pole powering a building that stays is refused "
+          "(single point) or kept and reported unless allow_power_cut=true.")
+    async def deconstruct(x: Coord, y: Coord, area_radius: Annotated[float | None, Field(ge=1, le=32)] = None,
                           allow_power_cut: Annotated[bool, Field(description="take down poles even if that cuts power")] = False,
+                          mode: Annotated[Literal["hand", "robots"], Field(description="hand = you mine them; robots = mark them for construction robots")] = "hand",
+                          points: Annotated[list[Point] | None, Field(max_length=100, description="mode=robots: more single points to mark in the same call")] = None,
+                          include_natural: Annotated[bool, Field(description="mode=robots: also mark trees and rocks")] = False,
                           wait_s: WaitS = None, replace: Replace = False) -> str:
+        if mode == "robots":
+            need_robot_mod('deconstruct mode="robots"')
+            p = robot_targets(x, y, area_radius, points, include_natural)
+            if allow_power_cut:
+                p["allow_power_cut"] = True
+            r = await game.call("order_deconstruction", p)
+            lines = [f"Marked {r.get('marked', 0)} for robot deconstruction{by_name_text(r.get('by_name'))}"
+                     + (f"; {r['already']} already marked" if r.get("already") else "") + "."]
+            kept = as_list(r.get("kept"))
+            if kept:
+                lines.append(f"Kept {len(kept)} pole(s) that carry power: {capped(kept, 6)} "
+                             "(allow_power_cut=true to mark them anyway).")
+            if r.get("outside_count"):
+                lines.append(f"Outside every construction robot area ({r['outside_count']}, robots won't come): "
+                             + capped(as_list(r.get("outside"))) + ".")
+            lines.append(f"{r.get('construction_robots', 0)} construction robot(s) in the covering network(s), "
+                         f"{r.get('available_robots', 0)} idle. Robots carry the items to the network's storage; "
+                         "cancel_deconstruction takes the marks back.")
+            notes = []
+            if r.get("unexplored"):
+                notes.append(f"{r['unexplored']} skipped on unexplored ground")
+            if r.get("truncated"):
+                notes.append(f"{r['truncated']} beyond the 1000-target limit left alone")
+            if as_list(r.get("refused")):
+                notes.append("refused by the game: " + capped(as_list(r.get("refused"))))
+            if as_list(r.get("missed")):
+                notes.append("not found: " + capped(as_list(r.get("missed"))))
+            if notes:
+                lines.append("Note: " + "; ".join(notes) + ".")
+            return "\n".join(lines)
+        if area_radius and area_radius > 10:
+            raise ValueError('area_radius above 10 needs mode="robots" (hand demolition reaches 10 tiles)')
+        if points or include_natural:
+            raise ValueError('points and include_natural need mode="robots"; hand demolition takes buildings only '
+                             "(trees and rocks: mine)")
         task = ({"type": "deconstruct", "area": {"center": {"x": x, "y": y}, "radius": area_radius}}
                 if area_radius else {"type": "deconstruct", "target": {"x": x, "y": y}})
         if allow_power_cut:
             task["allow_power_cut"] = True
         return await run_job(task, wait_s, replace)
+
+    @tool("Take back robot deconstruction marks (from deconstruct mode=robots or a player's planner) at x,y (the marked building covering "
+          "that point), extra points, or all within area_radius (max 32). Instant, any distance, explored ground "
+          "only; own buildings, plus trees and rocks with include_natural.")
+    async def cancel_deconstruction(x: Coord, y: Coord, area_radius: Annotated[float | None, Field(ge=1, le=32)] = None,
+                                    points: Annotated[list[Point] | None, Field(max_length=100, description="more single points")] = None,
+                                    include_natural: Annotated[bool, Field(description="also unmark trees and rocks")] = False) -> str:
+        r = await game.call("cancel_deconstruction", robot_targets(x, y, area_radius, points, include_natural))
+        lines = [f"Unmarked {r.get('cancelled', 0)}{by_name_text(r.get('by_name'))}."]
+        if as_list(r.get("missed")):
+            lines.append("Not found: " + capped(as_list(r.get("missed"))) + ".")
+        if r.get("unexplored"):
+            lines.append(f"{r['unexplored']} skipped on unexplored ground.")
+        return "\n".join(lines)
 
     @tool("Fight visible enemies around a point with your equipped gun (walks into range, shoots, next target); "
           "anchored to the radius; retreats below flee_below health.")

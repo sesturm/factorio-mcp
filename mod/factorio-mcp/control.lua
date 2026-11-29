@@ -25,6 +25,7 @@ local status = require("scripts.status")
 local warnings = require("scripts.warnings")
 local alerts = require("scripts.alerts")
 local combat = require("scripts.combat")
+local robot_orders = require("scripts.robot_orders")
 
 local PROTOCOL_VERSION = 6
 
@@ -98,6 +99,8 @@ rpc.register("list_blueprints", blueprint.list)
 rpc.register("read_blueprint", blueprint.read)
 rpc.register("export_blueprint", blueprint.export)
 rpc.register("place_blueprint_ghosts", blueprint.place_ghosts)
+rpc.register("order_deconstruction", robot_orders.order)
+rpc.register("cancel_deconstruction", robot_orders.cancel)
 rpc.register("route_belt", route.route_belt)
 rpc.register("route_pipe", route.route_pipe)
 

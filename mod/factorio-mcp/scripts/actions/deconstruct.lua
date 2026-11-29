@@ -24,7 +24,12 @@ local M = {}
 -- 29.11.2026 this blacked out a whole science block. The guard names what
 -- would go dark; allow_power_cut=true overrides it.
 
-local function copper_neighbours(p)
+local function key(e) return e.unit_number or string.format("%s@%.2f,%.2f", e.name, e.position.x, e.position.y) end
+M.key = key
+
+-- gone (optional): set of key(e) for entities that go away with this one
+-- (robot orders mark a whole selection at once); they don't count.
+local function copper_neighbours(p, gone)
   local out = {}
   local ok = pcall(function()
     local wc = p.get_wire_connector(defines.wire_connector_id.pole_copper, false)
@@ -40,13 +45,16 @@ local function copper_neighbours(p)
       for _, o in pairs((p.neighbours or {}).copper or {}) do out[#out + 1] = o end
     end)
   end
+  if gone then
+    local kept = {}
+    for _, o in ipairs(out) do if not gone[key(o)] then kept[#kept + 1] = o end end
+    out = kept
+  end
   return out
 end
 
-local function key(e) return e.unit_number or string.format("%s@%.2f,%.2f", e.name, e.position.x, e.position.y) end
-
 -- Is `to` reachable from `from` without passing `without`? Bounded BFS.
-local function reachable(from, to, without, limit)
+local function reachable(from, to, without, limit, gone)
   local seen = { [key(without)] = true, [key(from)] = true }
   local queue, head = { from }, 1
   local tk = key(to)
@@ -54,7 +62,7 @@ local function reachable(from, to, without, limit)
     local p = queue[head]; head = head + 1
     if key(p) == tk then return true end
     if head > limit then return true end -- huge network: assume another path exists
-    for _, n in ipairs(copper_neighbours(p)) do
+    for _, n in ipairs(copper_neighbours(p, gone)) do
       local k = key(n)
       if not seen[k] then seen[k] = true; queue[#queue + 1] = n end
     end
@@ -82,14 +90,14 @@ local function is_electric(e)
   return yes
 end
 
--- nil when safe, else a sentence naming the damage
-function M.power_cut_reason(pole)
+-- nil when safe, else a sentence naming the damage. gone: see copper_neighbours.
+function M.power_cut_reason(pole, gone)
   if not (pole and pole.valid and pole.type == "electric-pole") then return nil end
   local reasons = {}
-  local nbs = copper_neighbours(pole)
+  local nbs = copper_neighbours(pole, gone)
   if #nbs >= 2 then
     for i = 2, #nbs do
-      if not reachable(nbs[1], nbs[i], pole, 5000) then
+      if not reachable(nbs[1], nbs[i], pole, 5000, gone) then
         reasons[#reasons + 1] = string.format("it is the only wire link between the poles at (%.1f, %.1f) and (%.1f, %.1f) — the network would split",
           nbs[1].position.x, nbs[1].position.y, nbs[i].position.x, nbs[i].position.y)
         break
@@ -101,11 +109,11 @@ function M.power_cut_reason(pole)
     local px, py = pole.position.x, pole.position.y
     local lonely, example = 0, nil
     for _, e in ipairs(pole.surface.find_entities_filtered({ area = { { px - r, py - r }, { px + r, py + r } }, force = pole.force })) do
-      if e ~= pole and e.type ~= "electric-pole" and is_electric(e) then
+      if e ~= pole and e.type ~= "electric-pole" and is_electric(e) and not (gone and gone[key(e)]) then
         local other = false
         for _, q in ipairs(e.surface.find_entities_filtered({ type = "electric-pole", force = e.force,
           area = { { e.position.x - 12, e.position.y - 12 }, { e.position.x + 12, e.position.y + 12 } } })) do
-          if q ~= pole and covers(q, e) then other = true; break end
+          if q ~= pole and not (gone and gone[key(q)]) and covers(q, e) then other = true; break end
         end
         if not other then
           lonely = lonely + 1
@@ -129,7 +137,7 @@ local function dist_sq(a, b)
   return dx * dx + dy * dy
 end
 
-local function is_demolishable(e, c)
+function M.is_demolishable(e, c)
   if not e.valid or e == c or e.type == "character" then return false end
   local minable = false
   pcall(function() minable = e.prototype.mineable_properties.minable end)
@@ -151,7 +159,7 @@ function M.start(task)
     -- point names): demolishing the nearest neighbour of an empty tile
     -- destroyed good belts one after another.
     local candidates = c.surface.find_entities_filtered({ position = task.target, radius = 2, force = c.force })
-    local best, note, inside = approach.pick_entity(candidates, task.target, function(e) return is_demolishable(e, c) end)
+    local best, note, inside = approach.pick_entity(candidates, task.target, function(e) return M.is_demolishable(e, c) end)
     if not best then
       error(string.format("no building of ours within 2 tiles of (%.1f, %.1f)",
         task.target.x, task.target.y))
@@ -175,7 +183,7 @@ function M.start(task)
     for _, e in ipairs(c.surface.find_entities_filtered({
       position = task.area.center, radius = radius, force = c.force,
     })) do
-      if is_demolishable(e, c) then
+      if M.is_demolishable(e, c) then
         found[#found + 1] = { e = e, d = dist_sq(e.position, task.area.center) }
       end
     end
