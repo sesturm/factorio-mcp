@@ -73,6 +73,7 @@ uv run factorio-mcp tools       # list the tools and the server instructions
 | `FACTORIO_TAKEOVER` | `0` | `1` = take the character over even if another session holds it |
 | `FACTORIO_MCP_WAIT_S` | `0` | default `wait_s` for job tools; 0 = queue and return at once |
 | `FACTORIO_MCP_INBOX` | `1` | append unread game chat (players, other agents) to every tool result, so agents never need to poll `read_chat`; `0` turns it off |
+| `FACTORIO_MCP_INSTRUCTIONS` | `full` | server instructions sent to the agent: `full` is the whole world model (~3.1k chars), `short` only the core rules (coordinates, directions, job queue, query timing, ALERTS, player mechanics; ~530 chars) for agents whose own prompt covers the rest |
 
 Claude Code (`.mcp.json` in the project), one entry per agent:
 
