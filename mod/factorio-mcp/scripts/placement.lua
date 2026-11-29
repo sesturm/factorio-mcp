@@ -13,6 +13,62 @@ function M.footprint(proto, pos, direction)
   return { { pos.x + lt.x, pos.y + lt.y }, { pos.x + rb.x, pos.y + rb.y } }
 end
 
+-- Trees and rocks in a footprint are felled before building, like a player
+-- clearing the spot by hand: each takes its vanilla hand-mining time and its
+-- products go into the inventory. Returns "ok" when the spot is clear, nil
+-- while still mining (call again next tick), or a failure table.
+-- State lives in task._clear (reset per footprint key), task._cleared counts.
+local NATURAL = { "tree", "simple-entity" }
+
+local function hand_ticks(c, e)
+  local t = 1
+  pcall(function() t = e.prototype.mineable_properties.mining_time or 1 end)
+  local base, bonus = 0.5, 1
+  pcall(function() base = c.prototype.mining_speed or 0.5 end)
+  pcall(function() bonus = 1 + (c.force.manual_mining_speed_modifier or 0) + (c.character_mining_speed_modifier or 0) end)
+  return math.max(1, math.ceil(t * 60 / (base * bonus)))
+end
+
+function M.natural_in(surface, area)
+  local found = {}
+  for _, e in ipairs(surface.find_entities_filtered({ area = area, type = NATURAL })) do
+    local minable = false
+    pcall(function() minable = e.minable and e.prototype.mineable_properties.minable end)
+    if minable then found[#found + 1] = e end
+  end
+  return found
+end
+
+function M.clear_natural(task, c, entity_name, pos, direction)
+  local proto = prototypes.entity[entity_name]
+  if not proto then return "ok" end
+  local area = M.footprint(proto, pos, direction)
+  local key = string.format("%s@%.1f,%.1f", entity_name, pos.x, pos.y)
+  local st = task._clear
+  if not st or st.key ~= key then
+    st = { key = key }
+    task._clear = st
+  end
+  if st.target and st.target.valid then
+    if game.tick < st.until_tick then return nil end
+    local inv = c.get_main_inventory()
+    local ok = false
+    if inv then pcall(function() ok = st.target.mine({ inventory = inv, raise_destroyed = true }) end) end
+    if not ok then
+      return { status = "failed", detail = string.format("couldn't fell the %s at (%.1f, %.1f) that is in the way — my inventory is probably full",
+        st.target.name, st.target.position.x, st.target.position.y) }
+    end
+    task._cleared = (task._cleared or 0) + 1
+    st.target = nil
+    return nil
+  end
+  local nat = M.natural_in(c.surface, area)
+  if #nat == 0 then return "ok" end
+  st.target = nat[1]
+  st.until_tick = game.tick + hand_ticks(c, nat[1])
+  return nil
+end
+
 -- Snap a requested position onto the tile grid the way the game aligns the
 -- entity: odd sizes sit on tile centres (x.5), even sizes on tile corners.
 -- (92, -12) for a 1x1 belt means tile (92, -12), i.e. (92.5, -11.5).

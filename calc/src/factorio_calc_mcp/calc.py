@@ -63,7 +63,23 @@ def _machine_cls(name: str):
     try:
         return getattr(mch, cls_name)
     except AttributeError:
+        if "mining-drill" in name or name in ("pumpjack", "offshore-pump"):
+            raise ValueError(f"'{name}' isn't a recipe machine here — the solver treats ores and fluids as raw "
+                             "inputs; size mining with mining_drills") from None
         raise ValueError(f"unknown machine '{name}'") from None
+
+
+def _preset(preset: str, preset_name: str) -> tuple:
+    """The preset's machine preferences. FactorioCalc 0.3 ships no early-mid
+    preset for the base game (MP_EARLY_MID_GAME is missing), so early-mid is
+    built here: assembling machine 2 and steel furnace first, then early."""
+    if preset == "early-mid":
+        return (mch.AssemblingMachine2(), mch.SteelFurnace(), *presets.MP_EARLY_GAME)
+    try:
+        return tuple(getattr(presets, preset_name))
+    except AttributeError:
+        have = [n for n in dir(presets) if n.startswith("MP_")]
+        raise ValueError(f"preset '{preset}' isn't available for this game (the solver has {', '.join(have)})") from None
 
 
 def _dashed(s: Any) -> str:
@@ -120,7 +136,7 @@ def solve_production(
         raise ValueError(f"preset must be one of {', '.join(PRESETS)}")
     # Explicit machines take precedence (first match wins); the preset covers the rest.
     chosen = [_machine_cls(m)() for m in (machines or [])]
-    config.machinePrefs.set(fc.MachinePrefs(*chosen, *getattr(presets, preset_name)))
+    config.machinePrefs.set(fc.MachinePrefs(*chosen, *_preset(preset, preset_name)))
 
     outputs = [_item(n) @ _frac(r / 60) for n, r in targets_per_min.items()]
     using = [_recipe(r) for r in (recipes or [])]

@@ -136,6 +136,8 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "list_technologies": (0, 2, 21),  # introduced in mod 0.2.21
     "cancel_research": (0, 2, 21),  # introduced in mod 0.2.21
     "set_splitter": (0, 2, 24),  # introduced in mod 0.2.24
+    "factory_overview": (0, 3, 2),  # introduced in mod 0.3.2
+    "area_report": (0, 3, 2),  # introduced in mod 0.3.2
 }
 
 
@@ -497,6 +499,68 @@ def register(app: MCPServer, game: Game) -> None:
             lines.append(f"Power: {fmt.num(pw.get('production_kw', 0))} kW produced, {fmt.num(pw.get('consumption_kw', 0))} kW consumed, {pw['networks']} network(s).")
         return "\n".join(lines)
 
+    @tool("Whole-factory overview for planning, without walking: your machines grouped into blocks by position "
+          "(area, recipes, states), mining sites, machines fed from chests (islands), drills on depleted ground, "
+          "unpowered buildings and generators. Use area_report on a block's area for its balance.")
+    async def factory_overview(gap: Annotated[float, Field(ge=2, le=30, description="machines closer than this many tiles form one block")] = 7) -> str:
+        r = await game.call("factory_overview", {"gap": gap})
+
+        def what(d: dict, n: int = 6) -> str:
+            items = sorted(d.items(), key=lambda kv: -kv[1])
+            s = ", ".join(f"{k} x{v}" for k, v in items[:n])
+            return s + (f", +{len(items) - n} more" if len(items) > n else "")
+
+        lines = [f"Blocks (machines within {fmt.num(r['gap'])} tiles of each other):"]
+        for b in as_list(r.get("blocks")):
+            lines.append(f"  x {fmt.num(b['x1'])}…{fmt.num(b['x2'])}, y {fmt.num(b['y1'])}…{fmt.num(b['y2'])}: {b['count']} machine(s) — "
+                         f"{what(b.get('what', {}))} | {what(b.get('status', {}), 4).replace('_', ' ')}")
+        lines.append("Mining sites:")
+        for b in as_list(r.get("mining")):
+            lines.append(f"  x {fmt.num(b['x1'])}…{fmt.num(b['x2'])}, y {fmt.num(b['y1'])}…{fmt.num(b['y2'])}: {b['count']} drill(s) — "
+                         f"{what(b.get('what', {}))} | {what(b.get('status', {}), 4).replace('_', ' ')}")
+        cf = as_list(r.get("chest_fed"))
+        lines.append(f"Fed from chests (islands): {len(cf)}" + ("" if not cf else ""))
+        for x in cf[:20]:
+            lines.append(f"  {x['name']} ({x.get('recipe') or '-'}) at ({fmt.num(x['x'])}, {fmt.num(x['y'])}) from {x['chest']} at ({fmt.num(x['cx'])}, {fmt.num(x['cy'])})")
+        dd = as_list(r.get("dead_drills"))
+        lines.append(f"Drills on depleted ground: {len(dd)}" + (": " + ", ".join(f"({fmt.num(d['x'])}, {fmt.num(d['y'])})" for d in dd[:30]) if dd else ""))
+        lines.append(f"Buildings without power: {r.get('no_power', 0)}" + (": " + ", ".join(f"{u['name']} ({fmt.num(u['x'])}, {fmt.num(u['y'])})" for u in as_list(r.get('unpowered'))) if r.get("no_power") else ""))
+        gens = r.get("generators") or {}
+        if gens:
+            lines.append("Power plant: " + ", ".join(f"{k} x{v}" for k, v in sorted(gens.items())))
+        return "\n".join(lines)
+
+    @tool("Balance of one area (max 300x300 tiles), without walking: machines by recipe with states, what the area "
+          "makes and uses per minute at full speed (machine crafting speed, no modules beyond what the entity "
+          "reports), belts that enter or leave the area with what they carry, and chest-fed machines. Compare "
+          "full-speed numbers with production_stats to see what holds a block back.")
+    async def area_report(x1: Coord, y1: Coord, x2: Coord, y2: Coord) -> str:
+        r = await game.call("area_report", {"x1": x1, "y1": y1, "x2": x2, "y2": y2})
+        lines = [f"Area x {fmt.num(r['x1'])}…{fmt.num(r['x2'])}, y {fmt.num(r['y1'])}…{fmt.num(r['y2'])}:"]
+        for g in as_list(r.get("groups")):
+            st = ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in sorted(g.get("status", {}).items(), key=lambda kv: -kv[1]))
+            lines.append(f"  {g['count']}x {g['machine']} on {g.get('recipe') or 'no recipe'}: {fmt.num(g.get('crafts', 0))} crafts/min at full speed ({st})")
+        if r.get("labs"):
+            lines.append(f"  {r['labs']} lab(s)")
+        if r.get("ghosts") or r.get("to_remove"):
+            lines.append(f"Robot work pending: {r.get('ghosts', 0)} ghost(s) to build, {r.get('to_remove', 0)} entit(ies) marked for removal")
+        fl = as_list(r.get("flows"))
+        if fl:
+            lines.append("Full-speed flows per minute (made / used / net):")
+            for f in fl[:40]:
+                net = f["made"] - f["used"]
+                lines.append(f"  {f['item']}: {fmt.num(f['made'])} / {fmt.num(f['used'])} / {'+' if net >= 0 else ''}{fmt.num(net)}")
+        cr = as_list(r.get("crossings"))
+        lines.append(f"Belts crossing the border: {len(cr)}")
+        dirs = {0: "north", 4: "east", 8: "south", 12: "west"}
+        for x in cr[:40]:
+            items = ", ".join(f"{k} {v}" for k, v in sorted((x.get("items") or {}).items(), key=lambda kv: -kv[1])) or "empty"
+            lines.append(f"  {x['kind']} at ({fmt.num(x['x'])}, {fmt.num(x['y'])}) moving {dirs.get(x.get('dir'), '?')}: {items}")
+        cf = as_list(r.get("chest_fed"))
+        if cf:
+            lines.append(f"Fed from chests: " + "; ".join(f"{x['name']} ({x.get('recipe') or '-'}) at ({fmt.num(x['x'])}, {fmt.num(x['y'])})" for x in cf))
+        return "\n".join(lines)
+
     @tool("Check whether items could be placed at explored positions right now (no side effects). Up to 24 placements "
           "per call. Answers yes, or no with the blocker when identifiable.")
     async def can_place(
@@ -796,6 +860,19 @@ def register(app: MCPServer, game: Game) -> None:
                           wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "craft", "recipe": recipe, "count": count}, wait_s, replace)
 
+    @tool("Free your inventory: move everything EXCEPT the kept items into the container at x,y (walks within reach; "
+          "one insert job). Use before demolishing or picking up a lot. Equipped gun/ammo/armor are not touched.")
+    async def stash_items(x: Coord, y: Coord,
+                          keep: Annotated[list[str] | None, Field(description="item names to keep in your inventory, e.g. [\"transport-belt\", \"inserter\"]")] = None,
+                          wait_s: WaitS = None, replace: Replace = False) -> str:
+        r = await game.call("check_inventory", {})
+        inv = r.get("inventory") or {}
+        keep_set = set(keep or [])
+        moving = {k: int(v) for k, v in inv.items() if k.split("@")[0] not in keep_set and k not in keep_set and int(v) > 0}
+        if not moving:
+            return "Nothing to stash — everything in your inventory is on the keep list."
+        return await run_job({"type": "insert", "target": {"x": x, "y": y}, "items": moving}, wait_s, replace, True)
+
     @tool("Move items from your inventory into the entity at x,y (walks within reach). "
           "Belt tiles too: the items land on that tile's own lanes, up to 8 per tile.")
     async def insert_items(x: Coord, y: Coord, items: Items, optional: Annotated[bool, Field(description="true: if this fails, the jobs queued after it still run (e.g. a fuel top-up)")] = False,
@@ -968,20 +1045,39 @@ def register(app: MCPServer, game: Game) -> None:
 
     dry_run_plan = dry_run
 
-    @tool("Build a whole blueprint as ONE job, anchored so its top-left entity lands at (anchor_x, anchor_y): from an "
-          "export string, or a carried blueprint by label. Up to 1000 entities; per-step failures are reported.")
+    @tool("Build a whole blueprint anchored so its top-left entity lands at (anchor_x, anchor_y): from an export "
+          "string, or a carried blueprint by label. mode=\"hand\" (default): ONE job, you walk and place every piece "
+          "(up to 1000 entities; per-step failures are reported). mode=\"ghosts\": instantly lay it down as ghosts like "
+          "a player in map view — construction robots of a logistic network build it (trees/rocks in the way are "
+          "marked for removal); the answer says how many ghosts a robot network covers. Check progress with area_report.")
     async def build_blueprint(
         anchor_x: Coord,
         anchor_y: Coord,
         string: Annotated[str | None, Field(description="blueprint export string")] = None,
         label: str | None = None,
         book: str | None = None,
+        mode: Annotated[Literal["hand", "ghosts"], Field(description="hand = you build it; ghosts = robots build it")] = "hand",
         stop_on_error: bool = False,
         wait_s: WaitS = None,
         replace: Replace = False,
     ) -> str:
         if not string and not label:
             raise ValueError("give a blueprint export string, or the label of a carried blueprint")
+        if mode == "ghosts":
+            r = await game.call("place_blueprint_ghosts", {"string": string, "label": label, "book": book,
+                                                           "anchor": {"x": anchor_x, "y": anchor_y}})
+            blocked = as_list(r.get("blocked"))
+            lines = [f"Placed {r.get('placed', 0)} ghost(s) of {r.get('entities', 0)} entities"
+                     + (f" from '{r['label']}'" if r.get("label") else "")
+                     + (f"; {r['already']} already built there" if r.get("already") else "")
+                     + (f"; {r['trees_marked']} tree(s)/rock(s) marked for removal" if r.get("trees_marked") else "") + "."]
+            if blocked:
+                lines.append(f"Didn't fit ({len(blocked)}): " + "; ".join(blocked[:12]) + (" …" if len(blocked) > 12 else ""))
+            if r.get("placed"):
+                lines.append(f"Robot coverage: {r.get('covered', 0)} inside a logistic network, {r.get('uncovered', 0)} outside "
+                             f"({r.get('construction_robots', 0)} construction robots there, {r.get('available_robots', 0)} idle). "
+                             "Robots take the items from the network's storage; ghosts outside any network wait for one.")
+            return "\n".join(lines)
         task = {"type": "build_blueprint", "string": string, "label": label, "book": book,
                 "anchor": {"x": anchor_x, "y": anchor_y}, "stop_on_error": stop_on_error}
         return await run_job(task, wait_s, replace)
@@ -1038,11 +1134,16 @@ def register(app: MCPServer, game: Game) -> None:
         return "\n".join(lines)
 
     @tool("Mine your force's own buildings back into your inventory (vanilla mining time): the nearest one at x,y, "
-          "or all within area_radius (max 10 tiles, 50 buildings).")
+          "or all within area_radius (max 10 tiles, 50 buildings). Power guard: a pole that is the only wire link "
+          "of its network or the only pole powering a building is refused (single) or kept and reported (area; "
+          "poles go last) unless allow_power_cut=true.")
     async def deconstruct(x: Coord, y: Coord, area_radius: Annotated[float | None, Field(ge=1, le=10)] = None,
+                          allow_power_cut: Annotated[bool, Field(description="take down poles even if that cuts power")] = False,
                           wait_s: WaitS = None, replace: Replace = False) -> str:
         task = ({"type": "deconstruct", "area": {"center": {"x": x, "y": y}, "radius": area_radius}}
                 if area_radius else {"type": "deconstruct", "target": {"x": x, "y": y}})
+        if allow_power_cut:
+            task["allow_power_cut"] = True
         return await run_job(task, wait_s, replace)
 
     @tool("Fight visible enemies around a point with your equipped gun (walks into range, shoots, next target); "
@@ -1171,7 +1272,7 @@ def register(app: MCPServer, game: Game) -> None:
         end: Endpoint,
         belt: Literal["transport-belt", "fast-transport-belt", "express-transport-belt", "turbo-transport-belt"] = "transport-belt",
         allow_underground: Annotated[bool | None, Field(description="default: only if you carry underground belts or can craft them")] = None,
-        clear_obstacles: Annotated[bool, Field(description="route through trees/rocks (they are mined first when building)")] = False,
+        clear_obstacles: Annotated[bool, Field(description="fell trees/rocks on the path instead of routing around them (default; they are mined first when building)")] = True,
         margin: Annotated[int, Field(ge=2, le=40, description="tiles of search space around the endpoints")] = 12,
         avoid: Annotated[list[list[float]] | None, Field(description="rectangles [x1,y1,x2,y2] to keep free")] = None,
         planned_belts: Annotated[list[list[float]] | None, Field(description="belts planned but not built yet: [x,y,direction16]")] = None,
@@ -1194,7 +1295,7 @@ def register(app: MCPServer, game: Game) -> None:
         start: Endpoint,
         end: Endpoint,
         allow_underground: Annotated[bool | None, Field(description="default: only if you carry pipe-to-ground or can craft it")] = None,
-        clear_obstacles: bool = False,
+        clear_obstacles: Annotated[bool, Field(description="fell trees/rocks on the path (default)")] = True,
         margin: Annotated[int, Field(ge=2, le=40)] = 12,
         avoid: Annotated[list[list[float]] | None, Field(description="rectangles [x1,y1,x2,y2] to keep free")] = None,
         build: bool = False,

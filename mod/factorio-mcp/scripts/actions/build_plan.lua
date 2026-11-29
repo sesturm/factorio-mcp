@@ -331,6 +331,11 @@ function M.tick(task)
   end
   if aside ~= "ok" then return nil end
 
+  -- fell trees/rocks in the footprint first (vanilla hand-mining time each)
+  local clear = placement.clear_natural(task, c, entity_name, step.position, step.direction)
+  if type(clear) == "table" then return advance(task, false, clear.detail) end
+  if clear ~= "ok" then return nil end
+
   -- never place over one of our buildings unless asked (it would be destroyed with its contents)
   local occ, occ_items = placement.occupant(c, entity_name, step.position, step.direction)
   if occ and not step.fast_replace then

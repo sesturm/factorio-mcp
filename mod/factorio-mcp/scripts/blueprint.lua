@@ -11,6 +11,7 @@
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local items = require("scripts.items")
+local placement = require("scripts.placement")
 
 local M = {}
 
@@ -415,6 +416,88 @@ function M.resolve_for_build(params)
     skipped = norm.skipped,
     size = norm.size,
   }
+end
+
+-- place_blueprint_ghosts (0.3.2): lay a blueprint down as ghosts, the way a
+-- player places it in map view, for construction robots to build. Anchored
+-- like build_blueprint: the print's top-left entity lands on (anchor.x,
+-- anchor.y). Instant; reports ghosts placed, entities that didn't fit, and
+-- whether a robot network covers them.
+local function ghost_report(c, ghosts)
+  local covered, uncovered, nets = 0, 0, {}
+  for _, g in ipairs(ghosts) do
+    local net = nil
+    pcall(function() net = c.surface.find_logistic_network_by_position(g.position, c.force) end)
+    if net then
+      covered = covered + 1
+      nets[net.network_id] = net
+    else
+      uncovered = uncovered + 1
+    end
+  end
+  local bots, avail = 0, 0
+  for _, net in pairs(nets) do
+    pcall(function()
+      bots = bots + net.all_construction_robots
+      avail = avail + net.available_construction_robots
+    end)
+  end
+  return { covered = covered, uncovered = uncovered, construction_robots = bots, available_robots = avail }
+end
+
+function M.place_ghosts(params)
+  local c = companion.require_companion()
+  local anchor = params.anchor
+  if type(anchor) ~= "table" or type(anchor.x) ~= "number" or type(anchor.y) ~= "number" then
+    error("place_blueprint_ghosts requires anchor = {x, y} — where the print's top-left entity goes")
+  end
+  vision.require_known(c.surface, c.force, anchor, "the ground there")
+  -- Same positions as the hand build (top-left entity on the anchor), one
+  -- ghost per entity. LuaItemStack.build_blueprint anchors on the print's
+  -- rounded centre instead, which landed a test print 120 tiles away.
+  local resolved = M.resolve_for_build({ string = params.string, label = params.label, book = params.book })
+  local surface, force = c.surface, c.force
+  local placed, already, blocked, marked = {}, 0, {}, 0
+  for _, e in ipairs(resolved.entities) do
+    local pos = { x = anchor.x + e.position.x, y = anchor.y + e.position.y }
+    local proto = prototypes.entity[e.name]
+    local same = surface.find_entities_filtered({ position = pos, name = e.name, force = force, limit = 1 })[1]
+    if same then
+      already = already + 1
+    elseif not vision.is_known(surface, force, pos) then
+      blocked[#blocked + 1] = string.format("%s at (%.1f, %.1f): unexplored", e.name, pos.x, pos.y)
+    else
+      local fits = surface.can_place_entity({ name = e.name, position = pos, direction = e.direction, force = force,
+        build_check_type = defines.build_check_type.manual_ghost, forced = true })
+      if not fits then
+        blocked[#blocked + 1] = string.format("%s at (%.1f, %.1f)", e.name, pos.x, pos.y)
+      else
+        -- trees/rocks under it are marked for the robots, as a placed print does
+        for _, n in ipairs(placement.natural_in(surface, placement.footprint(proto, pos, e.direction))) do
+          if not n.to_be_deconstructed() then
+            pcall(function() n.order_deconstruction(force) end)
+            marked = marked + 1
+          end
+        end
+        local g = surface.create_entity({ name = "entity-ghost", inner_name = e.name, position = pos,
+          direction = e.direction, force = force, quality = e.quality, type = e.underground_type, raise_built = true })
+        if g and g.valid then
+          if e.recipe then pcall(function() g.set_recipe(e.recipe) end) end
+          placed[#placed + 1] = g
+        else
+          blocked[#blocked + 1] = string.format("%s at (%.1f, %.1f)", e.name, pos.x, pos.y)
+        end
+      end
+    end
+  end
+  local r = ghost_report(c, placed)
+  r.placed = #placed
+  r.already = already
+  r.entities = #resolved.entities
+  r.blocked = blocked
+  r.trees_marked = marked
+  r.label = resolved.label
+  return r
 end
 
 return M

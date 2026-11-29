@@ -137,7 +137,7 @@ function M.route(params, kind)
       x2 - x1 + 1, y2 - y1 + 1, MAX_SIDE))
   end
   local g = scan.build({ surface = c.surface, force = c.force, place_name = place, fluid = not is_belt,
-    clear_obstacles = params.clear_obstacles == true, avoid = params.avoid, planned = params.planned_belts }, x1, y1, x2, y2)
+    clear_obstacles = params.clear_obstacles ~= false, avoid = params.avoid, planned = params.planned_belts }, x1, y1, x2, y2)
 
   local endpoint, endpoint_src = {}, {}
   local s_i = from.tile and g.idx(from.tile[1], from.tile[2])
@@ -204,13 +204,13 @@ function M.route(params, kind)
   end
   if not path then
     local reason = stats and stats.exhausted and "search budget exhausted" or "no legal path"
-    error(string.format("no %s route from %s to %s (%s after %d expansions%s) — try a larger margin, clear_obstacles=true, allow_underground, or other endpoints",
+    error(string.format("no %s route from %s to %s (%s after %d expansions%s) — try a larger margin, allow_underground, or other endpoints (trees/rocks are already felled unless clear_obstacles=false)",
       kind, from.label, to.label, reason, expansions, why and ("; last conflict: " .. why) or ""))
   end
 
   -- placements -> steps in map coordinates
   local steps, bill, turns, ug_pairs = {}, {}, 0, 0
-  local mine_first = {}
+  local mine_first, mine_seen = {}, {}
   local prev_d
   for _, p in ipairs(pl) do
     local lx, ly = core.xy(g, p.tile)
@@ -224,7 +224,12 @@ function M.route(params, kind)
     if is_belt and prev_d and prev_d ~= p.d then turns = turns + 1 end
     prev_d = p.d
     for _, o in ipairs(g.obstacles[p.tile] or {}) do
-      if o.valid then mine_first[#mine_first + 1] = { name = o.name, x = o.position.x, y = o.position.y } end
+      -- a tree overlapping two path tiles is listed once
+      local k = string.format("%.2f,%.2f", o.position.x, o.position.y)
+      if o.valid and not mine_seen[k] then
+        mine_seen[k] = true
+        mine_first[#mine_first + 1] = { name = o.name, x = o.position.x, y = o.position.y }
+      end
     end
   end
   if not is_belt then

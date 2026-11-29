@@ -85,6 +85,10 @@ function M.place.tick(task)
   if type(aside) == "table" then return aside end
   if aside ~= "ok" then return nil end
 
+  local clear = placement.clear_natural(task, c, task._entity_name, task.position, task.direction)
+  if type(clear) == "table" then return clear end
+  if clear ~= "ok" then return nil end
+
   local occ, occ_items = placement.occupant(c, task._entity_name, task.position, task.direction)
   if occ and not task.fast_replace then
     return {
