@@ -15,6 +15,8 @@ local function box(w, h) return { left_top = { x = -w / 2, y = -h / 2 }, right_b
 _G.prototypes = { entity = {
   locomotive = { name = "locomotive", type = "locomotive", collision_box = box(1.2, 5.2) },
   ["cargo-wagon"] = { name = "cargo-wagon", type = "cargo-wagon", collision_box = box(1.2, 4.8) },
+  ["curved-rail-b"] = { name = "curved-rail-b", type = "curved-rail-b", collision_box = box(2, 2) },
+  ["straight-rail"] = { name = "straight-rail", type = "straight-rail", collision_box = box(2, 2) },
   ["wooden-chest"] = { name = "wooden-chest", type = "container", collision_box = box(0.7, 0.7) },
 } }
 
@@ -53,6 +55,15 @@ check(occ ~= nil and occ.name == "wooden-chest" and n == 5, "a chest under a loc
 c = character({ ent("straight-rail", "straight-rail", 61, -123) })
 occ = placement.occupant(c, "wooden-chest", { x = 61.5, y = -123.5 }, 0)
 check(occ ~= nil and occ.type == "straight-rail", "rails still block a chest")
+
+-- rails over rails (2.0 curve pieces overlap their neighbours): no occupant,
+-- the engine decides; a chest still blocks a rail
+c = character({ ent("curved-rail-a", "curved-rail-a", -121, -134) })
+check(placement.occupant(c, "curved-rail-b", { x = -119, y = -129 }, 8) == nil,
+  "an overlapping curved rail is not an occupant for a new rail piece")
+c = character({ ent("container", "wooden-chest", -121.5, -137.5, 0) })
+occ = placement.occupant(c, "straight-rail", { x = -121, y = -137 }, 0)
+check(occ ~= nil and occ.name == "wooden-chest", "a chest still blocks a rail")
 
 -- find_entity_near (insert/extract target): a point on a train means the
 -- train, not the rail under it. Live repro: "couldn't insert anything into

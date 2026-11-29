@@ -364,6 +364,17 @@ local function inspect_one(params)
     end)
     if e.type == "underground-belt" then out.underground = belts.underground_note(e) end
   end
+  if e.type == "splitter" then
+    pcall(function()
+      local f = e.splitter_filter
+      out.splitter = {
+        input_priority = e.splitter_input_priority,
+        output_priority = e.splitter_output_priority,
+        filter = f and (type(f) == "table" and (f.name and (f.name.name or f.name)) or tostring(f)) or nil,
+        direction = e.direction,
+      }
+    end)
+  end
 
   -- who last changed this entity, when a job of this mod did (the fleet is
   -- one force; any agent may rotate or replace a shared building — see

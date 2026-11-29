@@ -57,7 +57,10 @@ M.RAIL_TYPES = RAIL
 function M.occupant(c, entity_name, pos, direction)
   local proto = prototypes.entity[entity_name]
   if not proto then return nil end
-  local on_rails = ROLLING_STOCK[proto.type] == true
+  -- Rolling stock stands on rails; rails overlap other rails at curves,
+  -- junctions and crossings (2.0 curve pieces always overlap their
+  -- neighbours' boxes). In both cases the engine's can_place_entity decides.
+  local on_rails = ROLLING_STOCK[proto.type] == true or RAIL[proto.type] == true
   local a = M.footprint(proto, pos, direction)
   local area = { { a[1][1] + 0.05, a[1][2] + 0.05 }, { a[2][1] - 0.05, a[2][2] - 0.05 } }
   for _, e in ipairs(c.surface.find_entities_filtered({ area = area, force = c.force })) do

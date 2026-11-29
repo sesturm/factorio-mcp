@@ -109,3 +109,19 @@ def test_belt_line_note_without_segment_data():
     e.pop("belt_segment")
     out = fmt_inspect(e)
     assert "Belt reads are line-scoped, not tile-wide: the counts above are its whole transport line" in out
+
+
+def test_splitter_inspect_shows_priority_with_compass_side():
+    # 0.2.24: a splitter's priorities and filter are visible (the starved
+    # power plant was fed through a splitter with no visible priority)
+    e = belt_entity(type="splitter", name="splitter", belt_direction=0,
+                    splitter={"input_priority": "none", "output_priority": "right", "filter": None, "direction": 0})
+    out = fmt_inspect(e)
+    assert "Splitter: input priority none, output priority right (east), filter none." in out
+
+
+def test_splitter_inspect_shows_filter():
+    e = belt_entity(type="splitter", name="splitter", belt_direction=4,
+                    splitter={"input_priority": "left", "output_priority": "left", "filter": "coal", "direction": 4})
+    out = fmt_inspect(e)
+    assert "input priority left (north), output priority left (north), filter coal." in out

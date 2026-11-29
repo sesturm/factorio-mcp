@@ -135,6 +135,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "pick_up": (0, 2, 18),  # introduced in mod 0.2.18
     "list_technologies": (0, 2, 21),  # introduced in mod 0.2.21
     "cancel_research": (0, 2, 21),  # introduced in mod 0.2.21
+    "set_splitter": (0, 2, 24),  # introduced in mod 0.2.24
 }
 
 
@@ -838,6 +839,26 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Set the recipe of the crafting machine at x,y (walks within reach).")
     async def set_recipe(x: Coord, y: Coord, recipe: str, wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "set_recipe", "target": {"x": x, "y": y}, "recipe": recipe}, wait_s, replace)
+
+    @tool("Set a splitter's input priority, output priority and/or item filter, like the splitter GUI (walks "
+          "within reach). left/right are seen looking along the splitter's direction of travel: facing north, "
+          "left = west and right = east. 'none' clears a priority; filter=\"\" clears the filter. A filter "
+          "sends that item to the output priority side (left if none is set) and everything else to the other.")
+    async def set_splitter(x: Coord, y: Coord,
+                           input_priority: Annotated[Literal["left", "right", "none"] | None, Field(description="which input is drained first")] = None,
+                           output_priority: Annotated[Literal["left", "right", "none"] | None, Field(description="which output is filled first (the other only gets the overflow)")] = None,
+                           filter: Annotated[str | None, Field(description="item name to filter (\"name@quality\" for other qualities); \"\" clears it")] = None,
+                           wait_s: WaitS = None, replace: Replace = False) -> str:
+        if input_priority is None and output_priority is None and filter is None:
+            raise ValueError("give at least one of input_priority, output_priority or filter")
+        task: dict[str, Any] = {"type": "set_splitter", "target": {"x": x, "y": y}}
+        if input_priority is not None:
+            task["input_priority"] = input_priority
+        if output_priority is not None:
+            task["output_priority"] = output_priority
+        if filter is not None:
+            task["filter"] = filter
+        return await run_job(task, wait_s, replace)
 
     @tool("Rotate the entity at x,y one step, or to a 16-way direction (walks within reach). An inserter's "
           "direction is the side it PICKS UP FROM — facing north it picks from the north tile and drops south, "
