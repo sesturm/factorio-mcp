@@ -31,6 +31,8 @@ WaitS = Annotated[
     float | None,
     Field(ge=0, le=600, description="seconds to wait for the job to finish (default 0: queue it behind your other jobs and return at once; if a queued job fails, the jobs behind it are cancelled and you are told on your next call)"),
 ]
+AreaX1 = Annotated[float | None, Field(description="rectangle: west edge (with y1, x2, y2)")]
+Radius = Annotated[float | None, Field(gt=0, le=1000, description="circle radius around x, y (default: around you)")]
 Replace = Annotated[bool, Field(description="cancel your running and queued jobs first instead of queueing behind them")]
 class Endpoint(BaseModel):
     """A route endpoint."""
@@ -103,6 +105,16 @@ class PlanStep(BaseModel):
     radius: float | None = Field(None, ge=0.5, le=25, description="pick_up: sweep radius around the target in tiles (default 5)")
 
 
+class LogisticRequest(BaseModel):
+    item: str = Field(description='item name ("name@quality" for other qualities)')
+    min: int = Field(ge=0, le=1_000_000, description="request this many")
+    max: int | None = Field(None, ge=0, le=1_000_000, description="buffer chests/characters: trash above this many")
+
+
+VehicleWeapon = Annotated[Literal["auto", "cannon", "machine-gun", "flamethrower"], Field(
+    description="in a vehicle: which of its guns to use (auto = cannon for spawners/worms, machine gun for units)")]
+
+
 class TrainStop(BaseModel):
     station: str = Field(description="exact train stop name (case matters)")
     wait: Literal["full", "empty"] | float | None = Field(None, description='"full", "empty" or seconds (default 5)')
@@ -140,6 +152,16 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "area_report": (0, 3, 2),  # introduced in mod 0.3.2
     "cancel_deconstruction": (0, 3, 3),  # introduced in mod 0.3.3 (deconstruct mode="robots" checks itself)
     "route_rail": (0, 3, 4),  # introduced in mod 0.3.4
+    "resource_report": (0, 3, 5),  # read-only queries, introduced in mod 0.3.5
+    "enemy_overview": (0, 3, 5),
+    "logistic_network": (0, 3, 5),
+    "find_items": (0, 3, 5),
+    "trace_rail": (0, 3, 5),
+    "reorder_research": (0, 3, 5),
+    "service_vehicle": (0, 3, 5),  # Paket W, introduced in mod 0.3.5
+    "set_chest_limit": (0, 3, 5),
+    "set_logistic_request": (0, 3, 5),
+    "set_inserter_filter": (0, 3, 5),
 }
 
 
@@ -468,9 +490,14 @@ def register(app: MCPServer, game: Game) -> None:
             for cl in clusters:
                 near = f", {cl['nearest']['distance']} tiles from our {cl['nearest']['name']}" if cl.get("nearest") else ""
                 types = ", ".join(f"{n} x{cnt}" for n, cnt in sorted(cl.get("types", {}).items(), key=lambda kv: -kv[1]))
-                names = ", ".join(cl.get("top_names") or [])
+                if cl.get("names"):
+                    names = ", ".join(f"{x['count']}x {x['name']}" for x in as_list(cl.get("names")))
+                else:
+                    names = ", ".join(cl.get("top_names") or [])
                 lines.append(f"  {cl['count']} enemies at ({cl['center']['x']}, {cl['center']['y']}) [{types}] "
                              f"({names}){near}")
+            if r.get("more_clusters"):
+                lines.append(f"  +{r['more_clusters']} more cluster(s) farther away (enemy_overview lists every nest)")
         else:
             lines.append("enemies on charted ground: none.")
         recent = as_list(r.get("recent"))
@@ -478,6 +505,233 @@ def register(app: MCPServer, game: Game) -> None:
             lines.append(f"recent combat (last {recent_s}s):")
             for e in recent:
                 lines.append(f"  tick {e['tick']} [{e['kind'].replace('_', ' ')}] {e['text']}")
+        return "\n".join(lines)
+
+    # ------------------------------------------------- read-only queries (0.3.5)
+
+    def area_params(x1, y1, x2, y2, x, y, radius) -> dict[str, float]:
+        rect = [v for v in (x1, y1, x2, y2) if v is not None]
+        if rect:
+            if len(rect) != 4:
+                raise ValueError("give all of x1, y1, x2, y2 — or x, y, radius")
+            return {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+        out: dict[str, float] = {}
+        if x is not None or y is not None:
+            out.update(xy(x, y, "centre") or {})
+        if radius is not None:
+            out["radius"] = radius
+        return out
+
+    def g(v: Any) -> str:
+        return f"{float(v):g}" if isinstance(v, (int, float)) else str(v)
+
+    def box(b: dict) -> str:
+        return f"x {g(b['x1'])}…{g(b['x2'])}, y {g(b['y1'])}…{g(b['y2'])}"
+
+    def counted(entries: list, with_range: bool = False) -> str:
+        return ", ".join(f"{e['count']}x {e['name']}" + (f" (range {g(e['range'])})" if with_range and e.get("range") else "")
+                         for e in entries)
+
+    def area_text(a: dict | None) -> str:
+        if not a:
+            return "the whole map"
+        if a.get("radius"):
+            return f"{g(a['radius'])} tiles around ({g(a['center']['x'])}, {g(a['center']['y'])})"
+        return box(a)
+
+    @tool("Resource fields on explored ground in an area (rectangle x1,y1,x2,y2 or circle x,y,radius; default 64 tiles "
+          "around you), grouped by resource and connected field: tiles, total amount, centre, bounding box, how many "
+          "of your drills mine it, distance from you; a field reaching the area edge is flagged. Crude oil as wells "
+          "with total yield. name= limits to one resource.")
+    async def resource_report(
+        x1: AreaX1 = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+        x: float | None = None, y: float | None = None, radius: Radius = None,
+        name: Annotated[str | None, Field(description='one resource, e.g. "stone", "crude-oil"')] = None,
+    ) -> str:
+        p = area_params(x1, y1, x2, y2, x, y, radius)
+        if name:
+            p["name"] = name
+        r = await game.call("resource_report", p)
+        fog = f" {r['unknown_chunks']} chunk(s) of the area are unexplored and not counted." if r.get("unknown_chunks") else ""
+        fields = as_list(r.get("fields"))
+        if not fields:
+            return f"No resources{' of ' + name if name else ''} on explored ground in {area_text(r.get('area'))}.{fog}"
+        lines = [f"Resources in {area_text(r.get('area'))}:{fog}"]
+        for n, t in sorted((r.get("totals") or {}).items(), key=lambda kv: -kv[1]["amount"]):
+            if t.get("kind") == "fluid":
+                lines.append(f"  {n}: {t['tiles']} well(s) in {t['fields']} field(s), yield {g(t.get('yield_pct', 0))}%")
+            else:
+                lines.append(f"  {n}: {fmt.num(t['amount'])} on {fmt.num(t['tiles'])} tiles in {t['fields']} field(s)")
+        lines.append("Fields, biggest first:")
+        for f in fields:
+            drills = f"{f['drills']} drill(s) of ours" if f.get("drills") else "no drills of ours"
+            where = (f"centre ({g(f['center']['x'])}, {g(f['center']['y'])}), {box(f['bbox'])}, "
+                     f"{f['distance']} tiles from you, {drills}")
+            if f.get("kind") == "fluid":
+                lines.append(f"  {f['name']}: {f['wells']} well(s), yield {g(f['yield_pct'])}% "
+                             f"(≈{g(f['per_s'])}/s at mining speed 1), {where}")
+            else:
+                lines.append(f"  {fmt.num(f['amount'])} {f['name']} on {fmt.num(f['tiles'])} tiles, {where}")
+            if f.get("cut"):
+                lines[-1] += " — continues past the area edge"
+        if r.get("more"):
+            lines.append(f"  +{r['more']} smaller field(s)")
+        return "\n".join(lines)
+
+    @tool("Enemy nests in an area (rectangle or circle; default 320 tiles around you), as a player's map shows them: "
+          "spawners and worms on charted ground, units only where your force sees them (a character's view or "
+          "radar). Per nest: spawners by type, worms by prototype (real size) with range, units by type "
+          "(strongest first), distances to you and to spawn, nearest building of yours. Plus evolution, peaceful "
+          "mode, expansion, roaming groups, and the worms' ranges against gun turret, laser turret and tank cannon.")
+    async def enemy_overview(
+        x1: AreaX1 = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+        x: float | None = None, y: float | None = None, radius: Radius = None,
+    ) -> str:
+        r = await game.call("enemy_overview", area_params(x1, y1, x2, y2, x, y, radius))
+        evo = r.get("evolution")
+        lines = [f"Evolution {g(evo) if evo is not None else '?'}, peaceful mode {'ON' if r.get('peaceful') else 'off'}, "
+                 f"expansion {'on' if r.get('expansion') else 'off'}. Area: {area_text(r.get('area'))}."]
+        nests = as_list(r.get("nests"))
+        if not nests:
+            lines.append("No enemy nests on charted ground in the area.")
+        for n in nests:
+            lines.append(f"nest at ({g(n['center']['x'])}, {g(n['center']['y'])}), {box(n['bbox'])}: "
+                         f"{n['distance_character']} tiles from you, {n['distance_spawn']} from spawn")
+            if n.get("spawners"):
+                lines.append(f"  spawners: {counted(as_list(n['spawners']))}")
+            lines.append(f"  worms: {counted(as_list(n.get('worms')), True) or 'none'}")
+            if n.get("units"):
+                lines.append(f"  units: {counted(as_list(n['units']))}")
+            elif n.get("units_visible"):
+                lines.append("  units: none in view")
+            else:
+                lines.append("  units: not in view (no character or radar sees the nest)")
+            if n.get("nearest_own"):
+                o = n["nearest_own"]
+                lines.append(f"  nearest of ours: {o['name']} at ({g(o['x'])}, {g(o['y'])}), {o['distance']} tiles")
+        if r.get("more_nests"):
+            lines.append(f"+{r['more_nests']} more nest(s) farther away")
+        for gr in as_list(r.get("roaming")):
+            lines.append(f"roaming: {gr['count']} unit(s) at ({g(gr['center']['x'])}, {g(gr['center']['y'])}), "
+                         f"{gr['distance_character']} tiles from you: {counted(as_list(gr.get('units')))}")
+        weapons = as_list(r.get("weapons"))
+        worms = r.get("worm_ranges") or {}
+        if weapons:
+            lines.append("Ranges (tiles): ours " + ", ".join(f"{w['name']} {g(w['range'])}" for w in weapons) + ".")
+        for wn, wr in sorted(worms.items(), key=lambda kv: -kv[1]):
+            longer = [w for w in weapons if w["range"] < wr]
+            reach = [w for w in weapons if w["range"] >= wr]
+            txt = f"  {wn} {g(wr)}"
+            if longer:
+                txt += " — outranges " + ", ".join(f"{w['name']} ({g(w['range'])})" for w in longer)
+            if reach:
+                txt += ("; " if longer else " — ") + "reached by " + ", ".join(f"{w['name']} ({g(w['range'])})" for w in reach)
+            lines.append(txt)
+        return "\n".join(lines)
+
+    @tool("Your force's logistic networks on your surface (or the one covering x, y): roboports and personal cells, "
+          "construction and logistic robots (all and idle), what the logistic chests hold by chest type (storage, "
+          "passive/active provider, buffer, requester), and open requests (requested, have, on the way, missing, "
+          "network stock).")
+    async def logistic_network(x: float | None = None, y: float | None = None) -> str:
+        r = await game.call("logistic_network", xy(x, y, "point") or {})
+        nets = as_list(r.get("networks"))
+        if not nets:
+            return f"No logistic network of your force on '{r.get('surface')}'."
+        lines = []
+        for n in nets:
+            pers = f" (+{n['mobile_cells']} personal)" if n.get("mobile_cells") else ""
+            where = f", roboports {box(n['area'])}" if n.get("area") else ""
+            lines.append(f"Network #{n['id']}: {n['roboports']} roboport(s){pers}{where}; "
+                         f"construction robots {n['construction']['all']} ({n['construction']['available']} idle), "
+                         f"logistic robots {n['logistic']['all']} ({n['logistic']['available']} idle)")
+            for mode, st in sorted((n.get("storage") or {}).items()):
+                its = sorted((st.get("items") or {}).items(), key=lambda kv: -kv[1])
+                more = f", +{st['more_items']} more" if st.get("more_items") else ""
+                lines.append(f"  {mode}: {st['chests']} chest(s), {fmt.num(st['total'])} item(s)"
+                             + (": " + ", ".join(f"{k} {fmt.num(v)}" for k, v in its[:25]) if its else "") + more)
+            reqs = as_list(n.get("requests"))
+            if reqs:
+                lines.append(f"  open requests ({n.get('requesters', 0)} requester(s)):")
+                for q in reqs:
+                    who = "; ".join(f"{o['name']} ({g(o['x'])}, {g(o['y'])})" for o in as_list(q.get("owners")))
+                    lines.append(f"    {q['item']}: {fmt.num(q['missing'])} missing of {fmt.num(q['requested'])} "
+                                 f"(have {fmt.num(q['have'])}, {fmt.num(q['incoming'])} on the way; "
+                                 f"network stock {fmt.num(q.get('in_network', 0))}) — {who}")
+                if n.get("more_requests"):
+                    lines.append(f"    +{n['more_requests']} more")
+            else:
+                lines.append("  open requests: none")
+        if r.get("more"):
+            lines.append(f"+{r['more']} more network(s)")
+        return "\n".join(lines)
+
+    KIND_TEXT = {"machine_input": "machine input", "machine_output": "machine output"}
+
+    @tool("Where an item lies: on belts (adjacent belts merged into runs), in chests, in machines (input and output "
+          "apart), fuel slots, turrets, wagons, vehicles, roboports, inserter hands, your force's characters, and on "
+          "explored ground. Biggest places first, with positions and totals per kind. Optional area (rectangle or "
+          "circle); default the whole map.")
+    async def find_items(
+        name: Annotated[str, Field(description='item name, e.g. "uranium-238" (other qualities "name@quality")')],
+        x1: AreaX1 = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+        x: float | None = None, y: float | None = None, radius: Radius = None,
+    ) -> str:
+        p: dict[str, Any] = {"name": name}
+        p.update(area_params(x1, y1, x2, y2, x, y, radius))
+        r = await game.call("find_items", p)
+        where = area_text(r.get("area"))
+        if not r.get("total"):
+            return f"No {name} found in {where} ({r.get('searched', 0)} containers/belts searched)."
+        kinds = ", ".join(f"{KIND_TEXT.get(k, k)} {fmt.num(v)}" for k, v in sorted((r.get("by_kind") or {}).items(), key=lambda kv: -kv[1]))
+        lines = [f"{r['item']}: {fmt.num(r['total'])} in {r.get('place_count', 0)} place(s) in {where} — {kinds}."]
+        for pl in as_list(r.get("places")):
+            at = f"({g(pl['x'])}, {g(pl['y'])})"
+            if pl["kind"] == "belt":
+                lines.append(f"  {fmt.num(pl['count'])} on belts, {pl['tiles']} tile(s) {box(pl['bbox'])} ({pl['name']})")
+            elif pl["kind"] in ("machine_input", "machine_output"):
+                lines.append(f"  {fmt.num(pl['count'])} in {pl['name']} {pl['kind'].split('_')[1]} at {at}")
+            elif pl["kind"] == "character":
+                lines.append(f"  {fmt.num(pl['count'])} in character {pl.get('owner') or '?'} at {at}")
+            elif pl["kind"] == "ground":
+                lines.append(f"  {fmt.num(pl['count'])} on the ground at {at}")
+            elif pl["kind"] in ("fuel", "inserter"):
+                lines.append(f"  {fmt.num(pl['count'])} in {pl['name']} {'fuel slot' if pl['kind'] == 'fuel' else 'hand'} at {at}")
+            else:
+                lines.append(f"  {fmt.num(pl['count'])} in {pl['name']} at {at}")
+        if r.get("more"):
+            lines.append(f"  +{r['more']} smaller place(s)")
+        return "\n".join(lines)
+
+    @tool("Follow the rail line at or next to x, y through every connected piece (switches branch the trace): piece "
+          "counts, extent, open ends (with a GAP when another rail lies close to an end without connecting), branch "
+          "points, train stops, signals and trains on it.")
+    async def trace_rail(x: Coord, y: Coord) -> str:
+        r = await game.call("trace_rail", {"x": x, "y": y})
+        counts = ", ".join(f"{v} x {k}" for k, v in sorted((r.get("counts") or {}).items(), key=lambda kv: -kv[1]))
+        lines = [f"Rail line from {r['start']['name']} at ({g(r['start']['x'])}, {g(r['start']['y'])}): "
+                 f"{r['pieces']} rail piece(s) ({counts}), {box(r['bbox'])}"
+                 + (" — trace stopped at the piece limit" if r.get("truncated") else "") + "."]
+        ends = as_list(r.get("ends"))
+        lines.append(f"ends: {len(ends)}" + ("" if ends else " (a closed loop)"))
+        for e in ends:
+            t = f"  open end at ({g(e['x'])}, {g(e['y'])}) ({e['rail']} at ({g(e['rail_x'])}, {g(e['rail_y'])}))"
+            if e.get("gap"):
+                gp = e["gap"]
+                t += f" — GAP: {gp['rail']} at ({g(gp['x'])}, {g(gp['y'])}), {g(gp['distance'])} tiles away, not connected"
+            lines.append(t)
+        for b in as_list(r.get("branches"))[:30]:
+            lines.append(f"  branch at ({g(b['x'])}, {g(b['y'])}): {b['ways']} ways")
+        stops = as_list(r.get("stops"))
+        lines.append("train stops: " + (", ".join(f"{s['name']} ({g(s['x'])}, {g(s['y'])})" for s in stops) or "none"))
+        lines.append(f"signals: {r.get('signals', 0)} rail signal(s), {r.get('chain_signals', 0)} chain signal(s)")
+        trains = as_list(r.get("trains"))
+        if not trains:
+            lines.append("trains on the line: none")
+        for t in trains:
+            at = f" at ({g(t['x'])}, {g(t['y'])})" if t.get("x") is not None else ""
+            st = f" at {t['station']}" if t.get("station") else ""
+            lines.append(f"  train #{t['id']} ({t['cars']} car(s)){at}: {t['state'].replace('_', ' ')}{st}")
         return "\n".join(lines)
 
     @tool("Machines of your force in an area (explored ground) grouped by problem — no power, low power, no fuel, "
@@ -764,17 +1018,54 @@ def register(app: MCPServer, game: Game) -> None:
             out += f" ({r['note']})"
         return out
 
-    @tool("Move a gun, ammo and/or armor from your main inventory into your equipment slots, and/or unequip slots "
-          "(unequip=[\"ammo\"] moves the ammo slot's contents back to the main inventory; crafted or picked-up ammo "
-          "goes into the gun's ammo slot by itself).")
+    @tool("Set your force's whole research queue in this order. Every name is checked first; unknown, researched, "
+          "trigger (in-game action) and unavailable techs, duplicates and techs whose prerequisites are neither "
+          "researched nor earlier in the list are refused with the reason, and then nothing changes. Techs left out "
+          "are removed; the research in progress stays first when the list leaves it out.")
+    async def reorder_research(
+        queue: Annotated[list[str], Field(min_length=1, max_length=30, description="technology names, first = next")],
+    ) -> str:
+        r = await game.call("reorder_research", {"queue": queue})
+        out = f"Research queue now: {', '.join(as_list(r.get('queue'))) or 'empty'}."
+        if r.get("kept_current"):
+            out += f" {r['kept_current']} is in progress and stays first."
+        if as_list(r.get("removed")):
+            out += f" Removed from the queue: {', '.join(as_list(r['removed']))}."
+        if as_list(r.get("dropped")):
+            out += f" WARNING: the engine dropped {', '.join(as_list(r['dropped']))}."
+        if r.get("note"):
+            out += f" ({r['note']})"
+        return out
+
+    @tool("Move a gun, ammo and/or armor from your main inventory into your equipment slots, put armor equipment "
+          "(energy shields, batteries, solar panels, personal laser defense, exoskeletons, personal roboports...) "
+          "into the worn armor's grid (first free spot, like shift-click), and/or unequip slots (unequip=[\"ammo\"] "
+          "moves the ammo slot's contents back to the main inventory; \"armor_equipment\" empties the grid; crafted "
+          "or picked-up ammo goes into the gun's ammo slot by itself).")
     async def equip(gun: str | None = None, ammo: str | None = None, armor: str | None = None,
-                    unequip: list[Literal["gun", "ammo", "armor"]] | None = None) -> str:
-        if not (gun or ammo or armor or unequip):
-            raise ValueError("give gun, ammo, armor and/or unequip")
-        r = await game.call("equip", {"gun": gun, "ammo": ammo, "armor": armor, "unequip": unequip})
+                    armor_equipment: Annotated[dict[str, int] | None, Field(
+                        description='equipment item -> count into the armor grid, e.g. {"energy-shield-equipment": 2}')] = None,
+                    unequip: list[Literal["gun", "ammo", "armor", "armor_equipment"]] | None = None) -> str:
+        if not (gun or ammo or armor or armor_equipment or unequip):
+            raise ValueError("give gun, ammo, armor, armor_equipment and/or unequip")
+        params: dict[str, Any] = {"gun": gun, "ammo": ammo, "armor": armor, "unequip": unequip}
+        if armor_equipment:
+            params["armor_equipment"] = armor_equipment
+        r = await game.call("equip", params)
         moved = as_list(r.get("unequipped"))
         head = f"Moved {', '.join(moved)} to the main inventory. " if moved else ""
-        return head + f"Equipped — gun {r.get('gun') or 'none'}, ammo {fmt.items_text(r.get('ammo')) or 'none'}, armor {r.get('armor') or 'none'}."
+        out = head + f"Equipped — gun {r.get('gun') or 'none'}, ammo {fmt.items_text(r.get('ammo')) or 'none'}, armor {r.get('armor') or 'none'}."
+        placed = r.get("placed_equipment")
+        if placed:
+            out += f"\nPlaced in the armor grid: {fmt.items_text(placed)}."
+        for note in as_list(r.get("equipment_notes")):
+            out += f"\n  {note}"
+        gr = r.get("grid")
+        if gr:
+            eq = fmt.items_text(gr.get("equipment")) or "empty"
+            out += (f"\nGrid {gr.get('width')}x{gr.get('height')}: {eq}; shield {gr.get('shield', 0)}/{gr.get('max_shield', 0)}"
+                    f", batteries {gr.get('battery_mj', 0)}/{gr.get('battery_capacity_mj', 0)} MJ, solar {gr.get('solar_kw', 0)} kW.")
+        return out
 
     @tool("Leave the vehicle you are in.")
     async def exit_vehicle() -> str:
@@ -1235,17 +1526,97 @@ def register(app: MCPServer, game: Game) -> None:
             lines.append(f"{r['unexplored']} skipped on unexplored ground.")
         return "\n".join(lines)
 
-    @tool("Fight visible enemies around a point with your equipped gun (walks into range, shoots, next target); "
-          "anchored to the radius; retreats below flee_below health.")
-    async def fight(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=5, le=40)] = 20,
-                    flee_below: Annotated[float, Field(ge=0.05, le=0.9)] = 0.3,
+    @tool("Fight visible enemies around a point. On foot: with your equipped gun (walks into range, shoots, next "
+          "target); retreats below flee_below of your health. In a car or tank (drive_to first): with the vehicle's "
+          "guns and ammo — spawners and worms are shot from a stand-off point just inside the weapon's range, "
+          "outside every known worm's range (+3 tiles) and reached on a line that stays outside them; a worm that "
+          "outranges the weapon is left and named; units are shot where they are; below flee_below of the VEHICLE's "
+          "health it drives back to where the fight began. Anchored to the radius.")
+    async def fight(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=5, le=60)] = 20,
+                    flee_below: Annotated[float | None, Field(ge=0.05, le=0.9, description="default 0.3 on foot, 0.35 in a vehicle")] = None,
+                    vehicle_weapon: VehicleWeapon = "auto",
                     wait_s: WaitS = None, replace: Replace = False) -> str:
-        return await run_job({"type": "fight", "target": xy(x, y), "radius": radius, "flee_below": flee_below}, wait_s, replace)
+        task: dict[str, Any] = {"type": "fight", "target": xy(x, y), "radius": radius, "vehicle_weapon": vehicle_weapon}
+        if flee_below is not None:
+            task["flee_below"] = flee_below
+        return await run_job(task, wait_s, replace)
 
     @tool("Persistent job: guard an area — shoot enemies that come near, refill ammo turrets and repair structures "
-          "from your inventory — until cancelled. Replaces your current jobs.")
-    async def defend_area(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=8, le=32)] = 16) -> str:
-        return await run_job({"type": "defend_area", "center": xy(x, y), "radius": radius}, 0, True)
+          "from your inventory — until cancelled. In a car or tank: the parked vehicle shoots enemies within its "
+          "guns' range and does not drive (no turret service or repairs from the seat). Replaces your current jobs.")
+    async def defend_area(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=8, le=32)] = 16,
+                          vehicle_weapon: VehicleWeapon = "auto") -> str:
+        return await run_job({"type": "defend_area", "center": xy(x, y), "radius": radius,
+                              "vehicle_weapon": vehicle_weapon}, 0, True)
+
+    @tool("Service a vehicle (car, tank, locomotive...): fuel and ammo from your inventory into it, and repair it "
+          "with repair packs. Without x, y: the vehicle you sit in, else ours within 10 tiles. Walks within reach; "
+          "fuel and ammo also go in from the driver's seat; repairing is done on foot — a driver gets out, repairs "
+          "to full (or until the packs run out) and gets back in.")
+    async def service_vehicle(
+        x: float | None = None, y: float | None = None,
+        fuel: Annotated[dict[str, int] | None, Field(description='e.g. {"coal": 50}')] = None,
+        ammo: Annotated[dict[str, int] | None, Field(description='e.g. {"cannon-shell": 30, "piercing-rounds-magazine": 50}')] = None,
+        repair: bool = True,
+        wait_s: WaitS = None, replace: Replace = False,
+    ) -> str:
+        if not (fuel or ammo or repair):
+            raise ValueError("give fuel, ammo and/or repair")
+        task: dict[str, Any] = {"type": "service_vehicle", "repair": repair}
+        if fuel:
+            task["fuel"] = fuel
+        if ammo:
+            task["ammo"] = ammo
+        t = xy(x, y, "vehicle")
+        if t:
+            task["target"] = t
+        return await run_job(task, wait_s, replace)
+
+    @tool("Limit a chest or cargo wagon to its first N inventory slots (the red bar in its GUI; inserters and robots "
+          "fill no further). Without slots: remove the limit. Walks within reach.")
+    async def set_chest_limit(x: Coord, y: Coord,
+                              slots: Annotated[int | None, Field(ge=0, le=1000, description="usable slots; omit to remove the limit")] = None,
+                              wait_s: WaitS = None, replace: Replace = False) -> str:
+        task: dict[str, Any] = {"type": "set_chest_limit", "target": {"x": x, "y": y}}
+        if slots is not None:
+            task["slots"] = slots
+        return await run_job(task, wait_s, replace)
+
+    @tool("Set logistic requests of a requester or buffer chest at x, y (walks within reach) — or, without x, y, "
+          "your own character's requests (needs the force's personal logistics). Each request sets its item's slot; "
+          "other requests stay unless clear=true (clear with no requests removes them all). max (buffer chests, "
+          "characters) is the trash threshold. request_from_buffers: requester chests also take from buffer chests.")
+    async def set_logistic_request(
+        requests: Annotated[list[LogisticRequest] | None, Field(max_length=40)] = None,
+        x: float | None = None, y: float | None = None,
+        clear: bool = False,
+        request_from_buffers: bool | None = None,
+        wait_s: WaitS = None, replace: Replace = False,
+    ) -> str:
+        if not requests and not clear:
+            raise ValueError("give requests, or clear=true to remove them all")
+        task: dict[str, Any] = {"type": "set_logistic_request",
+                                "requests": [r.model_dump(exclude_none=True) for r in (requests or [])]}
+        t = xy(x, y, "chest")
+        if t:
+            task["target"] = t
+        if clear:
+            task["clear"] = True
+        if request_from_buffers is not None:
+            task["request_from_buffers"] = request_from_buffers
+        return await run_job(task, wait_s, replace)
+
+    @tool("Set an inserter's item filters (walks within reach): items in filter-slot order, mode whitelist (only "
+          "these) or blacklist (all but these); an empty list clears the filters. Fails on inserters without "
+          "filter slots.")
+    async def set_inserter_filter(x: Coord, y: Coord,
+                                  items: Annotated[list[str], Field(max_length=5, description="item names; [] clears")],
+                                  mode: Literal["whitelist", "blacklist"] | None = None,
+                                  wait_s: WaitS = None, replace: Replace = False) -> str:
+        task: dict[str, Any] = {"type": "set_inserter_filter", "target": {"x": x, "y": y}, "items": items}
+        if mode:
+            task["mode"] = mode
+        return await run_job(task, wait_s, replace)
 
     @tool("Persistent job: keep burner machines around a point fuelled from your inventory until cancelled. "
           "Replaces your current jobs.")

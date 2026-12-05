@@ -257,4 +257,116 @@ function M.cancel_research(params)
   return out
 end
 
+-- reorder_research (0.3.5): set the whole research queue in the given order.
+-- Every name is checked first; any refusal (unknown, researched, trigger
+-- tech, not available, listed twice, a prerequisite that is neither
+-- researched nor earlier in the list) refuses the call and changes nothing.
+-- The research in progress keeps its place at the head when the list leaves
+-- it out; where the list puts it, it moves (the engine keeps its progress).
+local function queue_names(force)
+  local out = {}
+  safe(function()
+    for _, t in ipairs(force.research_queue or {}) do
+      out[#out + 1] = type(t) == "string" and t or t.name
+    end
+  end)
+  return out
+end
+
+function M.reorder_research(params)
+  local list = params.queue
+  if type(list) ~= "table" or #list == 0 then
+    error('reorder_research needs at least one technology, e.g. {"queue": ["logistics-2", "steel-processing"]}')
+  end
+  local force = force_of_caller()
+  local current_name = safe(function()
+    local cr = force.current_research
+    return cr and cr.name
+  end, nil)
+
+  local wanted = {}
+  local in_list = {}
+  for _, n in ipairs(list) do if type(n) == "string" then in_list[n] = true end end
+  local keep_current = current_name and not in_list[current_name] and current_name or nil
+  if keep_current then wanted[1] = keep_current end
+  for _, n in ipairs(list) do wanted[#wanted + 1] = n end
+
+  local refused, earlier = {}, {}
+  for i, name in ipairs(wanted) do
+    local why = nil
+    if type(name) ~= "string" or name == "" then
+      why = "not a technology name"
+    else
+      local tech = safe(function() return force.technologies[name] end, nil)
+      if not tech then
+        why = "unknown technology"
+      elseif earlier[name] then
+        why = "listed twice"
+      elseif tech.researched then
+        why = "already researched"
+      elseif safe(function() return tech.prototype.research_trigger ~= nil end, false) then
+        why = "unlocks via an in-game action (trigger technology), not lab research"
+      elseif not tech.enabled then
+        why = "not available to your force (disabled)"
+      else
+        local missing = {}
+        for pname, p in pairs(tech.prerequisites or {}) do
+          if not p.researched and not earlier[pname] then missing[#missing + 1] = pname end
+        end
+        table.sort(missing)
+        if #missing > 0 then
+          why = "needs " .. table.concat(missing, ", ") .. " researched or earlier in the list"
+        end
+      end
+    end
+    if why then refused[#refused + 1] = tostring(name) .. ": " .. why end
+    if type(name) == "string" then earlier[name] = true end
+    if i == 1 and keep_current and why then
+      -- the running tech is never the caller's fault; don't refuse over it
+      refused[#refused] = nil
+    end
+  end
+  if #refused > 0 then
+    error("reorder_research refused, nothing changed:\n  " .. table.concat(refused, "\n  "))
+  end
+
+  local before = queue_names(force)
+  local head_before = current_name
+  local progress_before = safe(function() return force.research_progress or 0 end, 0)
+
+  local wrote, werr = pcall(function() force.research_queue = wanted end)
+  if not wrote then error("the engine refused the queue: " .. tostring(werr)) end
+
+  local after = queue_names(force)
+  local in_after, in_wanted = {}, {}
+  for _, n in ipairs(after) do in_after[n] = true end
+  for _, n in ipairs(wanted) do in_wanted[n] = true end
+  local dropped, removed = {}, {}
+  for _, n in ipairs(wanted) do if not in_after[n] then dropped[#dropped + 1] = n end end
+  for _, n in ipairs(before) do if not in_wanted[n] then removed[#removed + 1] = n end end
+
+  -- the head's progress must survive the rewrite (as in cancel_research)
+  local restored = false
+  local head_now = safe(function()
+    local cr = force.current_research
+    return cr and cr.name
+  end, nil)
+  if head_before and head_now == head_before then
+    local progress_now = safe(function() return force.research_progress or 0 end, 0)
+    if progress_now < progress_before then
+      restored = safe(function()
+        force.research_progress = progress_before
+        return true
+      end, false)
+    end
+  end
+
+  local out = { queue = after, current = head_now }
+  if keep_current then out.kept_current = keep_current end
+  if #removed > 0 then out.removed = removed end
+  if #dropped > 0 then out.dropped = dropped end
+  if restored then out.note = "research progress restored after the queue rewrite" end
+  return out
+end
+
 return M

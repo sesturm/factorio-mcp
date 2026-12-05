@@ -7,14 +7,16 @@
 local companion = require("scripts.companion")
 local events = require("scripts.events")
 local vision = require("scripts.vision")
+local enemy_info = require("scripts.enemies")
 
 local M = {}
 
 local MAX_DAMAGED = 30
 local MAX_CLUSTERS = 10
-local MAX_PER_CLUSTER_NAMED = 4
 local CLUSTER_CELL = 8 -- grid cell size in tiles; 8-neighbour cells merge
 local NEAREST_RADIUS = 120
+local NOT_COMBATANTS = { fire = true, stream = true, projectile = true, ["smoke-with-trigger"] = true, sticker = true,
+  ["artillery-projectile"] = true, beam = true }
 
 local function round1(v)
   return math.floor(v * 2 + 0.5) / 2
@@ -88,7 +90,7 @@ local function cluster_enemies(entities)
       local key = cx .. "," .. cy
       local cell = cells[key]
       if not cell then
-        cell = { cx = cx, cy = cy, count = 0, sx = 0, sy = 0, by_name = {}, types = {} }
+        cell = { cx = cx, cy = cy, count = 0, sx = 0, sy = 0, by_name = {}, types = {}, type_of = {} }
         cells[key] = cell
       end
       cell.count = cell.count + 1
@@ -96,6 +98,7 @@ local function cluster_enemies(entities)
       cell.sy = cell.sy + e.position.y
       cell.by_name[e.name] = (cell.by_name[e.name] or 0) + 1
       cell.types[e.type] = (cell.types[e.type] or 0) + 1
+      cell.type_of[e.name] = e.type
     end
   end
   local clusters = {}
@@ -103,7 +106,7 @@ local function cluster_enemies(entities)
     if not cell.seen then
       cell.seen = true
       local stack = { cell }
-      local count, sx, sy, by_name, types = 0, 0, 0, {}, {}
+      local count, sx, sy, by_name, types, type_of = 0, 0, 0, {}, {}, {}
       while #stack > 0 do
         local cl = table.remove(stack)
         count = count + cl.count
@@ -111,6 +114,7 @@ local function cluster_enemies(entities)
         sy = sy + cl.sy
         for n, k in pairs(cl.by_name) do by_name[n] = (by_name[n] or 0) + k end
         for n, k in pairs(cl.types) do types[n] = (types[n] or 0) + k end
+        for n, t in pairs(cl.type_of) do type_of[n] = t end
         for dx = -1, 1 do
           for dy = -1, 1 do
             if dx ~= 0 or dy ~= 0 then
@@ -128,6 +132,7 @@ local function cluster_enemies(entities)
         center = { x = round1(sx / count), y = round1(sy / count) },
         by_name = by_name,
         types = types,
+        type_of = type_of,
       }
     end
   end
@@ -173,8 +178,12 @@ function M.report(params)
   if #dry > 0 then out.turrets_no_ammo = dry end
 
   -- enemy clusters on charted ground (the map rule: own-force vision)
-  local enemies = vision.filter_known(
-    surface.find_entities_filtered({ force = game.forces.enemy }), surface, force)
+  -- combat entities only: acid puddles, streams and projectiles are noise
+  local enemies = {}
+  for _, e in ipairs(surface.find_entities_filtered({ force = game.forces.enemy })) do
+    if e.valid and not NOT_COMBATANTS[e.type] then enemies[#enemies + 1] = e end
+  end
+  enemies = vision.filter_known(enemies, surface, force)
   local clusters = cluster_enemies(enemies)
   for _, cl in ipairs(clusters) do
     local best, best_d = nil, nil
@@ -186,23 +195,32 @@ function M.report(params)
     end
     cl.nearest = best and { name = best, distance = math.floor(best_d + 0.5) } or nil
   end
+  -- closest to our things first; clusters with nothing of ours nearby after
+  -- them, closest to the character first (they used to come in table order
+  -- and fell off the MAX_CLUSTERS cut at random)
+  for _, cl in ipairs(clusters) do
+    cl.distance_character = math.floor(distance(cl.center.x, cl.center.y, c.position.x, c.position.y) + 0.5)
+  end
   table.sort(clusters, function(a, b)
     local da = a.nearest and a.nearest.distance or math.huge
     local db = b.nearest and b.nearest.distance or math.huge
-    return da < db
+    if da ~= db then return da < db end
+    return a.distance_character < b.distance_character
   end)
+  local more = math.max(0, #clusters - MAX_CLUSTERS)
   while #clusters > MAX_CLUSTERS do table.remove(clusters) end
   if #clusters > 0 then
+    -- every name, spawners, worms, units, strongest (prototype max health)
+    -- first: the old top-4-by-count list let a crowd of leftover small
+    -- biters and small worms hide the big biters of the same nest (point 29)
     for _, cl in ipairs(clusters) do
-      local names = {}
-      for n in pairs(cl.by_name) do names[#names + 1] = n end
-      table.sort(names, function(a, b) return cl.by_name[a] > cl.by_name[b] end)
+      cl.names = enemy_info.ranked(cl.by_name, cl.type_of)
       cl.top_names = {}
-      for i = 1, math.min(#names, MAX_PER_CLUSTER_NAMED) do
-        cl.top_names[i] = string.format("%dx %s", cl.by_name[names[i]], names[i])
-      end
+      for i, x in ipairs(cl.names) do cl.top_names[i] = string.format("%dx %s", x.count, x.name) end
+      cl.type_of = nil
     end
     out.enemy_clusters = clusters
+    if more > 0 then out.more_clusters = more end
   end
 
   -- recent combat evidence from the event log (reading never consumes)

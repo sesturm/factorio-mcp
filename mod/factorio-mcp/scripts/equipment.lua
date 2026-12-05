@@ -148,6 +148,100 @@ local function equip_armor(c, main, name)
   if old then give_back(c, main, old.name, old.count) end
 end
 
+
+-- ------------------------------------------------------- armor grid (0.3.5)
+
+local function armor_grid(c)
+  local grid = nil
+  pcall(function()
+    local inv = c.get_inventory(defines.inventory.character_armor)
+    local s = inv and inv[1]
+    if s and s.valid_for_read then grid = s.grid end
+  end)
+  return grid
+end
+
+-- Put equipment items (shields, batteries, solar panels, personal laser
+-- defense, exoskeletons, roboports...) from the main inventory into the worn
+-- armor's grid; the grid picks the first free spot, as shift-click does.
+-- Returns {key -> placed} and a list of notes for what didn't fit.
+local function put_equipment(c, main, map)
+  local grid = armor_grid(c)
+  if not grid then
+    error("I wear no armor with an equipment grid — equip modular or power armor first")
+  end
+  local placed, notes = {}, {}
+  local keys = {}
+  for key in pairs(map) do keys[#keys + 1] = key end
+  table.sort(keys)
+  for _, key in ipairs(keys) do
+    local want = math.floor(tonumber(map[key]) or 0)
+    local name, quality = items.parse(key)
+    local proto = prototypes.item[name]
+    if not proto then error("no item called '" .. key .. "'") end
+    local eq = proto.place_as_equipment_result
+    if not eq then error(key .. " is not armor equipment — it can't go in the grid") end
+    local n = 0
+    for _ = 1, want do
+      if items.count(main, key) == 0 then
+        notes[#notes + 1] = string.format("%s: only %d carried", key, n)
+        break
+      end
+      local ok, put = pcall(function() return grid.put({ name = eq.name, quality = quality }) end)
+      if not (ok and put) then
+        notes[#notes + 1] = string.format("%s: no free room in the grid after %d", key, n)
+        break
+      end
+      main.remove({ name = name, quality = quality, count = 1 })
+      n = n + 1
+    end
+    placed[key] = n
+  end
+  return placed, notes
+end
+
+-- Take every equipment piece out of the grid into the main inventory.
+local function take_equipment(c, main)
+  local grid = armor_grid(c)
+  if not grid then return {} end
+  local moved = {}
+  local list = {}
+  pcall(function() list = grid.take_all() or {} end)
+  for k, v in pairs(list) do
+    local name, quality, count
+    if type(v) == "table" then name, quality, count = v.name, v.quality, v.count
+    else name, count = k, v end
+    if name and count and count > 0 then
+      give_back(c, main, name, count)
+      moved[#moved + 1] = string.format("%d %s", count, items.key(name, quality))
+    end
+  end
+  return moved
+end
+
+-- The grid's contents and state for the summary.
+function M.grid_summary(c)
+  local grid = armor_grid(c)
+  if not grid then return nil end
+  local out = { equipment = {}, width = grid.width, height = grid.height }
+  pcall(function()
+    for _, it in ipairs(grid.get_contents()) do
+      local k = items.key(it.name, it.quality)
+      out.equipment[k] = (out.equipment[k] or 0) + it.count
+    end
+  end)
+  pcall(function()
+    out.shield = math.floor(grid.shield + 0.5)
+    out.max_shield = math.floor(grid.max_shield + 0.5)
+  end)
+  pcall(function()
+    out.battery_mj = math.floor(grid.available_in_batteries / 1e6 * 10 + 0.5) / 10
+    out.battery_capacity_mj = math.floor(grid.battery_capacity / 1e6 * 10 + 0.5) / 10
+  end)
+  pcall(function() out.solar_kw = math.floor(grid.get_generator_energy() * 60 / 1000 + 0.5) end)
+  return out
+end
+
 -- ------------------------------------------------------------ read helpers
 
 -- Currently usable gun: name, slot index — or nil when no gun is equipped.
@@ -229,6 +323,7 @@ function M.summary(c)
       out.armor = armor_inv[1].name
     end
   end)
+  out.grid = M.grid_summary(c)
   return out
 end
 
@@ -240,19 +335,27 @@ local SLOT_INV = { gun = "character_guns", ammo = "character_ammo", armor = "cha
 local function unequip(c, kinds)
   local main = c.get_main_inventory()
   local moved = {}
+  -- the grid first: taking the armor off would carry its equipment along
   for _, kind in ipairs(kinds) do
-    local def = SLOT_INV[kind]
-    if not def then error("unequip takes gun, ammo and/or armor, not '" .. tostring(kind) .. "'") end
-    local inv = c.get_inventory(defines.inventory[def])
-    if inv then
-      for i = 1, #inv do
-        local st = inv[i]
-        if st and st.valid_for_read then
-          local name, count = st.name, st.count
-          local put = main.insert(st)
-          if put > 0 then
-            st.count = count - put
-            moved[#moved + 1] = string.format("%d %s", put, name)
+    if kind == "armor_equipment" then
+      for _, m in ipairs(take_equipment(c, main)) do moved[#moved + 1] = m end
+    end
+  end
+  for _, kind in ipairs(kinds) do
+    if kind ~= "armor_equipment" then
+      local def = SLOT_INV[kind]
+      if not def then error("unequip takes gun, ammo, armor and/or armor_equipment, not '" .. tostring(kind) .. "'") end
+      local inv = c.get_inventory(defines.inventory[def])
+      if inv then
+        for i = 1, #inv do
+          local st = inv[i]
+          if st and st.valid_for_read then
+            local name, count = st.name, st.count
+            local put = main.insert(st)
+            if put > 0 then
+              st.count = count - put
+              moved[#moved + 1] = string.format("%d %s", put, name)
+            end
           end
         end
       end
@@ -265,14 +368,14 @@ function M.equip(params)
   local c = companion.require_companion()
   if type(params.unequip) == "table" and #params.unequip > 0 then
     local moved = unequip(c, params.unequip)
-    if params.gun == nil and params.ammo == nil and params.armor == nil then
+    if params.gun == nil and params.ammo == nil and params.armor == nil and params.armor_equipment == nil then
       local out = M.summary(c)
       out.unequipped = moved
       return out
     end
   end
-  if params.gun == nil and params.ammo == nil and params.armor == nil then
-    error("equip needs at least one of gun, ammo, armor — item names from my inventory,"
+  if params.gun == nil and params.ammo == nil and params.armor == nil and params.armor_equipment == nil then
+    error("equip needs at least one of gun, ammo, armor, armor_equipment — item names from my inventory,"
       .. " e.g. gun=\"pistol\", ammo=\"firearm-magazine\"")
   end
   local main = c.get_main_inventory()
@@ -291,12 +394,20 @@ function M.equip(params)
     checked_item(params.armor, "armor")
     equip_armor(c, main, params.armor)
   end
+  local placed, notes
+  if params.armor_equipment ~= nil then
+    if type(params.armor_equipment) ~= "table" then error("armor_equipment must be {item: count}") end
+    placed, notes = put_equipment(c, main, params.armor_equipment)
+  end
   -- Selecting a gun slot can fail while its ammo slot is empty — retry now
   -- that ammo may have been loaded.
   if gun_slot then
     pcall(function() c.selected_gun_index = gun_slot end)
   end
-  return M.summary(c)
+  local out = M.summary(c)
+  if placed then out.placed_equipment = placed end
+  if notes and #notes > 0 then out.equipment_notes = notes end
+  return out
 end
 
 return M

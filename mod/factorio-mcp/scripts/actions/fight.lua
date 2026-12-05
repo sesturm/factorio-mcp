@@ -5,12 +5,13 @@ local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local equipment = require("scripts.equipment")
 local walk = require("scripts.actions.walk")
+local vehicle_fight = require("scripts.actions.vehicle_fight")
 
 local M = {}
 
 local ENEMY_TYPES = { "unit", "unit-spawner", "turret" }
 local DEFAULT_RADIUS = 20
-local MAX_RADIUS = 40
+local MAX_RADIUS = 60
 local DEFAULT_FLEE_BELOW = 0.3
 
 local function stop_shooting(c)
@@ -50,6 +51,12 @@ end
 
 function M.start(task)
   local c = companion.require_companion()
+  local car = vehicle_fight.in_vehicle(c)
+  if car then
+    task.radius = math.min(tonumber(task.radius) or DEFAULT_RADIUS, MAX_RADIUS)
+    vehicle_fight.start(task, c, car)
+    return
+  end
   local gun = equipment.current_gun(c)
   if not gun then
     error("equip a gun first — I have none. Give me e.g. a pistol and use equip")
@@ -92,6 +99,7 @@ function M.tick(task)
   if not c then
     return { status = "failed", detail = "the companion character is gone" }
   end
+  if task._vfight then return vehicle_fight.tick(task, c) end
   local f = task._fight
 
   -- Low health → break off and retreat toward a player (or the spawn point).

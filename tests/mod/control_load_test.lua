@@ -73,6 +73,10 @@ if ok then
   check(rpc.handlers["check_inventory"] ~= nil and rpc.handlers["enqueue"] ~= nil, "core RPCs are registered")
   check(rpc.handlers["order_deconstruction"] ~= nil and rpc.handlers["cancel_deconstruction"] ~= nil,
     "robot deconstruction orders are registered (0.3.3)")
+  for _, m in ipairs({ "resource_report", "enemy_overview", "logistic_network", "find_items", "trace_rail",
+    "reorder_research" }) do
+    check(rpc.handlers[m] ~= nil, m .. " is registered (0.3.5)")
+  end
 end
 
 -- The doctrine, enforced on the source: engine-side event filters are

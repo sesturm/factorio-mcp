@@ -182,5 +182,71 @@ do -- regression: queueing still works and still refuses duplicates
   check(e and e:find("already in the research queue"), "queued tech refused on duplicate queue")
 end
 
+-- --------------------------------------------------------- reorder_research (0.3.5)
+
+local function names(q)
+  local out = {}
+  for _, t in ipairs(q) do out[#out + 1] = type(t) == "string" and t or t.name end
+  return table.concat(out, ",")
+end
+
+do -- sets the order; the running tech moves where the list puts it
+  local force = fresh_force({ t_logi2, t_oil })
+  game = { forces = { player = force } }
+  local r = research.reorder_research({ queue = { "steel-processing", "fast-inserter", "logistics-2" } })
+  check(names(force.research_queue) == "steel-processing,fast-inserter,logistics-2", "reorder: queue written in the given order")
+  check(table.concat(r.queue, ",") == "steel-processing,fast-inserter,logistics-2", "reorder: reply reads the queue back")
+  check(r.removed and r.removed[1] == "oil-processing", "reorder: techs left out of the list are reported as removed")
+  check(not r.kept_current, "reorder: the running tech was in the list, nothing kept extra")
+end
+
+do -- the running tech stays at the head when the list leaves it out
+  local force = fresh_force({ t_logi2, t_oil })
+  game = { forces = { player = force } }
+  local r = research.reorder_research({ queue = { "steel-processing", "oil-processing" } })
+  check(names(force.research_queue) == "logistics-2,steel-processing,oil-processing", "reorder: running tech kept first")
+  check(r.kept_current == "logistics-2", "reorder: says it kept the running tech")
+end
+
+do -- every refusal with its reason, nothing changed
+  local force = fresh_force({ t_logi2, t_oil })
+  game = { forces = { player = force } }
+  local e = err_of(function()
+    research.reorder_research({ queue = { "fast-inserter", "automation", "logistics", "nope",
+      "electric-energy-distribution-2", "steel-processing", "steel-processing" } })
+  end)
+  check(e and e:find("nothing changed"), "reorder: refusal changes nothing")
+  check(e and e:find("fast%-inserter: needs steel%-processing"), "reorder: missing prerequisite named (must come earlier)")
+  check(e and e:find("automation: .*in%-game action"), "reorder: trigger tech refused")
+  check(e and e:find("logistics: already researched"), "reorder: researched tech refused")
+  check(e and e:find("nope: unknown technology"), "reorder: unknown tech refused")
+  check(e and e:find("electric%-energy%-distribution%-2: .*not available"), "reorder: disabled tech refused")
+  check(e and e:find("steel%-processing: listed twice"), "reorder: duplicate refused")
+  check(names(force.research_queue) == "logistics-2,oil-processing", "reorder: queue untouched after a refusal")
+  e = err_of(function() research.reorder_research({ queue = {} }) end)
+  check(e and e:find("at least one"), "reorder: an empty list is refused")
+end
+
+do -- engine-dropped entries are reported; head progress guarded
+  local real = fresh_force({ t_logi2, t_oil })
+  local force = setmetatable({}, {
+    __index = function(_, k) return real[k] end,
+    __newindex = function(t, k, v)
+      if k == "research_queue" then
+        local kept = {}
+        for _, x in ipairs(v) do if x ~= "oil-processing" and x ~= t_oil then kept[#kept + 1] = x end end
+        rawset(real, k, kept)
+        real.research_progress = 0
+        return
+      end
+      rawset(real, k, v)
+    end,
+  })
+  game = { forces = { player = force } }
+  local r = research.reorder_research({ queue = { "logistics-2", "steel-processing", "oil-processing" } })
+  check(r.dropped and r.dropped[1] == "oil-processing", "reorder: engine-dropped tech reported")
+  check(force.research_progress == 0.4, "reorder: head progress restored after the rewrite")
+end
+
 print(failures == 0 and "research_test: all ok" or ("research_test: " .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)

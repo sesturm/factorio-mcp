@@ -16,6 +16,7 @@ local drive = require("scripts.actions.drive")
 local build_plan = require("scripts.actions.build_plan")
 local deconstruct = require("scripts.actions.deconstruct")
 local fight = require("scripts.actions.fight")
+local configure = require("scripts.actions.configure")
 
 local M = {}
 
@@ -48,6 +49,10 @@ local runners = {
   say = require("scripts.actions.say"),
   measure_belt = require("scripts.belts").measure,
   pick_up = require("scripts.actions.pickup"),
+  service_vehicle = require("scripts.actions.vehicle_service"),
+  set_chest_limit = configure.set_chest_limit,
+  set_logistic_request = configure.set_logistic_request,
+  set_inserter_filter = configure.set_inserter_filter,
 }
 
 -- One lane (queue + active) per companion; tasks in different lanes run in
