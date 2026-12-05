@@ -139,6 +139,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "factory_overview": (0, 3, 2),  # introduced in mod 0.3.2
     "area_report": (0, 3, 2),  # introduced in mod 0.3.2
     "cancel_deconstruction": (0, 3, 3),  # introduced in mod 0.3.3 (deconstruct mode="robots" checks itself)
+    "route_rail": (0, 3, 4),  # introduced in mod 0.3.4
 }
 
 
@@ -1393,6 +1394,136 @@ def register(app: MCPServer, game: Game) -> None:
         return await route("pipe", {"from": start.model_dump(exclude_none=True), "to": end.model_dump(exclude_none=True), "allow_underground": allow_underground,
                                     "clear_obstacles": clear_obstacles, "margin": margin, "avoid": avoid},
                            build, wait_s, replace)
+
+    def rail_lines(r: dict[str, Any]) -> list[str]:
+        """The route_rail report: counts by rail type, legs and corners, bill,
+        trees to fell and what blocks the line."""
+        pl = as_list(r.get("placements"))
+        legs, corners = as_list(r.get("legs")), as_list(r.get("corners"))
+        counts = r.get("counts") or {}
+        rails = [n for n in ("straight-rail", "half-diagonal-rail", "curved-rail-a", "curved-rail-b") if counts.get(n)]
+        first, last = (legs[0]["from"], legs[-1]["to"]) if legs else ({}, {})
+        n_rails = sum(int(counts[n]) for n in rails)
+        stops = int(counts.get("train-stop") or 0)
+        todo = sum(1 for p in pl if p.get("status") in ("free", "fell"))
+        lines = [f"Rail line ({first.get('x')}, {first.get('y')}) -> ({last.get('x')}, {last.get('y')}): "
+                 f"{len(legs)} leg(s), {len(corners)} corner(s), {n_rails} pieces: "
+                 + ", ".join(f"{counts[n]} x {n}" for n in rails)
+                 + (f" (+ {stops} train-stop)" if stops else "") + "."]
+        n_blocked = r.get("blocked_count") or len(as_list(r.get("blocked")))
+        lines.append(f"To place: {todo}{f' (+ {n_blocked} blocked)' if n_blocked else ''}; "
+                     f"already built: {r.get('already_built', 0)}"
+                     + (f"; ghosts already there: {r['already_ghosts']}" if r.get("already_ghosts") else "") + ".")
+        for i, leg in enumerate(legs, start=1):
+            run = [p for p in pl if p.get("kind") == "straight" and p.get("leg") == i]
+            if run:
+                a, b = run[0], run[-1]
+                lines.append(f"  {len(run)} x straight-rail {leg.get('heading')} ({a['x']}, {a['y']})–({b['x']}, {b['y']})")
+            if i <= len(corners):
+                k = corners[i - 1]
+                parts = [f"{p['entity']} ({p['x']}, {p['y']}) dir {p['direction']}" for p in pl if p.get("corner") == i]
+                lines.append(f"  corner ({k['x']}, {k['y']}): {k['turn']} turn {k['from']} -> {k['to']}: " + "; ".join(parts))
+        for p in pl:
+            if p.get("kind") == "stop":
+                lines.append(f"  train-stop ({p['x']}, {p['y']}) facing {p.get('direction')} at the {p.get('at')} "
+                             "(right-hand side of arriving trains)")
+        lines.append("Bill: " + (fmt.items_text(r.get("bill")) or "nothing") + ".")
+        if r.get("missing"):
+            lines.append("Missing from your inventory: " + fmt.items_text(r["missing"]) + ".")
+        unavailable = as_list(r.get("unavailable"))
+        if unavailable:
+            lines.append("Not craftable now (recipe not unlocked) and not carried: " + ", ".join(unavailable) + ".")
+        trees = as_list(r.get("trees"))
+        if trees:
+            lines.append(f"{len(trees)} tree(s)/rock(s) to fell (felled while building; robots get them marked): "
+                         + ", ".join(f"{t['name']} ({t['x']:.1f}, {t['y']:.1f})" for t in trees[:10])
+                         + ("…" if len(trees) > 10 else ""))
+        blocked = as_list(r.get("blocked"))
+        if blocked:
+            n = r.get("blocked_count") or len(blocked)
+            lines.append(f"Blocked ({n}):")
+            lines.extend("  " + b for b in blocked[:20])
+            if n > 20:
+                lines.append(f"  … and {n - 20} more")
+        return lines
+
+    @tool("Lay a railway along waypoints: straight legs along x or y joined by 90° curves (each curve = curved-rail-a, "
+          "curved-rail-b, curved-rail-b, curved-rail-a; a curve reaches 13 tiles along each arm from its corner). "
+          "Waypoints are track centre points on the 2x2 rail grid — ODD x and y, like the existing track: the first "
+          "and last are the end rails' centres, the ones between are corners (legs >= 14 from an end to a corner, "
+          ">= 26 between corners). dry_run=true lists every placement, counts by rail type, the bill, trees/rocks to "
+          "fell and the buildings in the way, and builds nothing. mode=\"hand\": build jobs like build_plan (walking, "
+          "reach, rails from your inventory — a curve piece takes 3 — auto-crafted if missing, trees felled). "
+          "mode=\"ghosts\": lay the line as ghosts for construction robots. A blocked line is never built. Pieces "
+          "already there are skipped, so a call can continue an earlier one. train_stop places a train stop beside "
+          "the end rail(s), on the right-hand side of arriving trains.")
+    async def route_rail(
+        waypoints: Annotated[list[Point], Field(min_length=2, max_length=20, description="start, corners..., end (odd x/y)")],
+        mode: Annotated[Literal["hand", "ghosts"], Field(description="hand = you build it; ghosts = robots build it")] = "hand",
+        train_stop: Annotated[Literal["none", "start", "end", "both"], Field(
+            description="place a train stop beside the start and/or end rail for trains arriving there")] = "none",
+        dry_run: bool = False,
+        wait_s: WaitS = None,
+        replace: Replace = False,
+    ) -> str:
+        params = {"waypoints": [{"x": p.x, "y": p.y} for p in waypoints], "train_stop": train_stop,
+                  "mode": "ghosts" if mode == "ghosts" and not dry_run else "plan"}
+        r = await game.call("route_rail", params)
+        lines = rail_lines(r)
+        if dry_run:
+            lines.append("Dry run: nothing was built. Call again without dry_run to build (mode hand or ghosts).")
+            return "\n".join(lines)
+        if mode == "ghosts":
+            if r.get("refused"):
+                raise ToolError("\n".join(lines) + f"\nNo ghosts placed: {r['refused']}.")
+            lines.append(f"Placed {r.get('placed', 0)} ghost(s)"
+                         + (f"; {r['trees_marked']} tree(s)/rock(s) marked for removal" if r.get("trees_marked") else "")
+                         + ".")
+            failed = as_list(r.get("failed"))
+            if failed:
+                lines.append(f"Ghost placement failed ({len(failed)}): " + "; ".join(failed[:10]))
+            if r.get("placed"):
+                lines.append(f"Robot coverage: {r.get('covered', 0)} inside a logistic network, {r.get('uncovered', 0)} "
+                             f"outside ({r.get('construction_robots', 0)} construction robots there, "
+                             f"{r.get('available_robots', 0)} idle). Ghosts outside any network wait for one.")
+            return "\n".join(lines)
+        if as_list(r.get("blocked")):
+            raise ToolError("\n".join(lines) + "\nNot building: the line is blocked — clear it, or move the waypoints.")
+        if as_list(r.get("unavailable")):
+            raise ToolError("\n".join(lines) + "\nNot building: the line needs items you neither carry nor can craft.")
+        todo = [p for p in as_list(r.get("placements")) if p.get("status") in ("free", "fell")]
+        if not todo:
+            lines.append("Nothing to build: every piece is already there.")
+            return "\n".join(lines)
+        b = await game.bridge()
+        if replace:
+            game.new_queue()
+        chain = game.queue
+        ids: list[int] = []
+        tasks = [{"type": "build_plan", "stop_on_error": True, "auto_craft": True, "steps": [
+            {"item": p["item"], "entity": p["entity"], "position": {"x": p["x"], "y": p["y"]}, "direction": p["direction"]}
+            for p in todo[i:i + 100]]} for i in range(0, len(todo), 100)]
+        for k, t in enumerate(tasks):
+            res = await b.enqueue(t, replace=replace and k == 0, quiet=k < len(tasks) - 1, chain=chain)
+            if res.get("cancelled"):
+                if not ids:
+                    raise skipped()
+                game.new_queue()
+                raise ToolError("an earlier step of the rail build failed; the rest was cancelled — see get_events")
+            ids.append(int(res["task_id"]))
+        lines.append(f"Building as jobs #{ids[0]}–#{ids[-1]} ({len(tasks)} job(s)).")
+        waited = wait_default(wait_s)
+        if waited <= 0:
+            return "\n".join(lines)
+        res = await b.wait_job(ids[-1], waited)
+        if res.status == "cancelled":
+            for jid in ids:
+                jr = await b.job(jid)
+                if jr.status == "failed":
+                    game.new_queue()
+                    raise ToolError("\n".join(lines) + f"\nJob #{jid} ({jr.type}) failed: {jr.detail}; the rest was cancelled.")
+        lines.append(describe(res, waited))
+        return "\n".join(lines)
 
     @tool("Status of one of your jobs, or (without job_id) your running job, queue and recently finished jobs.")
     async def job_status(job_id: int | None = None) -> str:

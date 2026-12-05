@@ -66,6 +66,21 @@ local function malformed(step)
   return nil
 end
 
+-- Items one step consumes: 1, or what its entity takes to place when the
+-- step names one (a curved rail takes 3 rail items, a half-diagonal 2).
+local function step_cost(step)
+  if not step.entity then return 1 end
+  local ep = prototypes.entity[step.entity]
+  local list
+  pcall(function() list = ep and ep.items_to_place_this end)
+  local base = items.parse(step.item)
+  for _, it in ipairs(list or {}) do
+    if it.name == base then return math.max(1, math.floor(it.count or 1)) end
+  end
+  return 1
+end
+M.step_cost = step_cost
+
 function M.start(task)
   local c = companion.require_companion()
   if type(task.steps) ~= "table" or #task.steps == 0 then
@@ -90,6 +105,7 @@ function M.start(task)
 
   for _, step in ipairs(task.steps) do
     step.direction = math.floor(tonumber(step.direction) or 0) % 16
+    step._cost = step_cost(step)
     -- Snap to the tile grid (not for blueprint steps, whose positions are exact).
     if not step.entity then
       local ip = prototypes.item[(items.parse(step.item))]
@@ -117,7 +133,7 @@ function M.start(task)
   if task.auto_craft then
     local needed = {}
     for _, step in ipairs(task.steps) do
-      needed[step.item] = (needed[step.item] or 0) + 1
+      needed[step.item] = (needed[step.item] or 0) + (step._cost or 1)
     end
     local names = {}
     for name in pairs(needed) do names[#names + 1] = name end
@@ -306,8 +322,14 @@ function M.tick(task)
   if not place_result then
     return advance(task, false, step.item .. " is not a placeable item")
   end
-  if items.count(c, step.item) == 0 then
+  local cost = step._cost or 1
+  local have = items.count(c, step.item)
+  if have == 0 then
     return advance(task, false, "I don't have any " .. step.item .. " left in my inventory")
+  end
+  if have < cost then
+    return advance(task, false, string.format("a %s takes %d %s and I have only %d left",
+      step.entity or step.item, cost, step.item, have))
   end
 
   local reached = approach.ensure(task, c, step.position, c.build_distance)
@@ -372,7 +394,7 @@ function M.tick(task)
       "placing %s at (%.1f, %.1f) failed unexpectedly — try a slightly different spot",
       step.item, step.position.x, step.position.y))
   end
-  c.remove_item(items.spec(step.item, 1))
+  c.remove_item(items.spec(step.item, cost))
   task._placed = task._placed + 1
   provenance.record(built, "placed" .. (DIR_NAMES[step.direction] and (" facing " .. DIR_NAMES[step.direction]) or ""), task)
   if built.valid and built.type == "underground-belt" then

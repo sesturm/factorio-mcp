@@ -91,7 +91,7 @@ Claude Code (`.mcp.json` in the project), one entry per agent:
 
 Without a native MCP client, `factorio-mcp call TOOL '{json}' TOOL2 …` runs tool calls through a real MCP client session.
 
-## Tools (62)
+## Tools (63)
 
 | Group | Tools |
 |---|---|
@@ -101,14 +101,14 @@ Without a native MCP client, `factorio-mcp call TOOL '{json}' TOOL2 …` runs to
 | Chat and events | `read_chat`, `get_events`, `wait_for_events` (long-poll), `say`, `set_status` (a line for people watching) |
 | Instant actions | `start_research`, `cancel_deconstruction` (takes robot deconstruction marks back; 0.3.3), `cancel_research` (removes a queued, not-yet-started tech), `equip`, `exit_vehicle`, `set_train_schedule`, `respawn` |
 | Jobs | `walk_to`, `drive_to`, `follow_player`, `mine`, `place_entity`, `craft_items`, `insert_items`, `extract_items`, `stash_items` (everything except the kept items into a container), `pick_up` (ground items within a radius — walking past doesn't pick them up), `set_recipe`, `set_splitter` (input/output priority, filter; 0.2.24), `rotate_entity`, `build_plan` (up to 100 steps, `dry_run`), `run_plan` (chained steps, including `wait_until`), `wait_until` (seconds, an item count in an entity or your inventory, or a research), `deconstruct` (hand demolition with a power guard; `mode="robots"` instead marks the targets for construction robots at any distance on explored ground, power guard included, and reports targets outside every robot area — instant, needs 0.3.3), `fight`, `defend_area`, `keep_fueled` |
-| Routing and belt checks | `route_belt`, `route_pipe` (plan on explored ground; `build=true` queues normal build jobs), `trace_belt` (a line's legs, ends, feeders and takers, and each lane's contents and fill %, counted once per transport line — a 2.0 line can span multiple tiles), `measure_belt` (items/min passing a tile, per lane, against capacity; flowing, backed up or empty — "empty" with items on it means nothing new entered its line) |
+| Routing and belt checks | `route_belt`, `route_pipe` (plan on explored ground; `build=true` queues normal build jobs), `route_rail` (railway along waypoints with 90° curves, optional train stops; `dry_run`, hand build or `mode="ghosts"`; 0.3.4), `trace_belt` (a line's legs, ends, feeders and takers, and each lane's contents and fill %, counted once per transport line — a 2.0 line can span multiple tiles), `measure_belt` (items/min passing a tile, per lane, against capacity; flowing, backed up or empty — "empty" with items on it means nothing new entered its line) |
 | Job control | `job_status`, `job_wait`, `job_cancel` |
 
 Other conventions:
 - Items of non-normal quality are written `name@quality`.
 - Directions are 16-way: 0 = N, 4 = E, 8 = S, 12 = W.
 - Every tool result carries an `ALERTS:` line when the force's warning counts changed since that character's last call (e.g. `ALERTS: no-power 38 (+38 since your last call)`); steady state is silent, so any call — walk, scan, placement — surfaces a new problem immediately (mod 0.2.19+; silent against older mods). `waiting-for-space-in-destination` never triggers it (expected back-pressure while building) and only rides as a trailing summary count. Not to be confused with the `alerts` tool (the game's alert panel): this line is map_warnings deltas; `map_warnings` gives the full punch list with positions. The trigger threshold per category is tunable at runtime with the server's `/alerts-threshold` console command (default: fire at |Δ| ≥ 1).
-- The client advertises only tools the live server's mod can run (`pick_up` needs 0.2.18+, `list_technologies`/`cancel_research` need 0.2.21+, `cancel_deconstruction` and `deconstruct mode="robots"` need 0.3.3+; held back against older mods with an honest version error instead of the mod's `unknown task type`).
+- The client advertises only tools the live server's mod can run (`pick_up` needs 0.2.18+, `list_technologies`/`cancel_research` need 0.2.21+, `cancel_deconstruction` and `deconstruct mode="robots"` need 0.3.3+, `route_rail` needs 0.3.4+; held back against older mods with an honest version error instead of the mod's `unknown task type`).
 - The wire protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 - A comparison with the other Factorio MCPs is in [research/factorio-agent/11-comparison.md](../research/factorio-agent/11-comparison.md).
 
@@ -138,6 +138,17 @@ Other conventions:
 - The (tile, direction) state space and the underground-edge model follow [Factorio-SAT](https://github.com/R-O-C-K-E-T/Factorio-SAT)'s belt-routing encoding (GPL-3.0).
 
 This is a personal research project and is not distributed. The router's Lua is our own code, written from those designs; where the designs are GPL-3.0, treat `mod/factorio-mcp/scripts/route/` as GPL-3.0-or-later.
+
+### Rails
+
+`route_rail` lays a railway along waypoints: straight legs along x or y, joined by 90° curves. There is no search; the waypoints are the line.
+
+- **Grid.** 2.x rails sit on a 2×2 grid. Waypoints are track centre points with **odd** x and y, like the existing track (straight rails at (-51,-123), (-121,-201)). The first and last waypoint are the centres of the end rails; the ones between are corners, where the two track centre lines cross.
+- **Curves.** A 90° turn is `curved-rail-a`, `curved-rail-b`, `curved-rail-b`, `curved-rail-a` and reaches 13 tiles along each arm from its corner; the first straight rail of an arm is centred 14 tiles from the corner. So a leg needs ≥ 14 tiles from an end to a corner and ≥ 26 between two corners. The geometry (`scripts/rail_geometry.lua`) is the Kohlebahn curve at corner (-121,-123) turned by quarter turns; every rail type's end points were measured in game with `get_rail_end`. Diagonal track and junctions are not built.
+- **Cost.** A curve piece takes 3 `rail` items (`items_to_place_this`), a straight 1. `build_plan` and `build_blueprint` consume that many per entity step since 0.3.4; before, a curve piece took only 1.
+- **Check.** `dry_run=true` lists every placement, the counts per rail type, the bill, trees and rocks to fell, and what blocks the line (buildings, belts, foreign rails that can't cross, water, unexplored ground). Pieces already built, or already laid as ghosts, are skipped, so a call can continue an earlier one.
+- **Building.** `mode="hand"` queues `build_plan` jobs of 100 pieces: walking, reach, rails from the inventory (auto-crafted when the recipe is unlocked), trees and rocks in a piece's footprint felled first. `mode="ghosts"` lays the whole line as ghosts for construction robots and marks the trees and rocks. A blocked line is never built, in either mode.
+- **Train stops.** `train_stop` = `start`, `end` or `both` puts a stop beside the end rail(s): 2 tiles to the right of trains arriving there, facing their direction, as the game places it (eastbound → south side, westbound → north side). Stop names stay the game's random names; read them with `list_trains`. To place a stop by hand: next to a straight rail centred at (x, y), on the right-hand side of the arriving train, 2 tiles from the centre line, direction = travel direction, e.g. `place_entity train-stop (x, y+2) direction 4` for eastbound trains on a horizontal track.
 
 ## Watching agents in game
 

@@ -65,8 +65,10 @@ local function normalize(holder)
       max_y = math.max(max_y, pos.y)
       local place_items = try(function() return proto.items_to_place_this end)
       local item_name = (place_items and place_items[1] and place_items[1].name) or e.name
+      local item_count = (place_items and place_items[1] and place_items[1].count) or 1
       local item_key = items.key(item_name, e.quality)
-      needed[item_key] = (needed[item_key] or 0) + 1
+      -- a curved rail takes 3 rail items, a half-diagonal 2
+      needed[item_key] = (needed[item_key] or 0) + math.max(1, item_count)
       list[#list + 1] = {
         name = e.name,
         item = item_key,
@@ -423,6 +425,8 @@ end
 -- like build_blueprint: the print's top-left entity lands on (anchor.x,
 -- anchor.y). Instant; reports ghosts placed, entities that didn't fit, and
 -- whether a robot network covers them.
+-- How many of these ghosts a logistic network covers, and its robots (also
+-- used by route_rail's ghost mode).
 local function ghost_report(c, ghosts)
   local covered, uncovered, nets = 0, 0, {}
   for _, g in ipairs(ghosts) do
@@ -444,6 +448,8 @@ local function ghost_report(c, ghosts)
   end
   return { covered = covered, uncovered = uncovered, construction_robots = bots, available_robots = avail }
 end
+
+M.ghost_report = ghost_report
 
 function M.place_ghosts(params)
   local c = companion.require_companion()

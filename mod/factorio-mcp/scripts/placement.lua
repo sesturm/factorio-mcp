@@ -1,9 +1,18 @@
 -- Why can_place_entity said no, as specifically as we can tell. Shared by
 -- can_place (spatial.lua), place (actions/build.lua) and build_plan.
+local rail_geometry = require("scripts.rail_geometry")
+
 local M = {}
 
 -- The prototype's collision box at `pos`; quarter turns swap the axes.
+-- Curved and diagonal rails get a box around the piece itself (their
+-- collision box is turned by eighths, which this axis swap can't express).
 function M.footprint(proto, pos, direction)
+  local d0 = math.floor(tonumber(direction) or 0) % 16
+  if proto.name and (proto.name ~= "straight-rail" or d0 % 4 ~= 0) then
+    local fp = rail_geometry.footprint(proto.name, pos, d0, 0.75)
+    if fp then return fp end
+  end
   local box = proto.collision_box
   local lt, rb = box.left_top, box.right_bottom
   local d = math.floor(tonumber(direction) or 0) % 16
