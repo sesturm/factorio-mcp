@@ -240,6 +240,9 @@ def test_summary_single_line_passes_through():
     assert summarize_alerts([]) == []
 
 
+HDR = "ALERTS ({n} reports during this call; last reported count and net change over the reported window): "
+
+
 def test_summary_folds_final_counts_and_net_change():
     lines = [
         "ALERTS: no-power 38 (+38 since your last call), no-fuel 3 (+1), waiting-for-space-in-destination 400",
@@ -250,11 +253,10 @@ def test_summary_folds_final_counts_and_net_change():
     out = summarize_alerts(lines)
     assert len(out) == 1
     line = out[0]
-    assert line.startswith("ALERTS (4 reports during this call, net of what was reported; last reported counts): ")
-    # no-power came and went (net 0): left out; largest mover first
-    assert "no-power" not in line
-    assert "full-output 7 (+7 since your last call)" in line
-    assert "no-fuel" not in line  # 2 - 1 ... net +1 -2 +1 = 0
+    assert line.startswith(HDR.format(n=4))
+    assert "no-power" not in line and "no-fuel" not in line  # net 0
+    assert "full-output 7 (+7)" in line
+    assert "since your last call" not in line  # the window is the reported one, not the call
     assert line.endswith("waiting-for-space-in-destination 415")
 
 
@@ -262,25 +264,27 @@ def test_summary_orders_by_size_and_caps_items():
     lines = [f"ALERTS: c{i}-x {i} (+{i} since your last call)" for i in range(1, 9)]
     lines.append("ALERTS: c1-x 3 (+2 since your last call)")
     line = summarize_alerts(lines)[0]
-    assert line.startswith("ALERTS (9 reports during this call, net of what was reported; last reported counts): c8-x 8 (+8 since your last call), c7-x 7 (+7), ")
+    assert line.startswith(HDR.format(n=9) + "c8-x 8 (+8), c7-x 7 (+7), ")
     assert line.count("(+") == 5 and line.endswith("+3 more")
-    assert "c1-x" not in line  # net +3 is below the five largest movers
+    assert "c1-x" not in line
 
 
 def test_summary_all_back_to_start():
     lines = ["ALERTS: no-power 4 (+4 since your last call)", "ALERTS: no-power 0 (-4 since your last call)"]
-    assert summarize_alerts(lines) == ["ALERTS (2 reports during this call, net of what was reported; last reported counts): the reported changes net to zero (changes below the report threshold are not shown)"]
+    line = summarize_alerts(lines)[0]
+    assert "last count matches its count before its first report" in line
+    assert "below the report threshold are not shown" in line
+    assert "back where" not in line and "net to zero" not in line
 
 
 def test_summary_notes_cut_digests():
     lines = ["ALERTS: a-b 1 (+1 since your last call), +2 more", "ALERTS: a-b 2 (+1 since your last call)"]
-    assert summarize_alerts(lines) == [
-        "ALERTS (2 reports during this call, net of what was reported; last reported counts): a-b 2 (+2 since your last call), smaller changes not itemized"]
+    line = summarize_alerts(lines)[0]
+    assert "a-b 2 (+2)" in line and "were cut ('+N more')" in line
 
 
 def test_summary_hidden_middle_change_keeps_true_net():
-    # no-power 0 -> 1 -> 2 -> 1, the middle step hidden by '+N more':
-    # summing the shown deltas would give 0; the boundary counts give +1.
+    # no-power 0 -> 1 -> 2 -> 1, the middle step hidden by '+N more'
     lines = [
         "ALERTS: no-power 1 (+1 since your last call)",
         "ALERTS: a-b 50 (+50 since your last call), +1 more",
@@ -288,31 +292,37 @@ def test_summary_hidden_middle_change_keeps_true_net():
     ]
     line = summarize_alerts(lines)[0]
     assert "no-power 1 (≈+1)" in line
-    assert "back where they were" not in line
+    assert "back where" not in line
 
 
-def test_summary_threshold_hidden_step_not_called_a_return():
-    # threshold 5: 0 -> 5 -> 8 (hidden, +3) -> 3; shown deltas +5 and -5
+def test_summary_threshold_hidden_step_marked():
+    # threshold 5: 0 -> 5 -> 8 (hidden) -> 3
     lines = ["ALERTS: no-power 5 (+5 since your last call)", "ALERTS: no-power 3 (-5 since your last call)"]
     line = summarize_alerts(lines)[0]
-    assert "no-power 3 (≈+3 since your last call)" in line
-    assert "back where they were" not in line
-    assert "report threshold" in line
+    assert "no-power 3 (≈+3)" in line and "not itemized" in line
 
 
-def test_summary_cancelled_but_cut_is_not_claimed_exact():
+def test_summary_cut_notice_survives_zero_net():
+    # visible changes cancel while a capped warning may persist
     lines = ["ALERTS: a-b 4 (+4 since your last call), +3 more", "ALERTS: a-b 0 (-4 since your last call)"]
     line = summarize_alerts(lines)[0]
-    assert "net to zero" in line and "back where" not in line
+    assert "last count matches" in line
+    assert "were cut ('+N more'); other warnings may have changed" in line
 
 
 def test_summary_boundary_change_never_claimed_as_return():
     # threshold 5: 0 -> 5 -> 0 -> 3; the last +3 produces no digest
     lines = ["ALERTS: no-power 5 (+5 since your last call)", "ALERTS: no-power 0 (-5 since your last call)"]
     line = summarize_alerts(lines)[0]
-    assert "back where" not in line
-    assert "below the report threshold are not shown" in line
-    assert "last reported counts" in line
+    assert "back where" not in line and "below the report threshold are not shown" in line
+
+
+def test_summary_no_whole_call_window_claim():
+    # threshold 3: 10, 12, 15, 18, 20 -> only +3 (at 15) and +3 (at 18) are reported
+    lines = ["ALERTS: no-power 15 (+3 since your last call)", "ALERTS: no-power 18 (+3 since your last call)"]
+    line = summarize_alerts(lines)[0]
+    assert "no-power 18 (+6)" in line and "since your last call" not in line
+    assert "over the reported window" in line
 
 
 def test_summary_unknown_format_falls_back_to_last_line():
@@ -344,5 +354,5 @@ async def test_long_job_wait_gets_one_alerts_line():
     bridge.wait_job = no_sleep_wait
     out = await registered(bridge).registry["job_wait"](job_id=7, timeout_s=600)
     assert out.count("ALERTS") == 1, out
-    assert f"ALERTS ({polls} reports during this call, net of what was reported; last reported counts): full-output {polls} (+{polls} since your last call)" in out
+    assert HDR.format(n=polls) + f"full-output {polls} (+{polls})" in out
     assert "no-power" not in out  # flapped +1/-1 and ended where it started

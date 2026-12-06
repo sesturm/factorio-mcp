@@ -539,15 +539,18 @@ def summarize_alerts(lines: list[str]) -> list[str]:
             parts.append(f"+{len(moved) - ALERT_MAX_ITEMS} more")
             break
         mark = "≈" if cat in approx else ""
-        parts.append(f"{cat} {final[cat]} ({mark}{net[cat]:+d}{' since your last call' if i == 0 else ''})")
+        parts.append(f"{cat} {final[cat]} ({mark}{net[cat]:+d})")
     if not parts:
         # Never claim an exact return: a change below the report threshold
-        # before the first or after the last digest leaves no trace here.
-        parts.append("the reported changes net to zero (changes below the report threshold are not shown)")
-    elif cut:
-        parts.append("smaller changes not itemized")
+        # before the first or after the last digest leaves no trace here, and
+        # only the counts are compared, not the deltas.
+        parts.append("each reported warning's last count matches its count before its first report"
+                     + (" (some intermediate changes were not itemized)" if approx else "")
+                     + "; changes below the report threshold are not shown")
+    if cut:
+        parts.append("some reports were cut ('+N more'); other warnings may have changed")
     if approx and moved:
-        parts.append("≈ = some intermediate changes were below the report threshold")
+        parts.append("≈ = some intermediate changes were not itemized")
     if trailer:
         parts.append(trailer)
-    return [f"ALERTS ({len(lines)} reports during this call, net of what was reported; last reported counts): " + ", ".join(parts)]
+    return [f"ALERTS ({len(lines)} reports during this call; last reported count and net change over the reported window): " + ", ".join(parts)]
