@@ -123,4 +123,34 @@ function M.crafter_input(e)
   return nil
 end
 
+-- A train's interrupts (they live in the LuaSchedule; LuaTrain.schedule leaves
+-- them out), or nil where the API has none. Returns the LuaSchedule too.
+function M.train_interrupts(t)
+  local ls = try(function() return t.get_schedule and t.get_schedule() end)
+  if not ls then return nil, nil end
+  local ok, list = pcall(function() return ls.get_interrupts() end)
+  if not ok then return nil, nil end
+  return list, ls
+end
+
+-- Write LuaTrain.schedule (records) without losing the train's interrupts:
+-- in 2.1 that write clears them, so they are read first (or taken from
+-- `interrupts` when the caller already changed them) and put back.
+-- Returns the number of interrupts kept, the number the game refused back,
+-- and true when the train has a LuaSchedule whose interrupts could not be
+-- read (then nothing could be put back: unknown, not "none").
+function M.write_train_schedule(t, schedule, interrupts)
+  local ints, ls = interrupts, nil
+  if ints == nil then ints, ls = M.train_interrupts(t) end
+  local unknown = ints == nil and try(function() return t.get_schedule ~= nil end) == true
+  t.schedule = schedule
+  if not ints or #ints == 0 then return 0, 0, unknown end
+  local ok = pcall(function()
+    local fresh = try(function() return t.get_schedule() end) or ls or select(2, M.train_interrupts(t))
+    fresh.set_interrupts(ints)
+  end)
+  if ok then return #ints, 0, false end
+  return 0, #ints, false
+end
+
 return M

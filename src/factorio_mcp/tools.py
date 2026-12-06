@@ -216,6 +216,8 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
 }
 # set_train_schedule exists since 0.2.x; its `conditions` need mod 0.3.7.
 SCHEDULE_CONDITIONS_MIN_MOD = (0, 3, 7)
+# set_train_schedule keeps the train's interrupts from this mod on (older mods drop them in 2.1)
+SCHEDULE_INTERRUPTS_MIN_MOD = (0, 3, 8)
 
 # Options of older tools that need a newer mod (the tool itself stays listed).
 RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
@@ -1284,7 +1286,9 @@ def register(app: MCPServer, game: Game) -> None:
           "inactivity (seconds), item_count/fluid_count (item, compare, count), passenger_present, "
           "passenger_not_present, fuel_full; join (\"or\" default, or \"and\") ties a condition to the one before, "
           "AND binds tighter than OR (as in the game). Example: loader [{type: full}], unloader [{type: empty}, "
-          "{type: inactivity, seconds: 10, join: or}]. The reply lists every stop's conditions as the game took them.")
+          "{type: inactivity, seconds: 10, join: or}]. The train's interrupts are kept on mod "
+          f"{fmt_version(SCHEDULE_INTERRUPTS_MIN_MOD)}+ (older mods may drop them; the reply warns). The reply lists "
+          "every stop's conditions as the game took them.")
     async def set_train_schedule(train_id: int, stops: Annotated[list[TrainStop], Field(min_length=1, max_length=10)]) -> str:
         uses_conditions = any(s.conditions for s in stops)
         if uses_conditions:
@@ -1309,6 +1313,21 @@ def register(app: MCPServer, game: Game) -> None:
         out = f"Train #{r['train_id']} set to automatic with {r['stops']} stop(s)."
         for i, line in enumerate(as_list(r.get("schedule")), start=1):
             out += f"\n  {i}. {line}"
+        if r.get("interrupts"):
+            out += f"\nKept its {r['interrupts']} interrupt(s)."
+        if r.get("interrupts_lost"):
+            out += (f"\nThe train lost its {r['interrupts_lost']} interrupt(s): the game refused them back "
+                    "— set them again in the train's schedule.")
+        if r.get("interrupts_unknown"):
+            out += ("\nCould not read the train's interrupts before writing: if it had any, they may be gone "
+                    "— check the train's schedule.")
+        if not any(k in r for k in ("interrupts", "interrupts_lost", "interrupts_unknown")):
+            v = getattr(game, "mod_version", None)
+            if v is None or v < SCHEDULE_INTERRUPTS_MIN_MOD:
+                running = "an unknown factorio-mcp version" if v is None else f"factorio-mcp {fmt_version(v)}"
+                out += (f"\nThe game server runs {running}; interrupts are only kept from "
+                        f"{fmt_version(SCHEDULE_INTERRUPTS_MIN_MOD)} on: if the train had any, writing the schedule "
+                        "may have dropped them — check the train's schedule.")
         return out + ("" if r.get("fueled") else "\nIts locomotives have no fuel.")
 
     @tool("Create a new body for your character at the spawn point (after death), with the scenario's respawn kit.")

@@ -12,6 +12,7 @@ local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
 local provenance = require("scripts.provenance")
 local vision = require("scripts.vision")
+local compat = require("scripts.compat")
 
 local M = {}
 
@@ -319,7 +320,8 @@ end
 -- matching names are rewritten, everything else (interrupts included) is
 -- kept. Trains of a group share one schedule, so all hits are collected
 -- before anything is renamed.
--- Returns the hit ids and, when renaming, the ids the game refused.
+-- Returns the hit ids and, when renaming, the ids the game refused and the
+-- ids whose records were renamed but whose interrupts the game refused back.
 local function renames_in(list, station, rename_to)
   local hit = false
   for _, rec in ipairs(list or {}) do
@@ -331,30 +333,29 @@ local function renames_in(list, station, rename_to)
   return hit
 end
 
-local function interrupts_of(t)
-  local ok, ls = pcall(function() return t.get_schedule and t.get_schedule() end)
-  if not ok or not ls then return nil, nil end
-  local ok2, list = pcall(function() return ls.get_interrupts() end)
-  if not ok2 then return nil, nil end
-  return ls, list
-end
-
+-- Returns whether `station` is named and, after a rename, how many interrupts
+-- were lost (the records are renamed then: a lost interrupt is no failure).
 local function schedule_names(t, station, rename_to)
+  local ints, ls = compat.train_interrupts(t)
+  -- unreadable interrupts would be dropped unseen by a records write: leave the train as it is
+  if rename_to and ints == nil and t.get_schedule then error("the train's interrupts can't be read") end
   local hit = false
   local sched = t.schedule
   if renames_in(sched and sched.records, station, rename_to) then hit = true end
-  local ls, ints = interrupts_of(t)
   local ihit = false
   for _, int in ipairs(ints or {}) do
     if renames_in(int.targets, station, rename_to) then ihit = true end
     if renames_in(int.conditions, station, rename_to) then ihit = true end
   end
+  local lost = 0
   if rename_to then
-    -- writing LuaTrain.schedule drops the interrupts (measured in 2.1): put them back
-    if hit then t.schedule = sched end
-    if ihit or (hit and ints and #ints > 0) then (t.get_schedule() or ls).set_interrupts(ints) end
+    if hit then
+      lost = select(2, compat.write_train_schedule(t, sched, ints or {}))
+    elseif ihit then
+      ls.set_interrupts(ints)
+    end
   end
-  return hit or ihit
+  return hit or ihit, lost
 end
 
 local function trains_heading_for(surface, force, station, rename_to)
@@ -363,17 +364,19 @@ local function trains_heading_for(surface, force, station, rename_to)
     local ok, hit = pcall(schedule_names, t, station, nil)
     if ok and hit then hits[#hits + 1] = t end
   end
-  local ids, failed = {}, {}
+  local ids, failed, lost_ints = {}, {}, {}
   for _, t in ipairs(hits) do
     ids[#ids + 1] = t.id
     if rename_to then
-      local ok = pcall(schedule_names, t, station, rename_to)
-      if not ok then failed[#failed + 1] = t.id end
+      local ok, _, lost = pcall(schedule_names, t, station, rename_to)
+      if not ok then failed[#failed + 1] = t.id
+      elseif lost > 0 then lost_ints[#lost_ints + 1] = t.id end
     end
   end
   table.sort(ids)
   table.sort(failed)
-  return ids, failed
+  table.sort(lost_ints)
+  return ids, failed, lost_ints
 end
 
 local function id_list(ids)
@@ -409,7 +412,7 @@ function M.set_train_stop.tick(task)
     for _, s in ipairs(known_stops(c)) do
       if s.valid and s ~= stop and s.backer_name == old then others = others + 1 end
     end
-    local ids, failed = trains_heading_for(c.surface, c.force, old, task.update_schedules and task.name or nil)
+    local ids, failed, lost_ints = trains_heading_for(c.surface, c.force, old, task.update_schedules and task.name or nil)
     if #ids > 0 and task.update_schedules then
       local done = {}
       local bad = {}
@@ -422,6 +425,11 @@ function M.set_train_stop.tick(task)
         notes[#notes + 1] = string.format('%d train(s) could not be updated (%s): their schedules still name "%s" — '
           .. "set them with set_train_schedule", #failed, id_list(failed), old)
         result.schedules_failed = failed
+      end
+      if #lost_ints > 0 then
+        notes[#notes + 1] = string.format("%d train(s) lost their interrupts (%s): the game refused them back after "
+          .. "the rename — set them again in the train's schedule", #lost_ints, id_list(lost_ints))
+        result.schedules_interrupts_lost = lost_ints
       end
       result.schedules_updated = done
     elseif #ids > 0 then
