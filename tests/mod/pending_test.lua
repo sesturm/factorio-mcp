@@ -354,6 +354,25 @@ do -- ghost placements: marked trees are an effect, blocked/failed parts make it
     pending = { id = "op", tool = "deconstruct" } })
   local o = note("op").partial and note("op").partial[1]
   check(o and o.count == 2 and o.missed == 4 and o.what == "marked", "marked 2, 1 refused + 3 unexplored = partial")
+  rpc.register("order_deconstruction", function(p)
+    return { marked = p.marked, refused = {}, missed = {}, kept = {}, unexplored = 0, truncated = p.truncated or 0 }
+  end)
+  call("order_deconstruction", { marked = 1000, truncated = 1, pending = { id = "otr", tool = "deconstruct" } })
+  local ot = note("otr").partial and note("otr").partial[1]
+  check(ot and ot.count == 1000 and ot.missed == 1 and #note("otr").done == 0,
+    "marked 1000, 1 beyond the target limit (truncated) = partial")
+  call("order_deconstruction", { marked = 5, pending = { id = "ook", tool = "deconstruct" } })
+  check(note("ook").done[1] == "order_deconstruction" and #note("ook").partial == 0, "untruncated = done")
+  rpc.register("cancel_deconstruction", function(p)
+    return { cancelled = p.n, missed = p.missed or {}, unexplored = p.unexplored or 0, truncated = p.truncated or 0 }
+  end)
+  call("cancel_deconstruction", { n = 1, missed = { "(5, 5): nothing marked" }, unexplored = 1, truncated = 2,
+    pending = { id = "cmx", tool = "cancel_deconstruction" } })
+  local cm = note("cmx").partial and note("cmx").partial[1]
+  check(cm and cm.count == 1 and cm.missed == 4 and cm.what == "unmarked" and cm.examples[1] == "(5, 5): nothing marked",
+    "unmarked 1, 1 missed + 1 unexplored + 2 truncated = partial")
+  call("cancel_deconstruction", { n = 3, pending = { id = "cok", tool = "cancel_deconstruction" } })
+  check(note("cok").done[1] == "cancel_deconstruction" and #note("cok").partial == 0, "a clean cancel = done")
   local r = pending.take("agent", {}, tasks.state)
   local seen = false
   for _, n in ipairs(r.notes) do if n.id == "gp" then seen = n.partial ~= nil and #n.partial == 1 end end

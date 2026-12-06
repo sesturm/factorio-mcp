@@ -26,6 +26,7 @@ from factorio_mcp import bridge as B
 from factorio_mcp import pending as P
 from factorio_mcp import tools as T
 from factorio_mcp.game import Config, Game
+from factorio_mcp.rcon import EXCHANGE_STARTED
 from test_bridge import FakeFactorio
 from test_research_tools import FakeApp
 
@@ -194,12 +195,20 @@ class ModRcon:
         self.hold_once: dict[str, asyncio.Event] = {}  # the first such call's reply waits for the event
         self.hold_at: dict[str, tuple[int, asyncio.Event]] = {}  # the n-th call's reply (1-based) waits
         self.empty: set[str] = set()  # the game ran it but the reply is empty
+        self.queued: dict[str, asyncio.Event] = {}  # the request waits for the connection until the event
 
     def seen(self, method) -> asyncio.Event:
         return self.arrived.setdefault(method, asyncio.Event())
 
     async def exec(self, cmd):
         method, params = parse(cmd)
+        queued = self.queued.get(method)
+        if queued is not None:  # waits for the connection (another exchange holds it)
+            self.seen(f"{method}:queued").set()
+            await queued.wait()
+        started = EXCHANGE_STARTED.get()
+        if started is not None:  # as RconClient.exec: the command goes on the wire now
+            started.set()
         self.calls.append((method, params))
         if method in self.broken:  # the connection is down: the command never runs
             from factorio_mcp.rcon import RconError
@@ -223,6 +232,47 @@ class ModRcon:
 
     def params_of(self, method):
         return [p for m, p in self.calls if m == method]
+
+
+class SplitReply(FakeFactorio):
+    """TCP fake whose replies to `split` methods come in two parts: the
+    length, then (after `pause` s) the rest, as a slow game would send them."""
+
+    def __init__(self, handler, split, pause=0.5):
+        super().__init__(handler, noise=False)
+        self.split, self.pause = set(split), pause
+        self.header_sent: dict[str, asyncio.Event] = {m: asyncio.Event() for m in self.split}
+
+    async def _client(self, reader, writer):
+        import struct
+        self.writers.add(writer)
+        try:
+            while True:
+                (size,) = struct.unpack("<i", await reader.readexactly(4))
+                data = await reader.readexactly(size)
+                req_id, kind = struct.unpack("<ii", data[:8])
+                body = data[8:-2].decode()
+                if kind == 3:
+                    writer.write(self._packet(req_id, 2, b""))
+                    await writer.drain()
+                    continue
+                self.commands.append(body)
+                pkt = self._packet(req_id, 0, self._respond(body).encode())
+                method = body.split('"rpc","', 1)[1].split('"', 1)[0] if '"rpc","' in body else ""
+                if method in self.split:
+                    writer.write(pkt[:4])  # the length, then a pause
+                    await writer.drain()
+                    self.header_sent[method].set()
+                    await asyncio.sleep(self.pause)
+                    writer.write(pkt[4:])
+                else:
+                    writer.write(pkt)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
+            pass
+
+    def methods_since(self, n):
+        return [c.split('"rpc","', 1)[1].split('"', 1)[0] for c in self.commands[n:] if '"rpc","' in c]
 
 
 def session(mod, character="coal", inbox=True):
@@ -956,34 +1006,7 @@ async def test_a_slow_ack_does_not_desync_the_connection(monkeypatch):
     monkeypatch.setattr(P, "ACK_TIMEOUT_S", 0.2)
     mod = FakeMod()
 
-    class SlowAck(FakeFactorio):
-        async def _client(self, reader, writer):
-            import struct
-            self.writers.add(writer)
-            try:
-                while True:
-                    (size,) = struct.unpack("<i", await reader.readexactly(4))
-                    data = await reader.readexactly(size)
-                    req_id, kind = struct.unpack("<ii", data[:8])
-                    body = data[8:-2].decode()
-                    if kind == 3:
-                        writer.write(self._packet(req_id, 2, b""))
-                        await writer.drain()
-                        continue
-                    self.commands.append(body)
-                    pkt = self._packet(req_id, 0, self._respond(body).encode())
-                    if '"ack_pending"' in body:
-                        writer.write(pkt[:4])  # the length, then a pause
-                        await writer.drain()
-                        await asyncio.sleep(0.5)
-                        writer.write(pkt[4:])
-                    else:
-                        writer.write(pkt)
-                    await writer.drain()
-            except (asyncio.IncompleteReadError, ConnectionResetError):
-                pass
-
-    fake = SlowAck(mod.handle, noise=False)
+    fake = SplitReply(mod.handle, {"ack_pending"})
     port = await fake.start()
     game = Game(Config(port=port, password="pw", character="coal"))
     app = FakeApp()
@@ -1034,3 +1057,92 @@ def test_report_wording_for_partial_placements():
     ], "dropped": 0})
     assert ("build_blueprint request partially carried out by the game: place_blueprint_ghosts placed 3 "
             "(and marked 2 tree(s)), 8 left out (e.g. belt at (1, 0); belt at (2, 0)); check before repeating") in text
+
+
+# ----------------------------------------------------- review round 2 (#70)
+
+async def test_a_call_cancelled_before_its_ack_is_sent_keeps_its_note():
+    """The client cancels while the ack still waits for the connection: the
+    reply never goes out, so no ack may be sent; the note is reported next."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    rcon.queued["ack_pending"] = asyncio.Event()
+    t = asyncio.create_task(reg["walk_to"](x=3, y=4))
+    await cancel_when(t, rcon.seen("ack_pending:queued"))
+    rcon.queued["ack_pending"].set()
+    del rcon.queued["ack_pending"]
+    await asyncio.sleep(0)
+    assert "ack_pending" not in rcon.methods()
+    head = (await reg["check_inventory"]()).split("\n\n")[0]
+    assert "walk_to(x=3, y=4)" in head and "job #1 (walk_to)" in head
+
+
+async def test_a_call_cancelled_during_its_ack_keeps_the_connection_in_step():
+    """The ack is already on the wire when the client cancels: it finishes,
+    and the next call reads its own replies."""
+    mod = FakeMod()
+    fake = SplitReply(mod.handle, {"ack_pending"})
+    port = await fake.start()
+    game = Game(Config(port=port, password="pw", character="coal"))
+    app = FakeApp()
+    T.register(app, game)
+    try:
+        t = asyncio.create_task(app.registry["walk_to"](x=1, y=2))
+        await asyncio.wait_for(fake.header_sent["ack_pending"].wait(), 5)
+        await asyncio.sleep(0.1)  # the client has read the length
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        n = len(fake.commands)
+        out = await asyncio.wait_for(app.registry["check_inventory"](), 5)
+        assert "coal x5" in out and "Interrupted" not in out
+        assert fake.methods_since(n).count("take_pending") == 1  # no garbled reply, no re-send
+        assert mod.notes["coal"] == []  # the ack that was on the wire went through
+    finally:
+        await game.close()
+        await fake.stop()
+
+
+async def test_a_call_cancelled_during_the_report_read_leaves_the_connection_usable():
+    mod = FakeMod()
+    fake = SplitReply(mod.handle, {"take_pending"})
+    port = await fake.start()
+    game = Game(Config(port=port, password="pw", character="coal"))
+    app = FakeApp()
+    T.register(app, game)
+    try:
+        t = asyncio.create_task(app.registry["check_inventory"]())
+        await asyncio.wait_for(fake.header_sent["take_pending"].wait(), 5)
+        await asyncio.sleep(0.1)  # the client has read the length
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        fake.split.clear()
+        n = len(fake.commands)
+        out = await asyncio.wait_for(app.registry["check_inventory"](), 5)
+        assert "coal x5" in out
+        assert fake.methods_since(n).count("take_pending") == 1, fake.methods_since(n)
+    finally:
+        await game.close()
+        await fake.stop()
+
+
+async def test_an_error_after_a_replace_keeps_the_note():
+    """replace=true cancelled older jobs; the error reply does not say so,
+    so the note (with the cancelled count) stays for the next call."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await reg["walk_to"](x=1, y=1)  # job #1 running
+    orig = mod.m_enqueue
+
+    def failing(p):
+        out = orig(p)
+        mod.jobs[out["task_id"]].update(status="failed", detail="no path")
+        return out
+
+    mod.m_enqueue = failing
+    with pytest.raises(ToolError, match="Job #2"):
+        await reg["walk_to"](x=3, y=4, wait_s=5, replace=True)
+    head = (await reg["check_inventory"]()).split("\n\n")[0]
+    assert "replace=True" in head and "cancelled 1 of your running/queued job(s)" in head

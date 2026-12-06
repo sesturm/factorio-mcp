@@ -90,8 +90,9 @@ local function add_once(list, v, max)
 end
 
 -- How much of a placing/marking request the game carried out: the count it
--- did ("placed"/"marked", ghosts count marked trees too) and what it left
--- out (a list of descriptions, plus counted-only misses). nil for methods
+-- did ("placed"/"marked"/"unmarked", ghosts count marked trees too) and what
+-- it left out (a list of descriptions, plus counted-only misses: unexplored
+-- points, targets beyond the limit (truncated)). nil for methods
 -- whose result has no such parts.
 local function effect(method, r)
   local function list(v) return type(v) == "table" and v or {} end
@@ -103,9 +104,12 @@ local function effect(method, r)
     for _, k in ipairs({ "kept", "refused", "missed" }) do
       for _, s in ipairs(list(r[k])) do misses[#misses + 1] = s end
     end
-    return (tonumber(r.marked) or 0), 0, "marked", misses, #misses + (tonumber(r.unexplored) or 0)
+    return (tonumber(r.marked) or 0), 0, "marked", misses,
+      #misses + (tonumber(r.unexplored) or 0) + (tonumber(r.truncated) or 0)
   elseif method == "cancel_deconstruction" then
-    return (tonumber(r.cancelled) or 0), 0, "unmarked", {}, 0
+    local misses = list(r.missed)
+    return (tonumber(r.cancelled) or 0), 0, "unmarked", misses,
+      #misses + (tonumber(r.unexplored) or 0) + (tonumber(r.truncated) or 0)
   end
 end
 

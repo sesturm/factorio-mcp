@@ -36,6 +36,7 @@ from pydantic import BaseModel
 
 from . import format as fmt
 from .bridge import CURRENT_CALL, NOTES_MIN_MOD, ModError, PendingCall, as_list
+from .rcon import EXCHANGE_STARTED
 
 MIN_MOD: tuple[int, ...] = NOTES_MIN_MOD
 ARGS_MAX = 200  # bytes of the argument summary; the mod cuts at the same (scripts/pending.lua ARGS_MAX)
@@ -98,9 +99,10 @@ def told_everything(call: PendingCall, error: str) -> bool:
     action request got a readable answer, none of them did something without
     saying so in this reply (a direct action that went through), none was
     answered with an error (its handler may have done part of its work
-    before it raised), and every job it queued is named. Otherwise its note
-    stays for the next call."""
-    if call.unanswered > 0 or call.direct_ok > 0 or call.action_errors > 0:
+    before it raised), none cancelled older jobs (replace=true: no error text
+    names those), and every job it queued is named. Otherwise its note stays
+    for the next call."""
+    if call.unanswered > 0 or call.direct_ok > 0 or call.action_errors > 0 or call.replaced > 0:
         return False
     return all(re.search(rf"#{j}\b", error) for j in call.job_ids)
 
@@ -191,8 +193,9 @@ class Notes:
         binding that read it. On the bound bridge, once, waiting at most
         ACK_TIMEOUT_S. The exchange itself is never cut off midway (that
         would leave half a reply on the connection for the next command):
-        past the wait it finishes in the background. Any failure only leaves
-        notes to be reported later."""
+        past the wait it finishes in the background. If the call is
+        cancelled before the ack went on the wire, no ack is sent. Any
+        failure only leaves notes to be reported later."""
         b = self.bound()
         if b is None or not getattr(b, "notes_supported", False):
             return  # the binding is gone (rebinding here would hold the reply up), or an older mod
@@ -207,11 +210,24 @@ class Notes:
                 dropped = t.dropped
         if not ids and not dropped:
             return
-        task = asyncio.ensure_future(b.call_once("ack_pending", {"ids": ids, "dropped": dropped}))
+        started = asyncio.Event()  # set by RconClient.exec when the ack goes on the wire
+
+        async def send() -> Any:
+            EXCHANGE_STARTED.set(started)
+            return await b.call_once("ack_pending", {"ids": ids, "dropped": dropped})
+
+        task = asyncio.ensure_future(send())
         self.background.add(task)
         task.add_done_callback(self._ack_done)
         try:
             await asyncio.wait_for(asyncio.shield(task), ACK_TIMEOUT_S)
+        except asyncio.CancelledError:
+            # The client cancelled this call: its reply will not go out. An
+            # ack not yet on the wire is dropped (the notes stay); one already
+            # sent finishes, so the connection stays in step.
+            if not started.is_set():
+                task.cancel()
+            raise
         except Exception:
             pass
 

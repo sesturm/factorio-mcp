@@ -88,6 +88,7 @@ class PendingCall:
     unanswered: int = 0  # action requests without a decoded reply (none, empty or unreadable)
     direct_ok: int = 0  # action requests other than enqueue the game answered with ok
     action_errors: int = 0  # action requests the game answered with an error (the handler may have done part)
+    replaced: int = 0  # running/queued jobs its enqueues cancelled (replace=true); no reply names them
     job_ids: list[int] = field(default_factory=list)  # jobs its enqueues created
 
     def payload(self) -> dict[str, str]:
@@ -208,6 +209,7 @@ class Bridge:
             data = env.get("data") or {}
             if method == "enqueue" and isinstance(data, dict) and data.get("task_id") is not None:
                 call.job_ids.append(int(data["task_id"]))
+                call.replaced += int(data.get("replaced") or 0)
             elif method != "enqueue":
                 call.direct_ok += 1
         if not env.get("ok"):
