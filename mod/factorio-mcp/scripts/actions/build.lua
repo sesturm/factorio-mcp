@@ -174,6 +174,14 @@ function M.place.tick(task)
     end
     recipe_note = ", recipe " .. tostring(task.recipe)
   end
+  -- an assembling machine only takes its direction once it has a fluid recipe (#24)
+  local dir_note, dir_hard = build_plan.ensure_direction(built, task.direction)
+  if dir_note and dir_hard then
+    return { status = "failed", detail = string.format("placed %s at (%.1f, %.1f)%s, but %s",
+      task.item, built.position.x, built.position.y, recipe_note, dir_note) }
+  elseif dir_note then
+    recipe_note = recipe_note .. " — note: " .. dir_note
+  end
   if built.valid and built.type == "underground-belt" then
     -- say whether it paired: an unpaired entrance swallows nothing and passes nothing
     local note, paired = belts.underground_note(built)
@@ -184,7 +192,8 @@ function M.place.tick(task)
     status = "done",
     detail = string.format("placed %s at (%.1f, %.1f)%s%s%s",
       task.item, built.position.x, built.position.y,
-      task.direction ~= 0 and (" facing " .. dir_name(task.direction)) or "", refresh_note, recipe_note),
+      (built.valid and built.direction ~= 0) and (" facing " .. dir_name(built.direction)) or "", refresh_note,
+      recipe_note),
   }
 end
 
@@ -310,6 +319,10 @@ function M.set_recipe.start(task)
   if not r.enabled then
     error("recipe " .. task.recipe .. " isn't unlocked yet — research it first")
   end
+  if task.direction ~= nil then
+    if type(task.direction) ~= "number" then error("direction must be a number (16-way: 0=N, 4=E, 8=S, 12=W)") end
+    task.direction = math.floor(task.direction) % 16
+  end
 end
 
 function M.set_recipe.tick(task)
@@ -354,9 +367,28 @@ function M.set_recipe.tick(task)
   -- Ingredients of the previous recipe come back to us; overflow spills.
   local taken, dropped = take_back(c, removed)
   provenance.record(e, string.format("set recipe to %s", task.recipe), task)
+  -- a wanted direction applies once the recipe is set: an assembling machine
+  -- only turns with a fluid recipe (#24)
+  local leftovers = take_back_note(taken, dropped)
+  local dir_part = ""
+  if task.direction ~= nil then
+    local before = e.direction
+    local note, hard = build_plan.ensure_direction(e, task.direction)
+    if note and hard then
+      return { status = "failed", detail = string.format("set %s's recipe to %s%s, but %s", e.name, task.recipe,
+        leftovers, note) }
+    elseif note then
+      dir_part = " — note: " .. note
+    else
+      dir_part = ", facing " .. dir_name(e.direction)
+      if e.direction ~= before then
+        provenance.record(e, string.format("rotated to face %s", dir_name(e.direction)), task)
+      end
+    end
+  end
   return {
     status = "done",
-    detail = string.format("set %s's recipe to %s%s", e.name, task.recipe, take_back_note(taken, dropped)),
+    detail = string.format("set %s's recipe to %s%s%s", e.name, task.recipe, dir_part, leftovers),
   }
 end
 

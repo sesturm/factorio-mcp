@@ -201,6 +201,44 @@ end
 
 M.apply_recipe = apply_recipe -- also used by the single place action
 
+local function recipe_has_fluid(r)
+  if not r then return false end
+  for _, key in ipairs({ "ingredients", "products" }) do
+    local list
+    pcall(function() list = r[key] end)
+    for _, x in ipairs(list or {}) do
+      if x.type == "fluid" then return true end
+    end
+  end
+  return false
+end
+
+local function dir_name(d) return DIR_NAMES[d] or tostring(d) end
+M.dir_name = dir_name
+
+-- The engine ignores the direction of an assembling machine without a fluid
+-- recipe: create_entity leaves it facing north, and setting the recipe later
+-- doesn't turn it (#24). Call this after the recipe is set: it applies `want`
+-- again. Returns nil when the machine faces `want`; else (note, hard): hard
+-- when it has a fluid recipe and still faces the wrong way, soft when it has
+-- no fluid recipe (then its direction doesn't matter yet). Only assembling
+-- machines (chemical plants included): other entities normalise their
+-- direction on purpose (pipes, steam engines, rails).
+local function ensure_direction(e, want)
+  if want == nil or not e.valid or e.type ~= "assembling-machine" or e.direction == want then return nil end
+  pcall(function() e.direction = want end)
+  if e.direction == want then return nil end
+  local r
+  pcall(function() r = e.get_recipe() end)
+  if not recipe_has_fluid(r) then
+    return string.format("the %s at (%.1f, %.1f) faces %s, not %s — an assembling machine without a fluid "
+      .. "recipe can't be turned (set_recipe with direction turns it once it gets one)",
+      e.name, e.position.x, e.position.y, dir_name(e.direction), dir_name(want)), false
+  end
+  return string.format("it faces %s, not %s — turn it with rotate_entity", dir_name(e.direction), dir_name(want)), true
+end
+M.ensure_direction = ensure_direction
+
 -- Same rules as transfer.insert: move each requested item from the companion
 -- into the placed entity, removing exactly what was accepted. Returns a list
 -- of problem strings (empty = everything went in).
@@ -271,11 +309,20 @@ local function unpaired_note(task)
   return #notes > 0 and (" — warning: " .. table.concat(notes, "; ")) or ""
 end
 
+-- Machines that couldn't take their planned direction (no fluid recipe).
+local function direction_note(task)
+  local list = task._direction_notes or {}
+  if #list == 0 then return "" end
+  local s = " — note: " .. list[1]
+  if #list > 1 then s = s .. string.format(" (and %d more like it)", #list - 1) end
+  return s
+end
+
 local function finished(task)
   if task._placed == 0 then
     return { status = "failed", detail = summary(task) }
   end
-  return { status = "done", detail = summary(task) .. unpaired_note(task) }
+  return { status = "done", detail = summary(task) .. unpaired_note(task) .. direction_note(task) }
 end
 
 -- Record the current step's outcome and move to the next. Returns the task
@@ -411,7 +458,17 @@ function M.tick(task)
       local why = apply_recipe(c, built, step.recipe, task)
       if why then issues[#issues + 1] = why end
     end
-    if step._insert then
+    -- after the recipe: only then does an assembling machine take its direction
+    local note, hard = ensure_direction(built, step.direction)
+    if note and hard then
+      issues[#issues + 1] = note
+      -- don't load a machine that faces the wrong way: the items stay with me
+      if step._insert then issues[#issues + 1] = "its items were not inserted" end
+    elseif note then
+      task._direction_notes = task._direction_notes or {}
+      table.insert(task._direction_notes, note)
+    end
+    if step._insert and not (note and hard) then
       local problems = insert_items(c, built, step._insert)
       for _, p in ipairs(problems) do issues[#issues + 1] = p end
     end
