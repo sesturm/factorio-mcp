@@ -136,6 +136,12 @@ end
 
 -- Would the vehicle's collision mask collide with this entity's?
 local function collides(vehicle_layers, e)
+  -- a fully open gate is a passage: its prototype mask is the closed gate's
+  if e.type == "gate" then
+    local open = false
+    pcall(function() open = e.is_opened() end)
+    if open then return false end
+  end
   local layers
   pcall(function()
     local m = e.prototype.collision_mask
@@ -601,6 +607,15 @@ function M.steer(c, car, goal, arrive_within, d, opts)
   end
   c.riding_state = { acceleration = a, direction = steer }
   return nil
+end
+
+-- The job ended early (cancelled, failed): retire a pending route request and
+-- brake if still at the wheel.
+function M.stop(task)
+  local d = task._drv
+  if d and d.route then walk.forget(d.route) end
+  local c = companion.get()
+  if c and c.valid and c.vehicle then M.brake(c) end
 end
 
 -- Stop the vehicle (brake, no steering).

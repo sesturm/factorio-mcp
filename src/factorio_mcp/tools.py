@@ -1094,7 +1094,8 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Board the nearest free car or tank (fuelling it from your inventory if needed) and drive to a position "
           "along a pathfinder route that keeps clear of your buildings, water and cliffs. Never rams your own "
           "buildings: among them it drives slowly, brakes and backs off, and if the way stays blocked it stops and "
-          "names the building; with no route at all it refuses (walk instead).")
+          "names the building; with no route it drives a goal within 12 tiles directly (still guarded) and "
+          "refuses longer trips (walk instead). Route and guard need mod 0.3.7; older mods steer straight.")
     async def drive_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=2, le=15)] = 3,
                        wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "drive_to", "target": {"x": x, "y": y}, "arrive_within": arrive_within}, wait_s, replace)

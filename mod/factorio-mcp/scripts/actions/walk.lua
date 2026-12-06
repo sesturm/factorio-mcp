@@ -107,6 +107,15 @@ end
 
 M.take_path_result = take_path_result
 
+-- Retire a custom request whose job ended: a late answer is then dropped
+-- instead of being stored for nobody.
+function M.forget(state)
+  if not (state and state.request_id) then return end
+  storage.path_requests[state.request_id] = nil
+  results()[state.request_id] = nil
+  state.request_id = nil
+end
+
 -- Forget answers nobody collected (their walker finished or was cancelled).
 local function prune_results()
   local now = game.tick

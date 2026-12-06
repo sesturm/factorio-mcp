@@ -35,3 +35,9 @@ def test_drive_to_description_promises_no_ramming():
     app = reg(FakeRcon())
     desc = app.descriptions["drive_to"]
     assert "keeps clear of your buildings" in desc and "Never rams your own buildings" in desc
+
+
+def test_drive_to_description_qualifies_mod_version_and_short_hops():
+    desc = reg(FakeRcon()).descriptions["drive_to"]
+    assert "mod 0.3.7" in desc  # older mods steer straight without the guard
+    assert "within 12 tiles" in desc  # no route: a short hop is still driven directly

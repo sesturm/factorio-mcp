@@ -128,6 +128,20 @@ do
   ghost.valid = false
 end
 
+-- gates: a closed one blocks, a fully open one is a passage (its prototype
+-- mask is the closed gate's)
+do
+  reset()
+  local gate = building("gate", 0, -2.5, 0.5)
+  gate.opened = false
+  gate.is_opened = function() return gate.opened end
+  check(drive.blocker(c, car, 1, 2) == gate, "blocker: a closed gate blocks")
+  gate.opened = true
+  check(drive.blocker(c, car, 1, 2) == nil, "blocker: a fully open gate doesn't")
+  local pole = building("small-electric-pole", 0, -3)
+  check(drive.blocker(c, car, 1, 2) == pole, "blocker: ... the pole behind the open gate still does")
+end
+
 -- moving toward a pole: brake, don't accelerate
 do
   reset(0, 0, 0, 0.1) -- 6 tiles/s north
@@ -317,6 +331,20 @@ do -- blocked on the route: a fresh route from here, then the blocker is named
   check(type(r) == "table" and r.status == "failed" and has(r.detail, "small-electric-pole"),
     "drive_to: after a few new routes it gives up naming the pole ('" .. tostring(r and r.detail) .. "')")
   check(has(r.detail, "the way to (0.0, -60.0)"), "drive_to: the failure names the destination, not a waypoint")
+end
+
+do -- a job that ends early (cancelled, failed) brakes and retires its pending route request
+  reset(0, 0, 0, 0.1)
+  local task = seated_task(0, -60)
+  drive.tick(task)
+  local id = #requests
+  check(storage.path_requests[id] ~= nil, "drive_to: the route request is pending")
+  c.riding_state = nil
+  drive.stop(task)
+  check(storage.path_requests[id] == nil, "stop: the pending route request is retired")
+  check(c.riding_state and c.riding_state.acceleration == acc.braking, "stop: the vehicle brakes")
+  answer(id, { { 0, 0 }, { 0, -58 } })
+  check(storage.path_results[id] == nil, "stop: a late answer is not stored for nobody")
 end
 
 if failures > 0 then
