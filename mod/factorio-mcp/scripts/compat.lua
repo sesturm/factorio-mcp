@@ -136,18 +136,21 @@ end
 -- Write LuaTrain.schedule (records) without losing the train's interrupts:
 -- in 2.1 that write clears them, so they are read first (or taken from
 -- `interrupts` when the caller already changed them) and put back.
--- Returns the number of interrupts kept and of those the game refused back.
+-- Returns the number of interrupts kept, the number the game refused back,
+-- and true when the train has a LuaSchedule whose interrupts could not be
+-- read (then nothing could be put back: unknown, not "none").
 function M.write_train_schedule(t, schedule, interrupts)
   local ints, ls = interrupts, nil
   if ints == nil then ints, ls = M.train_interrupts(t) end
+  local unknown = ints == nil and try(function() return t.get_schedule ~= nil end) == true
   t.schedule = schedule
-  if not ints or #ints == 0 then return 0, 0 end
+  if not ints or #ints == 0 then return 0, 0, unknown end
   local ok = pcall(function()
     local fresh = try(function() return t.get_schedule() end) or ls or select(2, M.train_interrupts(t))
     fresh.set_interrupts(ints)
   end)
-  if ok then return #ints, 0 end
-  return 0, #ints
+  if ok then return #ints, 0, false end
+  return 0, #ints, false
 end
 
 return M

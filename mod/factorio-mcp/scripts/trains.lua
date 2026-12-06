@@ -221,7 +221,7 @@ function M.set_train_schedule(params)
   end
 
   -- keeps the train's interrupts (writing the records alone drops them in 2.1)
-  local kept, lost = compat.write_train_schedule(train, { current = 1, records = records })
+  local kept, lost, unknown = compat.write_train_schedule(train, { current = 1, records = records })
   train.manual_mode = false
 
   -- Warn about the classic gotcha: a schedule without fuel goes nowhere.
@@ -245,6 +245,7 @@ function M.set_train_schedule(params)
     fueled = fueled,
     interrupts = kept > 0 and kept or nil,
     interrupts_lost = lost > 0 and lost or nil,
+    interrupts_unknown = unknown or nil,
   }
 end
 

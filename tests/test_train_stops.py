@@ -112,16 +112,52 @@ async def test_schedule_shorthand_still_sends_wait():
 async def test_schedule_mentions_kept_interrupts():
     rcon = FakeRcon(env(data={"train_id": 16, "stops": 1, "running": True, "fueled": True, "interrupts": 2,
                               "schedule": ["A: cargo full"]}))
-    out = await reg(rcon, (0, 3, 7))["set_train_schedule"](train_id=16, stops=[T.TrainStop(station="A", wait="full")])
+    out = await reg(rcon, (0, 3, 8))["set_train_schedule"](train_id=16, stops=[T.TrainStop(station="A", wait="full")])
     assert "Kept its 2 interrupt(s)." in out
     assert "lost" not in out
+    assert "older" not in out
 
 
 async def test_schedule_warns_about_lost_interrupts():
     rcon = FakeRcon(env(data={"train_id": 17, "stops": 1, "running": True, "fueled": True, "interrupts_lost": 1,
                               "schedule": ["A: cargo full"]}))
-    out = await reg(rcon, (0, 3, 7))["set_train_schedule"](train_id=17, stops=[T.TrainStop(station="A", wait="full")])
+    out = await reg(rcon, (0, 3, 8))["set_train_schedule"](train_id=17, stops=[T.TrainStop(station="A", wait="full")])
     assert "lost its 1 interrupt(s)" in out
+
+
+async def test_schedule_warns_when_interrupts_were_unreadable():
+    rcon = FakeRcon(env(data={"train_id": 19, "stops": 1, "running": True, "fueled": True, "interrupts_unknown": True,
+                              "schedule": ["A: cargo full"]}))
+    out = await reg(rcon, (0, 3, 8))["set_train_schedule"](train_id=19, stops=[T.TrainStop(station="A", wait="full")])
+    assert "could not read the train's interrupts" in out.lower()
+
+
+def test_schedule_description_names_the_interrupt_mod():
+    assert "0.3.8" in T.fmt_version(T.SCHEDULE_INTERRUPTS_MIN_MOD)
+    descriptions = {}
+
+    class DescApp(FakeApp):
+        def tool(self, name=None, description=None):
+            descriptions[name] = description
+            return super().tool(name, description)
+
+    T.register(DescApp(), QueueGame(Bridge(FakeRcon(env(data={})), "agent"), inbox=False))
+    assert "interrupts are kept on mod 0.3.8+" in descriptions["set_train_schedule"]
+
+
+@pytest.mark.parametrize("version", [(0, 3, 7), None])
+async def test_schedule_warns_that_an_older_mod_may_drop_interrupts(version):
+    rcon = FakeRcon(env(data={"train_id": 15, "stops": 1, "running": True, "fueled": True,
+                              "schedule": ["A: cargo full"]}))
+    out = await reg(rcon, version)["set_train_schedule"](train_id=15, stops=[T.TrainStop(station="A", wait="full")])
+    assert "interrupts" in out and "0.3.8" in out
+
+
+async def test_schedule_on_a_current_mod_without_interrupts_says_nothing_about_them():
+    rcon = FakeRcon(env(data={"train_id": 15, "stops": 1, "running": True, "fueled": True,
+                              "schedule": ["A: cargo full"]}))
+    out = await reg(rcon, (0, 3, 8))["set_train_schedule"](train_id=15, stops=[T.TrainStop(station="A", wait="full")])
+    assert "interrupt" not in out
 
 
 async def test_conditions_refused_on_an_older_mod():

@@ -167,11 +167,11 @@ end }, {
   end })
 -- set_train_schedule targets: as in 2.1, writing LuaTrain.schedule drops the
 -- interrupts, and get_schedule() hands out a fresh LuaSchedule each time
-local function interrupt_train(id, interrupts, refuse_restore)
-  local st = { schedule = nil, interrupts = interrupts }
+local function interrupt_train(id, interrupts, refuse_restore, unreadable, stations)
+  local st = { schedule = stations and make_train(id, stations).schedule or nil, interrupts = interrupts }
   local t = setmetatable({ id = id, state = 7, carriages = {}, get_contents = function() return {} end,
     get_schedule = function()
-      return { get_interrupts = function() return st.interrupts end,
+      return { get_interrupts = function() if unreadable then error("unreadable") end return st.interrupts end,
         set_interrupts = function(list)
           if refuse_restore then error("refused") end
           st.interrupts = list
@@ -188,7 +188,13 @@ local t16, t16_state = interrupt_train(16, { { name = "Refuel", inside_interrupt
   conditions = { { type = "fuel_item_count_any", compare_type = "or" } },
   targets = { { station = "Depot", wait_conditions = { { type = "inactivity", ticks = 300 } } } } } })
 local t17, t17_state = interrupt_train(17, { { name = "Refuel", conditions = {}, targets = {} } }, true)
-local all_trains = { t15, t8, t9, t10, t_foreign, t11, t12, t16, t17 }
+-- a train whose interrupts can't be read: writing the records would drop them unseen
+local t19, t19_state = interrupt_train(19, { { name = "Refuel", conditions = {}, targets = {} } }, false, true)
+-- names "cube" in a record; the game won't take its interrupts back after the rename
+local t18, t18_state = interrupt_train(18, { { name = "Refuel", conditions = {}, targets = {} } }, true, false, { "cube" })
+-- names "cube" in a record, interrupts unreadable: the rename must not drop them unseen
+local t21, t21_state = interrupt_train(21, { { name = "Refuel", conditions = {}, targets = {} } }, false, true, { "cube" })
+local all_trains = { t15, t8, t9, t10, t_foreign, t11, t12, t16, t17, t18, t19, t21 }
 game.train_manager = { get_trains = function(o)
   local out = {}
   for _, t in ipairs(all_trains) do
@@ -230,9 +236,9 @@ do
   -- a schedule names the old name: reported, not changed
   r = run({ target = { x = -119, y = -339 }, name = "Kubus" })
   check(t8.schedule.records[1].station == "cube", "set_train_stop: schedules keep the old name by default")
-  check(has(r.detail, '4 train(s) still head for "cube" (#8, #10, #11, #12)') and has(r.detail, "no stop of that name is left"),
+  check(has(r.detail, '6 train(s) still head for "cube" (#8, #10, #11, #12, #18, #21)') and has(r.detail, "no stop of that name is left"),
     "set_train_stop: warns about own trains still heading for the old name, interrupts included")
-  check(r.trains_on_old_name and r.trains_on_old_name[1] == 8 and #r.trains_on_old_name == 4,
+  check(r.trains_on_old_name and r.trains_on_old_name[1] == 8 and #r.trains_on_old_name == 6,
     "set_train_stop: returns those train ids")
   -- update_schedules rewrites them
   r = run({ target = { x = -119, y = -339 }, name = "cube", update_schedules = true })
@@ -240,15 +246,22 @@ do
   r = run({ target = { x = -119, y = -339 }, name = "Kubus", update_schedules = true })
   check(t8.schedule.records[1].station == "Kubus" and t8.schedule.records[2].station == "Phantomix",
     "set_train_stop: update_schedules renames the station in schedules")
-  check(has(r.detail, 'schedules of 3 train(s) now name "Kubus" (#8, #10, #12)'), "set_train_stop: reports updated schedules")
+  check(has(r.detail, 'schedules of 4 train(s) now name "Kubus" (#8, #10, #12, #18)'), "set_train_stop: reports updated schedules")
+  -- records renamed, interrupts refused back: reported as renamed and as lost interrupts
+  check(t18_state.schedule.records[1].station == "Kubus" and has(r.detail, "1 train(s) lost their interrupts (#18)")
+    and r.schedules_interrupts_lost and r.schedules_interrupts_lost[1] == 18 and #r.schedules_interrupts_lost == 1,
+    "set_train_stop: interrupts the game refused back after a rename are reported lost")
+  -- interrupts unreadable: the records stay as they were, so nothing is dropped unseen
+  check(t21_state.schedule.records[1].station == "cube" and #t21_state.interrupts == 1,
+    "set_train_stop: a train with unreadable interrupts keeps its schedule untouched")
   check(t12_state.schedule.records[1].station == "Kubus" and #t12_state.interrupts == 1
     and t12_state.interrupts[1].targets[1].station == "Depot", "set_train_stop: a rewritten schedule keeps its interrupts")
   check(t10_interrupts[1].targets[1].station == "Kubus" and t10_interrupts[1].targets[1].wait_conditions[1].ticks == 300
     and t10_interrupts[1].name == "Refuel" and t10.schedule.records[1].station == "Phantomix",
     "set_train_stop: update_schedules renames interrupt destinations, keeps the rest")
   check(t_foreign.schedule.records[1].station == "cube", "set_train_stop: another force's schedules stay untouched")
-  check(has(r.detail, '1 train(s) could not be updated (#11)') and has(r.detail, 'still name "cube"')
-    and r.schedules_failed and r.schedules_failed[1] == 11, "set_train_stop: a schedule the game refused is reported")
+  check(has(r.detail, '2 train(s) could not be updated (#11, #21)') and has(r.detail, 'still name "cube"')
+    and r.schedules_failed and r.schedules_failed[1] == 11 and #r.schedules_failed == 2, "set_train_stop: a schedule the game refused is reported")
 
   -- shared names
   local e = err_of(function() configure.set_train_stop.start({ stop = "Phantomix", name = "X" }) end)
@@ -349,6 +362,12 @@ do
   r = trains.set_train_schedule({ train_id = 17, stops = { { station = "Stein Ost", wait = "full" } } })
   check(t17_state.schedule.records[1].station == "Stein Ost" and r.interrupts_lost == 1 and r.interrupts == nil,
     "schedule: interrupts the game won't take back are reported lost")
+  -- interrupts that can't be read: unknown, not "none"
+  r = trains.set_train_schedule({ train_id = 19, stops = { { station = "Stein Ost", wait = "full" } } })
+  check(r.interrupts_unknown == true and r.interrupts == nil and r.interrupts_lost == nil,
+    "schedule: unreadable interrupts are reported as unknown")
+  check(trains.set_train_schedule({ train_id = 15, stops = { { station = "Stein Ost" } } }).interrupts_unknown == nil,
+    "schedule: a train without a LuaSchedule is not unknown")
 
   -- validation
   local function bad(conds, sub, what)
