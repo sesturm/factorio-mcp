@@ -25,7 +25,10 @@ ROOT = Path(__file__).resolve().parents[1]
 EXIT_SHIM = """
 os.exit = function(code)
   if code == nil or code == true then code = 0 end
-  _TEST_EXIT = code
+  if code == false then code = 1 end
+  -- the first exit wins: lupa can't stop the script, and a test that runs on
+  -- past `os.exit(1)` into a closing `os.exit(0)` must still fail
+  if _TEST_EXIT == nil then _TEST_EXIT = code end
 end
 """
 

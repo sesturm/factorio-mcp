@@ -172,8 +172,21 @@ local function start_single(task, c)
     end
   end
   if not best then
-    local building = c.surface.find_entities_filtered({ position = target, radius = TARGET_SEARCH_RADIUS,
-      force = c.force, limit = 1 })[1]
+    -- name the building AT the point (one covering it), else the nearest one —
+    -- not just the first the engine lists (that named a neighbouring belt)
+    local building = nil
+    for _, e in ipairs(c.surface.find_entities_filtered({ position = target, force = c.force })) do
+      if e.valid and e ~= c and e.type ~= "character" then building = e; break end
+    end
+    if not building then
+      local bd
+      for _, e in ipairs(c.surface.find_entities_filtered({ position = target, radius = TARGET_SEARCH_RADIUS, force = c.force })) do
+        if e.valid and e ~= c and e.type ~= "character" then
+          local d = dist_sq(e.position, target)
+          if not building or d < bd then building, bd = e, d end
+        end
+      end
+    end
     if building and building.valid and building ~= c then
       error(string.format("the %s at (%.1f, %.1f) is a building — use deconstruct to take it down",
         building.name, building.position.x, building.position.y))

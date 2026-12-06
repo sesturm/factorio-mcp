@@ -10,7 +10,8 @@
 Connection settings come from flags or environment variables:
   FACTORIO_RCON_HOST, FACTORIO_RCON_PORT, FACTORIO_RCON_PASSWORD,
   FACTORIO_CHARACTER (default "agent"), FACTORIO_TAKEOVER=1, FACTORIO_MCP_WAIT_S (default 0 = queue and return),
-  FACTORIO_MCP_INBOX=0 (don't append unread chat to tool results).
+  FACTORIO_MCP_INBOX=0 (don't append unread chat to tool results),
+  FACTORIO_MCP_INSTRUCTIONS=short|full (default full: server instructions as core rules only or the whole world model).
 """
 
 from __future__ import annotations
@@ -34,6 +35,14 @@ def _env_bool(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _instructions_mode() -> str:
+    raw = os.environ.get("FACTORIO_MCP_INSTRUCTIONS", "full").strip().lower() or "full"
+    if raw not in ("short", "full"):
+        print(f"[factorio-mcp] FACTORIO_MCP_INSTRUCTIONS={raw!r} unknown (short|full); using full", file=sys.stderr)
+        return "full"
+    return raw
+
+
 def config_from(args: argparse.Namespace) -> Config:
     return Config(
         host=args.host or os.environ.get("FACTORIO_RCON_HOST", "127.0.0.1"),
@@ -44,6 +53,7 @@ def config_from(args: argparse.Namespace) -> Config:
         default_wait_s=float(os.environ.get("FACTORIO_MCP_WAIT_S", 0)),
         inbox=os.environ.get("FACTORIO_MCP_INBOX", "1").strip().lower() not in ("0", "false", "no", "off"),
         eager_bind=not _env_bool("FACTORIO_MCP_NO_BIND"),
+        instructions=_instructions_mode(),
     )
 
 
@@ -58,6 +68,7 @@ def _server_env(cfg: Config) -> dict[str, str]:
         "FACTORIO_MCP_WAIT_S": str(cfg.default_wait_s),
         "FACTORIO_MCP_INBOX": "1" if cfg.inbox else "0",
         "FACTORIO_MCP_NO_BIND": "0" if cfg.eager_bind else "1",
+        "FACTORIO_MCP_INSTRUCTIONS": cfg.instructions,
     })
     return env
 

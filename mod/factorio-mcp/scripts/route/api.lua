@@ -1,6 +1,7 @@
 -- route_belt / route_pipe RPCs: resolve endpoints, scan the area, search,
 -- validate, and return build steps (usable by build_plan). Read-only.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local core = require("scripts.route.core")
 local scan = require("scripts.route.scan")
@@ -75,9 +76,10 @@ local function resolve(c, spec, role, kind)
     return { belt = e, label = e.name }
   elseif port == "fluid" then
     local e = own_entity(c, pos, nil)
-    if not (e and e.fluidbox and #e.fluidbox > 0) then error(role .. ": no fluid entity of your force at that position") end
-    for k = 1, #e.fluidbox do
-      for _, conn in ipairs(e.fluidbox.get_pipe_connections(k)) do
+    local nfb = e and compat.fluid_count(e) or 0
+    if nfb == 0 then error(role .. ": no fluid entity of your force at that position") end
+    for k = 1, nfb do
+      for _, conn in ipairs(compat.pipe_connections(e, k)) do
         if conn.connection_type ~= "underground" and conn.target_position and not conn.target then
           local tp = conn.target_position
           return { tile = { math.floor(tp.x), math.floor(tp.y) }, src = { math.floor(conn.position.x), math.floor(conn.position.y) },
@@ -135,7 +137,7 @@ function M.route(params, kind)
       x2 - x1 + 1, y2 - y1 + 1, MAX_SIDE))
   end
   local g = scan.build({ surface = c.surface, force = c.force, place_name = place, fluid = not is_belt,
-    clear_obstacles = params.clear_obstacles == true, avoid = params.avoid, planned = params.planned_belts }, x1, y1, x2, y2)
+    clear_obstacles = params.clear_obstacles ~= false, avoid = params.avoid, planned = params.planned_belts }, x1, y1, x2, y2)
 
   local endpoint, endpoint_src = {}, {}
   local s_i = from.tile and g.idx(from.tile[1], from.tile[2])
@@ -202,13 +204,13 @@ function M.route(params, kind)
   end
   if not path then
     local reason = stats and stats.exhausted and "search budget exhausted" or "no legal path"
-    error(string.format("no %s route from %s to %s (%s after %d expansions%s) — try a larger margin, clear_obstacles=true, allow_underground, or other endpoints",
+    error(string.format("no %s route from %s to %s (%s after %d expansions%s) — try a larger margin, allow_underground, or other endpoints (trees/rocks are already felled unless clear_obstacles=false)",
       kind, from.label, to.label, reason, expansions, why and ("; last conflict: " .. why) or ""))
   end
 
   -- placements -> steps in map coordinates
   local steps, bill, turns, ug_pairs = {}, {}, 0, 0
-  local mine_first = {}
+  local mine_first, mine_seen = {}, {}
   local prev_d
   for _, p in ipairs(pl) do
     local lx, ly = core.xy(g, p.tile)
@@ -222,7 +224,12 @@ function M.route(params, kind)
     if is_belt and prev_d and prev_d ~= p.d then turns = turns + 1 end
     prev_d = p.d
     for _, o in ipairs(g.obstacles[p.tile] or {}) do
-      if o.valid then mine_first[#mine_first + 1] = { name = o.name, x = o.position.x, y = o.position.y } end
+      -- a tree overlapping two path tiles is listed once
+      local k = string.format("%.2f,%.2f", o.position.x, o.position.y)
+      if o.valid and not mine_seen[k] then
+        mine_seen[k] = true
+        mine_first[#mine_first + 1] = { name = o.name, x = o.position.x, y = o.position.y }
+      end
     end
   end
   if not is_belt then

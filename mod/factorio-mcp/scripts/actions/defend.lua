@@ -8,6 +8,7 @@ local approach = require("scripts.actions.approach")
 local walk = require("scripts.actions.walk")
 local chat = require("scripts.chat")
 local events = require("scripts.events")
+local vehicle_fight = require("scripts.actions.vehicle_fight")
 
 local M = {}
 
@@ -77,7 +78,7 @@ end
 
 function M.start(task)
   local c = companion.require_companion()
-  if not equipment.current_gun(c) then
+  if not equipment.current_gun(c) and not vehicle_fight.in_vehicle(c) then
     error("defending needs a gun — equip one (and ammo) first")
   end
   local anchor = (task.center and type(task.center.x) == "number") and task.center or c.position
@@ -193,6 +194,22 @@ function M.tick(task)
     return { status = "failed", detail = "the companion character is gone" }
   end
   local def = task._def
+
+  -- From a vehicle: guard from where it stands with its guns (no turret
+  -- service or repairs from the driver's seat).
+  local car = vehicle_fight.in_vehicle(c)
+  if car then
+    local r = vehicle_fight.guard_tick(task, c, car, def)
+    if r == "no_ammo" then
+      say_once(def, "warned_vehicle_ammo", "the " .. car.name .. " is out of ammo — load more (service_vehicle)")
+    else
+      def.warned_vehicle_ammo = nil
+    end
+    if vehicle_fight.health_frac(car) < 0.3 then
+      say_once(def, "warned_vehicle_hp", "the " .. car.name .. " is below 30% health — repair it (service_vehicle)")
+    end
+    return nil
+  end
 
   -- Priority 1: an enemy we're on.
   if def.enemy and def.enemy.valid then

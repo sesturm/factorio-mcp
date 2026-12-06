@@ -86,7 +86,7 @@ function M.tick(task)
     local st = e.valid and e.stack
     if st and st.valid_for_read and vision.is_known(c.surface, c.force, e.position) then
       local name, count = st.name, st.count
-      local put = main.insert({ name = name, count = count, quality = st.quality })
+      local put = main.insert(st) -- the stack itself: an armor keeps its grid
       if put > 0 then
         task._got[name] = (task._got[name] or 0) + put
       end

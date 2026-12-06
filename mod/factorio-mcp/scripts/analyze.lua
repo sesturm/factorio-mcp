@@ -2,6 +2,7 @@
 -- grouped by (machine, problem) with a sample position and — where we can
 -- tell — the missing ingredient. Saves the model a dozen inspect calls.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local perceive = require("scripts.perceive")
 
@@ -71,8 +72,7 @@ local function missing_ingredients(e)
     local recipe = e.get_recipe()
     if not recipe then return end
     local missing = {}
-    local inv = e.get_inventory(defines.inventory.assembling_machine_input)
-      or e.get_inventory(defines.inventory.furnace_source)
+    local inv = compat.crafter_input(e)
     for _, ing in ipairs(recipe.ingredients) do
       local have = 0
       if ing.type == "item" then

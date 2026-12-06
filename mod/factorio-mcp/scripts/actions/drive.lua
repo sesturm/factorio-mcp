@@ -3,10 +3,13 @@
 -- tick: continuous orientation control, braking near the goal, one reverse
 -- attempt when stuck. Cars can't path around lakes — honest failure instead.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 
 local M = {}
+
+local atan2 = math.atan2 or math.atan -- Factorio's Lua 5.2 has atan2; 5.4 (offline tests) math.atan(y, x)
 
 local BOARD_SEARCH_RADIUS = 30
 local ARRIVE_DEFAULT = 3
@@ -21,7 +24,7 @@ end
 
 -- Map orientation: 0 = north, clockwise, 0..1.
 local function desired_orientation(from, to)
-  local o = math.atan2(to.x - from.x, -(to.y - from.y)) / (2 * math.pi)
+  local o = atan2(to.x - from.x, -(to.y - from.y)) / (2 * math.pi)
   return o % 1
 end
 
@@ -36,7 +39,7 @@ local function fuel_car(c, car)
     pcall(function()
       local proto = prototypes.item[item.name]
       if proto.fuel_value and proto.fuel_value > 0
-        and proto.fuel_category and car.burner.fuel_categories[proto.fuel_category] then
+        and compat.burner_accepts(car.burner.fuel_categories, proto) then
         inserted = car.burner.inventory.insert({ name = item.name, count = math.min(item.count, 10) })
       end
     end)
@@ -85,8 +88,6 @@ function M.tick(task)
     return { status = "failed", detail = "the companion character is gone" }
   end
   local d = task._drv
-  local acc = defines.riding.acceleration
-  local rdir = defines.riding.direction
 
   if d.phase == "board" then
     local car = d.car
@@ -114,26 +115,40 @@ function M.tick(task)
   if not car then
     return { status = "failed", detail = "I'm not in a vehicle anymore" }
   end
+  local r = M.steer(c, car, task.target, task.arrive_within, d)
+  if r == "arrived" then
+    return {
+      status = "done",
+      detail = string.format(
+        "parked at (%.1f, %.1f) — still at the wheel; exit_vehicle when you want me out",
+        car.position.x, car.position.y),
+    }
+  end
+  return r
+end
+
+-- One tick of driving `car` toward `goal`: continuous steering, braking near
+-- the goal, reversing when stuck. `d` keeps the state between ticks.
+-- Returns "arrived" once stopped within arrive_within, nil while driving, or
+-- a {status = "failed"} table. Shared with vehicle combat (vehicle_fight.lua).
+function M.steer(c, car, goal, arrive_within, d)
+  local acc = defines.riding.acceleration
+  local rdir = defines.riding.direction
   local pos = car.position
-  local dist = math.sqrt(dist_sq(pos, task.target))
+  local dist = math.sqrt(dist_sq(pos, goal))
   local speed_tps = math.abs(car.speed) * 60 -- tiles per second
 
-  if dist <= task.arrive_within then
+  if dist <= arrive_within then
     if math.abs(car.speed) < 0.01 then
       c.riding_state = { acceleration = acc.nothing, direction = rdir.straight }
-      return {
-        status = "done",
-        detail = string.format(
-          "parked at (%.1f, %.1f) — still at the wheel; exit_vehicle when you want me out",
-          pos.x, pos.y),
-      }
+      return "arrived"
     end
     c.riding_state = { acceleration = acc.braking, direction = rdir.straight }
     return nil
   end
 
   -- Steering: shortest signed turn toward the goal.
-  local diff = (desired_orientation(pos, task.target) - car.orientation + 0.5) % 1 - 0.5
+  local diff = (desired_orientation(pos, goal) - car.orientation + 0.5) % 1 - 0.5
   local steer = rdir.straight
   if diff > 0.01 then
     steer = rdir.right
@@ -163,7 +178,7 @@ function M.tick(task)
       end)
       if fuel_left == 0 then
         c.riding_state = { acceleration = acc.nothing, direction = rdir.straight }
-        return { status = "failed", detail = "the car ran out of fuel on the way — bring fuel and ask again" }
+        return { status = "failed", detail = "the vehicle ran out of fuel on the way — bring fuel and ask again" }
       end
       d.reversals = (d.reversals or 0) + 1
       if d.reversals <= 2 then
@@ -173,7 +188,7 @@ function M.tick(task)
         return {
           status = "failed",
           detail = string.format(
-            "the car is stuck at (%.1f, %.1f), %.0f tiles from the goal — something big is in the way; I can walk instead",
+            "the vehicle is stuck at (%.1f, %.1f), %.0f tiles from the goal — something big is in the way; I can walk instead",
             pos.x, pos.y, dist),
         }
       end
@@ -186,13 +201,22 @@ function M.tick(task)
 
   -- Throttle: brake for sharp turns at speed and when ~1s from the goal.
   local a = acc.accelerating
-  if dist < math.max(task.arrive_within + 1, speed_tps) then
+  -- brake only while actually moving: braking from a standstill just short
+  -- of arrive_within left the vehicle parked there and "stuck" (0.3.5 fix)
+  if dist < math.max(arrive_within + 1, speed_tps) and speed_tps > 1.5 then
     a = acc.braking
   elseif math.abs(diff) > 0.15 and speed_tps > 8 then
     a = acc.braking
   end
   c.riding_state = { acceleration = a, direction = steer }
   return nil
+end
+
+-- Stop the vehicle (brake, no steering).
+function M.brake(c)
+  pcall(function()
+    c.riding_state = { acceleration = defines.riding.acceleration.braking, direction = defines.riding.direction.straight }
+  end)
 end
 
 -- rpc: exit_vehicle (instant)

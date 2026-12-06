@@ -120,8 +120,9 @@ function M.search(g, opts)
   local cost = opts.cost or {}
   local c_step, c_turn = cost.step or 1, cost.turn or 0.5
   -- an underground pair costs its span plus a surcharge, so plain belts/pipes
-  -- win on open ground and undergrounds are used to pass obstacles
-  local c_ug, c_soft = cost.ug or 4, cost.soft or 3
+  -- win on open ground; trees/rocks are cheap (a player just fells them),
+  -- undergrounds pass buildings and belts
+  local c_ug, c_soft = cost.ug or 4, cost.soft or 0.5
   local c_near = cost.near_belt or 0.2
   local weight = opts.weight or 1.2
   local max_exp = opts.max_expansions or 60000

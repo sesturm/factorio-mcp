@@ -48,6 +48,7 @@ class Config:
     rcon_timeout_s: float = 15.0
     inbox: bool = True  # append unread chat to every tool result
     eager_bind: bool = True  # bind the character when the server starts (off for `tools`)
+    instructions: str = "full"  # server instructions: "full" world model or "short" core rules
 
 
 class Game:

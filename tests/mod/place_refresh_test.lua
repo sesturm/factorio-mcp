@@ -52,6 +52,7 @@ package.loaded["scripts.placement"] = {
   snap = function(_, pos) return pos end,
   footprint = function() return { { 0, 0 }, { 1, 1 } } end,
   explain = function() return "stub explanation" end,
+  clear_natural = function() return "ok" end,
 }
 package.loaded["scripts.items"] = {
   parse = function(s) return s:match("^(.-)@") or s, s:match("@(%w+)$") end,

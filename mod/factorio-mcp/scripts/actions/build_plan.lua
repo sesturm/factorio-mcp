@@ -7,6 +7,7 @@
 -- single tick once in reach, so cancelling mid-plan never leaves a step
 -- half-done.
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local placement = require("scripts.placement")
 local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
@@ -65,6 +66,21 @@ local function malformed(step)
   return nil
 end
 
+-- Items one step consumes: 1, or what its entity takes to place when the
+-- step names one (a curved rail takes 3 rail items, a half-diagonal 2).
+local function step_cost(step)
+  if not step.entity then return 1 end
+  local ep = prototypes.entity[step.entity]
+  local list
+  pcall(function() list = ep and ep.items_to_place_this end)
+  local base = items.parse(step.item)
+  for _, it in ipairs(list or {}) do
+    if it.name == base then return math.max(1, math.floor(it.count or 1)) end
+  end
+  return 1
+end
+M.step_cost = step_cost
+
 function M.start(task)
   local c = companion.require_companion()
   if type(task.steps) ~= "table" or #task.steps == 0 then
@@ -89,6 +105,7 @@ function M.start(task)
 
   for _, step in ipairs(task.steps) do
     step.direction = math.floor(tonumber(step.direction) or 0) % 16
+    step._cost = step_cost(step)
     -- Snap to the tile grid (not for blueprint steps, whose positions are exact).
     if not step.entity then
       local ip = prototypes.item[(items.parse(step.item))]
@@ -116,7 +133,7 @@ function M.start(task)
   if task.auto_craft then
     local needed = {}
     for _, step in ipairs(task.steps) do
-      needed[step.item] = (needed[step.item] or 0) + 1
+      needed[step.item] = (needed[step.item] or 0) + (step._cost or 1)
     end
     local names = {}
     for name in pairs(needed) do names[#names + 1] = name end
@@ -246,7 +263,7 @@ end
 local function unpaired_note(task)
   local notes = {}
   for _, e in ipairs(task._undergrounds or {}) do
-    if e.valid and not e.neighbours and #notes < 3 then
+    if e.valid and not compat.ug_partner(e) and #notes < 3 then
       notes[#notes + 1] = string.format("the underground at (%.1f, %.1f) is an %s", e.position.x, e.position.y,
         belts.underground_note(e))
     end
@@ -305,8 +322,14 @@ function M.tick(task)
   if not place_result then
     return advance(task, false, step.item .. " is not a placeable item")
   end
-  if items.count(c, step.item) == 0 then
+  local cost = step._cost or 1
+  local have = items.count(c, step.item)
+  if have == 0 then
     return advance(task, false, "I don't have any " .. step.item .. " left in my inventory")
+  end
+  if have < cost then
+    return advance(task, false, string.format("a %s takes %d %s and I have only %d left",
+      step.entity or step.item, cost, step.item, have))
   end
 
   local reached = approach.ensure(task, c, step.position, c.build_distance)
@@ -329,6 +352,11 @@ function M.tick(task)
     return advance(task, false, aside.detail)
   end
   if aside ~= "ok" then return nil end
+
+  -- fell trees/rocks in the footprint first (vanilla hand-mining time each)
+  local clear = placement.clear_natural(task, c, entity_name, step.position, step.direction)
+  if type(clear) == "table" then return advance(task, false, clear.detail) end
+  if clear ~= "ok" then return nil end
 
   -- never place over one of our buildings unless asked (it would be destroyed with its contents)
   local occ, occ_items = placement.occupant(c, entity_name, step.position, step.direction)
@@ -366,7 +394,7 @@ function M.tick(task)
       "placing %s at (%.1f, %.1f) failed unexpectedly — try a slightly different spot",
       step.item, step.position.x, step.position.y))
   end
-  c.remove_item(items.spec(step.item, 1))
+  c.remove_item(items.spec(step.item, cost))
   task._placed = task._placed + 1
   provenance.record(built, "placed" .. (DIR_NAMES[step.direction] and (" facing " .. DIR_NAMES[step.direction]) or ""), task)
   if built.valid and built.type == "underground-belt" then

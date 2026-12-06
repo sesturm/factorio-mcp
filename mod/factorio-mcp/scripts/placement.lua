@@ -1,9 +1,18 @@
 -- Why can_place_entity said no, as specifically as we can tell. Shared by
 -- can_place (spatial.lua), place (actions/build.lua) and build_plan.
+local rail_geometry = require("scripts.rail_geometry")
+
 local M = {}
 
 -- The prototype's collision box at `pos`; quarter turns swap the axes.
+-- Curved and diagonal rails get a box around the piece itself (their
+-- collision box is turned by eighths, which this axis swap can't express).
 function M.footprint(proto, pos, direction)
+  local d0 = math.floor(tonumber(direction) or 0) % 16
+  if proto.name and (proto.name ~= "straight-rail" or d0 % 4 ~= 0) then
+    local fp = rail_geometry.footprint(proto.name, pos, d0, 0.75)
+    if fp then return fp end
+  end
   local box = proto.collision_box
   local lt, rb = box.left_top, box.right_bottom
   local d = math.floor(tonumber(direction) or 0) % 16
@@ -11,6 +20,62 @@ function M.footprint(proto, pos, direction)
     lt, rb = { x = lt.y, y = lt.x }, { x = rb.y, y = rb.x }
   end
   return { { pos.x + lt.x, pos.y + lt.y }, { pos.x + rb.x, pos.y + rb.y } }
+end
+
+-- Trees and rocks in a footprint are felled before building, like a player
+-- clearing the spot by hand: each takes its vanilla hand-mining time and its
+-- products go into the inventory. Returns "ok" when the spot is clear, nil
+-- while still mining (call again next tick), or a failure table.
+-- State lives in task._clear (reset per footprint key), task._cleared counts.
+local NATURAL = { "tree", "simple-entity" }
+
+local function hand_ticks(c, e)
+  local t = 1
+  pcall(function() t = e.prototype.mineable_properties.mining_time or 1 end)
+  local base, bonus = 0.5, 1
+  pcall(function() base = c.prototype.mining_speed or 0.5 end)
+  pcall(function() bonus = 1 + (c.force.manual_mining_speed_modifier or 0) + (c.character_mining_speed_modifier or 0) end)
+  return math.max(1, math.ceil(t * 60 / (base * bonus)))
+end
+
+function M.natural_in(surface, area)
+  local found = {}
+  for _, e in ipairs(surface.find_entities_filtered({ area = area, type = NATURAL })) do
+    local minable = false
+    pcall(function() minable = e.minable and e.prototype.mineable_properties.minable end)
+    if minable then found[#found + 1] = e end
+  end
+  return found
+end
+
+function M.clear_natural(task, c, entity_name, pos, direction)
+  local proto = prototypes.entity[entity_name]
+  if not proto then return "ok" end
+  local area = M.footprint(proto, pos, direction)
+  local key = string.format("%s@%.1f,%.1f", entity_name, pos.x, pos.y)
+  local st = task._clear
+  if not st or st.key ~= key then
+    st = { key = key }
+    task._clear = st
+  end
+  if st.target and st.target.valid then
+    if game.tick < st.until_tick then return nil end
+    local inv = c.get_main_inventory()
+    local ok = false
+    if inv then pcall(function() ok = st.target.mine({ inventory = inv, raise_destroyed = true }) end) end
+    if not ok then
+      return { status = "failed", detail = string.format("couldn't fell the %s at (%.1f, %.1f) that is in the way — my inventory is probably full",
+        st.target.name, st.target.position.x, st.target.position.y) }
+    end
+    task._cleared = (task._cleared or 0) + 1
+    st.target = nil
+    return nil
+  end
+  local nat = M.natural_in(c.surface, area)
+  if #nat == 0 then return "ok" end
+  st.target = nat[1]
+  st.until_tick = game.tick + hand_ticks(c, nat[1])
+  return nil
 end
 
 -- Snap a requested position onto the tile grid the way the game aligns the
@@ -41,13 +106,30 @@ end
 -- entity and how many items it holds, or nil.
 local IGNORE = { character = true, ["entity-ghost"] = true, ["tile-ghost"] = true, ["item-entity"] = true,
   ["item-request-proxy"] = true, resource = true, corpse = true, ["character-corpse"] = true }
+-- Rolling stock stands ON rails: the rails under a locomotive or wagon are
+-- its foundation, not an occupant (placing it never replaces them). Without
+-- this every locomotive/wagon placement failed with "the straight-rail ...
+-- is in the way". The engine's can_place_entity still checks the rest
+-- (no rail there, other trains, buildings).
+local ROLLING_STOCK = { locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true,
+  ["artillery-wagon"] = true, ["infinity-cargo-wagon"] = true }
+local RAIL = { ["straight-rail"] = true, ["curved-rail-a"] = true, ["curved-rail-b"] = true,
+  ["half-diagonal-rail"] = true, ["legacy-straight-rail"] = true, ["legacy-curved-rail"] = true,
+  ["rail-ramp"] = true, ["rail-support"] = true, ["elevated-straight-rail"] = true,
+  ["elevated-curved-rail-a"] = true, ["elevated-curved-rail-b"] = true, ["elevated-half-diagonal-rail"] = true }
+M.RAIL_TYPES = RAIL
+
 function M.occupant(c, entity_name, pos, direction)
   local proto = prototypes.entity[entity_name]
   if not proto then return nil end
+  -- Rolling stock stands on rails; rails overlap other rails at curves,
+  -- junctions and crossings (2.0 curve pieces always overlap their
+  -- neighbours' boxes). In both cases the engine's can_place_entity decides.
+  local on_rails = ROLLING_STOCK[proto.type] == true or RAIL[proto.type] == true
   local a = M.footprint(proto, pos, direction)
   local area = { { a[1][1] + 0.05, a[1][2] + 0.05 }, { a[2][1] - 0.05, a[2][2] - 0.05 } }
   for _, e in ipairs(c.surface.find_entities_filtered({ area = area, force = c.force })) do
-    if e.valid and not IGNORE[e.type] then
+    if e.valid and not IGNORE[e.type] and not (on_rails and RAIL[e.type]) then
       local n = 0
       pcall(function()
         for i = 1, e.get_max_inventory_index() do

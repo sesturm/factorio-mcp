@@ -142,6 +142,16 @@ def inspect(e: dict[str, Any]) -> str:
                          + "; fed by " + (", ".join(f"({i['x']}, {i['y']})" for i in ins) if ins else "no belt") + ".")
         if e.get("underground"):
             parts.append(f"Underground {e['underground']}.")
+        sp = e.get("splitter")
+        if isinstance(sp, dict):
+            sp_sides = {0: ("west", "east"), 4: ("north", "south"), 8: ("east", "west"), 12: ("south", "north")}.get(sp.get("direction"))
+
+            def prio(p):
+                if not p or p == "none":
+                    return "none"
+                return f"{p} ({sp_sides[0] if p == 'left' else sp_sides[1]})" if sp_sides else p
+            parts.append(f"Splitter: input priority {prio(sp.get('input_priority'))}, output priority "
+                         f"{prio(sp.get('output_priority'))}, filter {sp.get('filter') or 'none'}.")
         if isinstance(lanes, dict):
             ls, rs = sides.get(d, ("", ""))
             moving = {0: "north", 4: "east", 8: "south", 12: "west"}.get(d)

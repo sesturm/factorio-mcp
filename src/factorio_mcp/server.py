@@ -50,6 +50,25 @@ Model of the world:
 - get_events / wait_for_events report your jobs finishing or failing, attacks on your character, research finished.
 """
 
+# FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a
+# failed build, for agents whose own prompt already explains the rest.
+SHORT_INSTRUCTIONS = """\
+You control ONE Factorio character, "{character}"; every tool acts as it.
+- x grows east, y grows SOUTH (north = smaller y). Directions: 0=north, 4=east, 8=south, 12=west.
+- Job tools queue in order (wait_s default {wait:g}); a failed job cancels every job queued after it, you are told on \
+your next call.
+- Queries show the game now, not after your queued jobs; job_wait first.
+- An ALERTS line means your force's warnings changed; map_warnings lists them.
+- Normal player mechanics: walking, reach, crafting time, own inventory.
+"""
+
+INSTRUCTION_MODES = {"full": INSTRUCTIONS, "short": SHORT_INSTRUCTIONS}
+
+
+def instructions_for(cfg: Config) -> str:
+    template = INSTRUCTION_MODES.get(cfg.instructions, INSTRUCTIONS)
+    return template.format(character=cfg.character, wait=cfg.default_wait_s)
+
 
 class StrictMCPServer(MCPServer):
     """Rejects unknown tool arguments. The SDK drops them silently, so a call
@@ -122,7 +141,7 @@ def build_app(cfg: Config) -> MCPServer:
     app = StrictMCPServer(
         name="factorio-mcp",
         version="0.1.0",
-        instructions=INSTRUCTIONS.format(character=cfg.character, wait=cfg.default_wait_s),
+        instructions=instructions_for(cfg),
         lifespan=lifespan,
         game=game,
     )

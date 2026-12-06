@@ -1,6 +1,7 @@
 -- inspect: detailed view of ONE entity, located by map position (1.5-tile
 -- search, non-characters preferred) or by unit_number (see docs/PROTOCOL.md).
 local companion = require("scripts.companion")
+local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 local provenance = require("scripts.provenance")
@@ -188,10 +189,10 @@ local function collect_fluids(e, out)
   end
   if not fluids then
     local count = 0
-    pcall(function() count = #e.fluidbox end)
+    count = compat.fluid_count(e)
     if count > 0 then
       for i = 1, count do
-        local ok2, f = pcall(function() return e.fluidbox[i] end)
+        local ok2, f = pcall(compat.fluid, e, i)
         if ok2 and f and f.name then
           fluids = fluids or {}
           fluids[f.name] = math.floor((fluids[f.name] or 0) + f.amount + 0.5)
@@ -208,14 +209,14 @@ local function collect_fluids(e, out)
   -- something is connected there — "no input fluid" is often a pipe on the
   -- wrong side.
   pcall(function()
-    local fb = e.fluidbox
-    if not fb or #fb == 0 then return end
+    local n = compat.fluid_count(e)
+    if n == 0 then return end
     local conns = {}
-    for i = 1, #fb do
-      for _, pc in ipairs(fb.get_pipe_connections(i)) do
+    for i = 1, n do
+      for _, pc in ipairs(compat.pipe_connections(e, i)) do
         if pc.connection_type ~= "linked" and pc.target_position then
           local to
-          pcall(function() if pc.target then to = pc.target.owner.name end end)
+          pcall(function() local t = compat.connection_entity(pc); if t then to = t.name end end)
           conns[#conns + 1] = {
             fluidbox = i,
             flow = pc.flow_direction,
@@ -356,13 +357,24 @@ local function inspect_one(params)
       local bn = e.belt_neighbours
       local function xy(t) return { x = round1(t.position.x), y = round1(t.position.y) } end
       local outs = bn.outputs or {}
-      if e.type == "underground-belt" and e.belt_to_ground_type == "input" and e.neighbours then outs = { e.neighbours } end
+      if e.type == "underground-belt" and e.belt_to_ground_type == "input" and compat.ug_partner(e) then outs = { compat.ug_partner(e) } end
       if outs[1] then out.belt_feeds = xy(outs[1]) end
       local ins = {}
       for _, i in ipairs(bn.inputs or {}) do ins[#ins + 1] = xy(i) end
       out.belt_fed_by = ins
     end)
     if e.type == "underground-belt" then out.underground = belts.underground_note(e) end
+  end
+  if e.type == "splitter" then
+    pcall(function()
+      local f = e.splitter_filter
+      out.splitter = {
+        input_priority = e.splitter_input_priority,
+        output_priority = e.splitter_output_priority,
+        filter = f and (type(f) == "table" and (f.name and (f.name.name or f.name)) or tostring(f)) or nil,
+        direction = e.direction,
+      }
+    end)
   end
 
   -- who last changed this entity, when a job of this mod did (the fleet is

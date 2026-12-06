@@ -18,6 +18,117 @@ end
 
 local M = {}
 
+-- ------------------------------------------------------------ power guard
+-- Taking down a pole that carries the line (a bridge in the copper-wire
+-- graph) or that is the only pole powering a building cuts power behind it.
+-- 29.11.2026 this blacked out a whole science block. The guard names what
+-- would go dark; allow_power_cut=true overrides it.
+
+local function key(e) return e.unit_number or string.format("%s@%.2f,%.2f", e.name, e.position.x, e.position.y) end
+M.key = key
+
+-- gone (optional): set of key(e) for entities that go away with this one
+-- (robot orders mark a whole selection at once); they don't count.
+local function copper_neighbours(p, gone)
+  local out = {}
+  local ok = pcall(function()
+    local wc = p.get_wire_connector(defines.wire_connector_id.pole_copper, false)
+    if wc then
+      for _, conn in pairs(wc.connections) do
+        local o = conn.target and conn.target.owner
+        if o and o.valid and o.type == "electric-pole" then out[#out + 1] = o end
+      end
+    end
+  end)
+  if not ok or #out == 0 then
+    pcall(function()
+      for _, o in pairs((p.neighbours or {}).copper or {}) do out[#out + 1] = o end
+    end)
+  end
+  if gone then
+    local kept = {}
+    for _, o in ipairs(out) do if not gone[key(o)] then kept[#kept + 1] = o end end
+    out = kept
+  end
+  return out
+end
+
+-- Is `to` reachable from `from` without passing `without`? Bounded BFS.
+local function reachable(from, to, without, limit, gone)
+  local seen = { [key(without)] = true, [key(from)] = true }
+  local queue, head = { from }, 1
+  local tk = key(to)
+  while head <= #queue do
+    local p = queue[head]; head = head + 1
+    if key(p) == tk then return true end
+    if head > limit then return true end -- huge network: assume another path exists
+    for _, n in ipairs(copper_neighbours(p, gone)) do
+      local k = key(n)
+      if not seen[k] then seen[k] = true; queue[#queue + 1] = n end
+    end
+  end
+  return false
+end
+
+local function supply_reach(proto)
+  local r = 0
+  pcall(function() r = proto.get_supply_area_distance() end)
+  if not r or r == 0 then pcall(function() r = proto.supply_area_distance end) end
+  return r or 0
+end
+
+local function covers(pole, e)
+  local r = supply_reach(pole.prototype)
+  local bb = e.bounding_box
+  local px, py = pole.position.x, pole.position.y
+  return bb.left_top.x < px + r and bb.right_bottom.x > px - r and bb.left_top.y < py + r and bb.right_bottom.y > py - r
+end
+
+local function is_electric(e)
+  local yes = false
+  pcall(function() yes = e.electric_buffer_size ~= nil and e.electric_buffer_size > 0 end)
+  return yes
+end
+
+-- nil when safe, else a sentence naming the damage. gone: see copper_neighbours.
+function M.power_cut_reason(pole, gone)
+  if not (pole and pole.valid and pole.type == "electric-pole") then return nil end
+  local reasons = {}
+  local nbs = copper_neighbours(pole, gone)
+  if #nbs >= 2 then
+    for i = 2, #nbs do
+      if not reachable(nbs[1], nbs[i], pole, 5000, gone) then
+        reasons[#reasons + 1] = string.format("it is the only wire link between the poles at (%.1f, %.1f) and (%.1f, %.1f) — the network would split",
+          nbs[1].position.x, nbs[1].position.y, nbs[i].position.x, nbs[i].position.y)
+        break
+      end
+    end
+  end
+  local r = supply_reach(pole.prototype)
+  if r > 0 then
+    local px, py = pole.position.x, pole.position.y
+    local lonely, example = 0, nil
+    for _, e in ipairs(pole.surface.find_entities_filtered({ area = { { px - r, py - r }, { px + r, py + r } }, force = pole.force })) do
+      if e ~= pole and e.type ~= "electric-pole" and is_electric(e) and not (gone and gone[key(e)]) then
+        local other = false
+        for _, q in ipairs(e.surface.find_entities_filtered({ type = "electric-pole", force = e.force,
+          area = { { e.position.x - 12, e.position.y - 12 }, { e.position.x + 12, e.position.y + 12 } } })) do
+          if q ~= pole and not (gone and gone[key(q)]) and covers(q, e) then other = true; break end
+        end
+        if not other then
+          lonely = lonely + 1
+          example = example or string.format("%s at (%.1f, %.1f)", e.name, e.position.x, e.position.y)
+        end
+      end
+    end
+    if lonely > 0 then
+      reasons[#reasons + 1] = string.format("%d building(s) would lose power (e.g. %s)", lonely, example)
+    end
+  end
+  if #reasons == 0 then return nil end
+  return table.concat(reasons, "; ")
+end
+
 local AREA_MAX_RADIUS = 10
 local AREA_MAX_ENTITIES = 50
 
@@ -26,7 +137,7 @@ local function dist_sq(a, b)
   return dx * dx + dy * dy
 end
 
-local function is_demolishable(e, c)
+function M.is_demolishable(e, c)
   if not e.valid or e == c or e.type == "character" then return false end
   local minable = false
   pcall(function() minable = e.prototype.mineable_properties.minable end)
@@ -48,7 +159,7 @@ function M.start(task)
     -- point names): demolishing the nearest neighbour of an empty tile
     -- destroyed good belts one after another.
     local candidates = c.surface.find_entities_filtered({ position = task.target, radius = 2, force = c.force })
-    local best, note, inside = approach.pick_entity(candidates, task.target, function(e) return is_demolishable(e, c) end)
+    local best, note, inside = approach.pick_entity(candidates, task.target, function(e) return M.is_demolishable(e, c) end)
     if not best then
       error(string.format("no building of ours within 2 tiles of (%.1f, %.1f)",
         task.target.x, task.target.y))
@@ -58,6 +169,13 @@ function M.start(task)
         .. "pass its position to take it down", task.target.x, task.target.y, best.name, best.position.x, best.position.y))
     end
     task._pick_note = note
+    if best.type == "electric-pole" and task.allow_power_cut ~= true then
+      local why = M.power_cut_reason(best)
+      if why then
+        error(string.format("won't take down the %s at (%.1f, %.1f): %s — pass allow_power_cut=true if that is intended",
+          best.name, best.position.x, best.position.y, why))
+      end
+    end
     targets[1] = best
   elseif task.area and task.area.center and type(task.area.center.x) == "number" then
     local radius = math.min(tonumber(task.area.radius) or 5, AREA_MAX_RADIUS)
@@ -65,14 +183,19 @@ function M.start(task)
     for _, e in ipairs(c.surface.find_entities_filtered({
       position = task.area.center, radius = radius, force = c.force,
     })) do
-      if is_demolishable(e, c) then
+      if M.is_demolishable(e, c) then
         found[#found + 1] = { e = e, d = dist_sq(e.position, task.area.center) }
       end
     end
     if #found == 0 then
       error("nothing of ours to demolish there")
     end
-    table.sort(found, function(a, b) return a.d < b.d end)
+    -- poles last: by then the buildings they feed in this area are gone
+    table.sort(found, function(a, b)
+      local pa, pb = a.e.type == "electric-pole", b.e.type == "electric-pole"
+      if pa ~= pb then return pb end
+      return a.d < b.d
+    end)
     for i = 1, math.min(#found, AREA_MAX_ENTITIES) do
       targets[i] = found[i].e
     end
@@ -84,8 +207,13 @@ function M.start(task)
 end
 
 local function summary(d)
-  return string.format("demolished %d building%s (+%d items into my inventory)",
+  local s = string.format("demolished %d building%s (+%d items into my inventory)",
     d.removed, d.removed == 1 and "" or "s", d.items)
+  if d.skipped and #d.skipped > 0 then
+    s = s .. string.format("; kept %d pole(s) that carry power: %s (allow_power_cut=true to take them anyway)",
+      #d.skipped, table.concat(d.skipped, " | "))
+  end
+  return s
 end
 
 function M.tick(task)
@@ -111,10 +239,22 @@ function M.tick(task)
     end
     if not (e and e.valid) then
       c.mining_state = { mining = false }
-      if d.removed == 0 then
+      if d.removed == 0 and not (d.skipped and #d.skipped > 0) then
         return { status = "failed", detail = "nothing left to demolish — someone beat me to it?" }
       end
       return { status = "done", detail = summary(d) }
+    end
+  end
+
+  -- area jobs: poles are checked when their turn comes (earlier removals
+  -- change the network); unsafe ones are skipped and reported
+  if not d.remaining and e.type == "electric-pole" and task.allow_power_cut ~= true and task.area then
+    local why = M.power_cut_reason(e)
+    if why then
+      d.skipped = d.skipped or {}
+      d.skipped[#d.skipped + 1] = string.format("%s at (%.1f, %.1f): %s", e.name, e.position.x, e.position.y, why)
+      d.current = nil
+      return nil
     end
   end
 

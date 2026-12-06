@@ -1,4 +1,4 @@
--- Building actions: place, rotate, set_recipe. Each approaches its target
+-- Building actions: place, rotate, set_recipe, set_splitter. Each approaches its target
 -- first (build_distance for place, reach_distance otherwise).
 local companion = require("scripts.companion")
 local placement = require("scripts.placement")
@@ -84,6 +84,10 @@ function M.place.tick(task)
     placement.footprint(prototypes.entity[task._entity_name], task.position, task.direction))
   if type(aside) == "table" then return aside end
   if aside ~= "ok" then return nil end
+
+  local clear = placement.clear_natural(task, c, task._entity_name, task.position, task.direction)
+  if type(clear) == "table" then return clear end
+  if clear ~= "ok" then return nil end
 
   local occ, occ_items = placement.occupant(c, task._entity_name, task.position, task.direction)
   if occ and not task.fast_replace then
@@ -308,6 +312,107 @@ function M.set_recipe.tick(task)
     detail = string.format("set %s's recipe to %s%s%s", e.name, task.recipe,
       taken > 0 and string.format(" (took %d leftover items into my inventory)", taken) or "",
       dropped > 0 and string.format("; %d didn't fit and are on the ground at my feet", dropped) or ""),
+  }
+end
+
+-- ----------------------------------------------------------- set_splitter
+-- Input/output priority ("left" / "right" / "none") and the item filter of a
+-- splitter, as a player sets them in its GUI. Left/right are seen looking
+-- along the splitter's direction of travel (facing north: left = west).
+-- Anlass: a power plant sharing a coal line with the bus had no priority at
+-- the splitter and starved (21.11.2026); the agent couldn't fix it.
+
+M.set_splitter = {}
+
+local PRIORITIES = { left = true, right = true, none = true }
+
+-- compass side of the left/right half of a splitter facing d
+local SIDES = { [0] = { "west", "east" }, [4] = { "north", "south" }, [8] = { "east", "west" }, [12] = { "south", "north" } }
+
+local function side_text(prio, d)
+  if prio == "none" or prio == nil then return "none" end
+  local s = SIDES[d]
+  if not s then return prio end
+  return string.format("%s (%s)", prio, prio == "left" and s[1] or s[2])
+end
+
+M.side_text = side_text
+
+function M.set_splitter.start(task)
+  companion.require_companion()
+  validate_position(task.target, "set_splitter")
+  for _, k in ipairs({ "input_priority", "output_priority" }) do
+    local v = task[k]
+    if v ~= nil and not PRIORITIES[v] then
+      error(k .. " must be \"left\", \"right\" or \"none\", got " .. tostring(v))
+    end
+  end
+  if task.filter ~= nil and task.filter ~= "" then
+    if type(task.filter) ~= "string" then error("filter must be an item name") end
+    local name = items.parse(task.filter)
+    if not (prototypes.item and prototypes.item[name]) then
+      error("unknown item for the splitter filter: '" .. task.filter .. "'")
+    end
+  end
+  if task.input_priority == nil and task.output_priority == nil and task.filter == nil then
+    error("set_splitter needs at least one of input_priority, output_priority or filter")
+  end
+end
+
+function M.set_splitter.tick(task)
+  local c = companion.get()
+  if not c then return gone() end
+
+  local reached = approach.ensure(task, c, task.target, c.reach_distance)
+  if type(reached) == "table" then return reached end
+  if reached ~= "ok" then return nil end
+
+  local e, pick_note = approach.find_entity_near(c, task.target)
+  task._pick_note = pick_note
+  if not e then
+    return { status = "failed",
+      detail = string.format("nothing at (%.1f, %.1f) to configure", task.target.x, task.target.y) }
+  end
+  if e.type ~= "splitter" then
+    return { status = "failed", detail = "the " .. e.name .. " is not a splitter" }
+  end
+
+  if task.input_priority ~= nil then
+    local ok = pcall(function() e.splitter_input_priority = task.input_priority end)
+    if not ok then return { status = "failed", detail = "couldn't set the input priority" } end
+  end
+  if task.output_priority ~= nil then
+    local ok = pcall(function() e.splitter_output_priority = task.output_priority end)
+    if not ok then return { status = "failed", detail = "couldn't set the output priority" } end
+  end
+  if task.filter ~= nil then
+    local ok
+    if task.filter == "" then
+      ok = pcall(function() e.splitter_filter = nil end)
+    else
+      local name, quality = items.parse(task.filter)
+      ok = pcall(function() e.splitter_filter = { name = name, quality = quality } end)
+      if not ok then ok = pcall(function() e.splitter_filter = name end) end
+    end
+    if not ok then return { status = "failed", detail = "couldn't set the splitter filter" } end
+    -- a filter without an output side does nothing; the GUI defaults to left
+    if task.filter ~= "" and e.splitter_output_priority == "none" then
+      pcall(function() e.splitter_output_priority = "left" end)
+    end
+  end
+
+  local filter_name
+  pcall(function()
+    local f = e.splitter_filter
+    filter_name = f and (type(f) == "table" and (f.name and (f.name.name or f.name)) or tostring(f)) or nil
+  end)
+  local d = e.direction
+  local summary = string.format("input priority %s, output priority %s, filter %s",
+    side_text(e.splitter_input_priority, d), side_text(e.splitter_output_priority, d), filter_name or "none")
+  provenance.record(e, "configured: " .. summary, task)
+  return {
+    status = "done",
+    detail = string.format("set the splitter at (%.1f, %.1f): %s", e.position.x, e.position.y, summary),
   }
 end
 

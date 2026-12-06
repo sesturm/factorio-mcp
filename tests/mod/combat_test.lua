@@ -151,8 +151,10 @@ check(cl[1].count == 3 and cl[1].nearest.distance == 5 and cl[1].nearest.name ==
 check(cl[2].count == 7 and cl[2].nearest.distance >= 15,
   "battle_report: the 7-entity nest cluster with its distance")
 check(cl[3].nearest == nil, "battle_report: a cluster with nothing of ours nearby has no nearest")
-check(has(table.concat(cl[2].top_names, ","), "small-biter") and cl[2].top_names[1] == "6x small-biter",
-  "battle_report: cluster members named, biggest first")
+check(has(table.concat(cl[2].top_names, ","), "6x small-biter") and cl[2].top_names[1] == "1x biter-spawner",
+  "battle_report: cluster members named, spawners first, then worms, then units")
+check(cl[2].names[2].name == "small-biter" and cl[2].names[2].count == 6 and cl[2].names[2].type == "unit",
+  "battle_report: names carry count and type")
 
 -- events: force-entity damage aggregation ------------------------------------
 events.on_entity_damaged({ entity = wallA })
