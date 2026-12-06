@@ -165,6 +165,22 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
 }
 
 
+# map_warnings (0.3.7 parameters): the default prints the whole list while it
+# fits a screen, else the nearest few per group with counts and a paging hint.
+WARN_AUTO_FULL_MAX = 40
+WARN_AUTO_PER_GROUP = 5
+WARN_GROUP_PAGE = 60
+WARN_GROUP_ALIASES = {"idle": "waiting_for_source_items"}
+MAP_WARNINGS_DETAIL_HELP = ("auto: full list while short, else nearest few per group; summary: counts only; "
+                            "full: up to 60 per group. detail is ignored with group (a group page always has positions)")
+
+
+def warn_group_name(group: str) -> str:
+    """'no power', 'no-power', 'No_Power' -> 'no_power'; 'idle' -> the idle status."""
+    n = group.strip().lower().replace("-", "_").replace(" ", "_")
+    return WARN_GROUP_ALIASES.get(n, n)
+
+
 def fmt_version(v: tuple[int, ...]) -> str:
     return ".".join(map(str, v))
 
@@ -421,29 +437,135 @@ def register(app: MCPServer, game: Game) -> None:
           "problem status (not plugged into the electric network, no power, low power, no fuel, no recipe, missing "
           "ingredients or fluid, output full, no minable resources, ...), grouped by problem with each machine's "
           "position, nearest first. Ends with a separate, clearly-marked idle section (inserters waiting for items — "
-          "no map warning, usually normal). The whole-factory punch list; analyze_factory is the detailed local version.")
-    async def map_warnings() -> str:
-        r = await game.call("map_warnings", {})
+          "no map warning, usually normal). detail: auto (default) prints the full list while it is short "
+          f"(≤{WARN_AUTO_FULL_MAX} positions) and otherwise the nearest {WARN_AUTO_PER_GROUP} per group plus counts; "
+          "summary = groups and counts only; full = up to 60 positions per group (20 idle). group=<problem> "
+          "(e.g. \"no_power\", \"idle\") pages one group's positions with offset/limit (whatever the detail); by_area=<tiles> adds counts per "
+          "map square; x1,y1,x2,y2 or x,y,radius limits the sweep to an area. The whole-factory punch list; "
+          "analyze_factory is the detailed local version.")
+    async def map_warnings(
+        detail: Annotated[Literal["auto", "summary", "full"], Field(
+            description=MAP_WARNINGS_DETAIL_HELP)] = "auto",
+        group: Annotated[str | None, Field(description='one problem group with its positions, e.g. "no_power", "no_fuel", "idle"')] = None,
+        offset: Annotated[int, Field(ge=0, description="with group: skip this many positions (nearest first)")] = 0,
+        limit: Annotated[int | None, Field(ge=1, le=500, description="with group: positions per page (default 60)")] = None,
+        by_area: Annotated[int | None, Field(ge=8, le=1024, description="also count each group per map square of this many tiles (e.g. 64)")] = None,
+        x1: AreaX1 = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+        x: float | None = None, y: float | None = None,
+        radius: Annotated[float | None, Field(gt=0, le=1000, description="only this circle around x, y (default: the whole map)")] = None,
+    ) -> str:
+        p: dict[str, Any] = dict(area_params(x1, y1, x2, y2, x, y, radius))
+        # Paging hints repeat the area: without it the next page would sweep
+        # the whole map from the character and the offset would not line up.
+        area_args = "".join(f", {k}={v:g}" for k, v in p.items())
+        gname = warn_group_name(group) if group else None
+        if gname:
+            p["group"] = gname
+            if offset:
+                p["offset"] = offset
+            p["limit"] = limit or WARN_GROUP_PAGE
+        elif detail == "summary":
+            p["limit"] = 0
+        if by_area:
+            p["cell"] = by_area
+        r = await game.call("map_warnings", p)
+        old_mod = "needs factorio-mcp mod 0.3.7 or newer (the live mod is older and ignored it)"
+        if p.keys() & {"x1", "x", "radius"} and "area" not in r:
+            raise ToolError(f"map_warnings: the area filter {old_mod}")
+        if by_area and "cell" not in r:
+            raise ToolError(f"map_warnings: by_area {old_mod}")
         groups = as_list(r.get("groups"))
+        where = f" in {area_text(r['area'])}" if r.get("area") else ""
+        head = f"Checked {r['entities_checked']} of your force's entities on charted ground of '{r['surface']}'{where}: "
+
+        def names_of(g: dict) -> str:
+            return ", ".join(f"{n} x{cnt}" for n, cnt in sorted((g.get("by_name") or {}).items(), key=lambda kv: -kv[1]))
+
+        def label(g: dict) -> str:
+            return g["problem"].replace("_", " ")
+
+        def cells_lines(g: dict) -> list[str]:
+            out = [f"    {box(q)}: {q['count']}" for q in as_list(g.get("cells"))]
+            if g.get("cells_more"):
+                out.append(f"    (+{g['cells_more']} more square(s))")
+            return out
+
+        def pos_lines(ents: list) -> list[str]:
+            return [f"  {e['name']} at ({e['x']}, {e['y']})" for e in ents]
+
+        if gname:
+            if "group" not in r:  # mod < 0.3.7: page the capped default list here
+                others = {g["problem"]: g["count"] for g in groups if g["problem"] != gname}
+                groups = [g for g in groups if g["problem"] == gname]
+                if groups:
+                    g = dict(groups[0])
+                    ents = as_list(g.get("entities"))
+                    page = ents[offset:offset + (limit or WARN_GROUP_PAGE)]
+                    rest = len(ents) - offset - len(page)
+                    g["entities"], g["more"], g["offset"] = page, max(rest, 0) + (g.get("more") or 0), offset
+                    if rest <= 0 and groups[0].get("more"):
+                        g["capped"] = True
+                    groups = [g]
+            else:
+                others = r.get("others") if isinstance(r.get("others"), dict) else {}
+            lines = [head + f"{r.get('with_problems', 0)} with problems."]
+            if not groups:
+                lines.append(f"No machines in group '{gname}'.")
+            for g in groups:
+                ents = as_list(g.get("entities"))
+                start = (g.get("offset") or 0) + 1
+                span = f"positions {start}–{start + len(ents) - 1}, nearest first" if ents else "no positions on this page"
+                lines.append(f"{label(g)}: {g['count']} machine(s) [{names_of(g)}]; {span}:")
+                lines += pos_lines(ents)
+                lines += cells_lines(g)
+                if g.get("capped"):
+                    lines.append("  (the live mod is older than 0.3.7 and only returns the nearest 60 (idle: 20); "
+                                 "update it to page further)")
+                elif g.get("more"):
+                    nxt = start - 1 + len(ents)
+                    lines.append(f"  (+{g['more']} more: map_warnings(group=\"{gname}\", offset={nxt}{area_args}))")
+            if others:
+                lines.append("Other groups: " + ", ".join(
+                    f"{k.replace('_', ' ')} {v}" for k, v in sorted(others.items(), key=lambda kv: -kv[1])))
+            return "\n".join(lines)
+
         problems = [g for g in groups if not g.get("idle")]
-        lines = [f"Checked {r['entities_checked']} of your force's entities on charted ground of '{r['surface']}': "
-                 f"{r.get('with_problems', 0)} with problems in {len(problems)} group(s)."]
+        idles = [g for g in groups if g.get("idle")]
+        shown_total = sum(len(as_list(g.get("entities"))) for g in groups)
+        mode = detail
+        if mode == "auto":
+            mode = "full" if shown_total <= WARN_AUTO_FULL_MAX else "short"
+        keep = {"full": None, "short": WARN_AUTO_PER_GROUP, "summary": 0}[mode]
+
+        def group_block(g: dict, prefix: str = "") -> list[str]:
+            ents = as_list(g.get("entities"))
+            if keep is not None:
+                ents = ents[:keep]
+            hidden = g["count"] - len(ents)
+            if mode == "full":
+                more = f" (+{g['more']} more)" if g.get("more") else ""
+            else:
+                more = ""
+            out = [f"{prefix}{label(g)}: {g['count']} machine(s) [{names_of(g)}]{more}"]
+            out += pos_lines(ents)
+            out += cells_lines(g)
+            if mode == "short" and hidden > 0:
+                out.append(f"  (+{hidden} more: map_warnings(group=\"{g['problem']}\", offset={len(ents)}{area_args}))")
+            return out
+
+        lines = [head + f"{r.get('with_problems', 0)} with problems in {len(problems)} group(s)."]
+        if mode == "short":
+            lines.append(f"(Long list: shortened to the nearest {WARN_AUTO_PER_GROUP} per group. detail=\"summary\" for counts only, detail=\"full\" for "
+                         "up to 60 per group, group=... to page one group.)")
         for g in problems:
-            names = ", ".join(f"{n} x{cnt}" for n, cnt in sorted(g.get("by_name", {}).items(), key=lambda kv: -kv[1]))
-            more = f" (+{g['more']} more)" if g.get("more") else ""
-            lines.append(f"{g['problem'].replace('_', ' ')}: {g['count']} machine(s) [{names}]{more}")
-            for ent in as_list(g.get("entities")):
-                lines.append(f"  {ent['name']} at ({ent['x']}, {ent['y']})")
+            lines += group_block(g)
         if not problems:
             lines.append("No machines with problems — nothing on the map is showing a warning.")
-        for g in groups:
-            if g.get("idle"):
-                names = ", ".join(f"{n} x{cnt}" for n, cnt in sorted(g.get("by_name", {}).items(), key=lambda kv: -kv[1]))
-                more = f" (+{g['more']} more)" if g.get("more") else ""
-                lines.append(f"idle (no map warning, usually normal — the machine that should feed them is the real "
-                             f"signal): {g['problem'].replace('_', ' ')}: {g['count']} machine(s) [{names}]{more}")
-                for ent in as_list(g.get("entities")):
-                    lines.append(f"  {ent['name']} at ({ent['x']}, {ent['y']})")
+        for g in idles:
+            lines += group_block(g, "idle (no map warning, usually normal — the machine that should feed them is the "
+                                    "real signal): ")
+        if mode == "summary" and groups:
+            lines.append(f'Positions: map_warnings(group="<problem>"{area_args}), nearest first, paged with offset/limit.')
         return "\n".join(lines)
 
     @tool("The game's alert panel, read through any connected player of your force — the same warnings the human "

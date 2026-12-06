@@ -121,5 +121,70 @@ check(#r.groups[1].entities == 60 and r.groups[1].more == 5 and r.groups[1].coun
 check(r.groups[#r.groups].idle == true and #r.groups[#r.groups].entities == 20 and r.groups[#r.groups].more == 5,
   "map_warnings: the idle section caps at 20 positions, the rest counted in more, and stays last")
 
+-- 0.3.7: summary / paging / area parameters; none of them changes the default reply
+found = {}
+for i = 1, 65 do
+  found[#found + 1] = ent("assembling-machine-1", nil, S.no_power, i, 0)
+end
+for i = 1, 3 do
+  found[#found + 1] = ent("burner-mining-drill", "mining-drill", S.no_fuel, -100 - i, 0)
+end
+for i = 1, 25 do
+  found[#found + 1] = ent("inserter", "inserter", S.waiting_for_source_items, -i, 0)
+end
+r = warnings.map_warnings({})
+check(r.group == nil and r.others == nil and r.limit == nil and r.cell == nil and r.area == nil,
+  "map_warnings: no parameters, no new reply fields (backwards compatible)")
+
+r = warnings.map_warnings({ limit = 0 })
+check(r.with_problems == 68 and #r.groups == 3 and #r.groups[1].entities == 0 and r.groups[1].more == 65
+  and r.groups[1].count == 65 and r.groups[1].by_name["assembling-machine-1"] == 65 and r.limit == 0,
+  "map_warnings: limit 0 is the summary — counts and names, no positions, more counts them")
+check(r.groups[3].idle == true and #r.groups[3].entities == 0 and r.groups[3].more == 25,
+  "map_warnings: the summary keeps the idle section last, without positions")
+
+r = warnings.map_warnings({ group = "no_power", offset = 60, limit = 10 })
+check(#r.groups == 1 and r.groups[1].problem == "no_power" and r.group == "no_power",
+  "map_warnings: group= returns only that group")
+check(#r.groups[1].entities == 5 and r.groups[1].entities[1].x == 61 and r.groups[1].offset == 60
+  and r.groups[1].more == nil,
+  "map_warnings: offset pages past the default cap of 60, nearest-first order kept")
+check(r.others.no_fuel == 3 and r.others.waiting_for_source_items == 25 and r.others.no_power == nil,
+  "map_warnings: the other groups ride along as counts")
+r = warnings.map_warnings({ group = "no_power", limit = 200 })
+check(#r.groups[1].entities == 65 and r.groups[1].more == nil,
+  "map_warnings: a group's limit may exceed the default cap")
+r = warnings.map_warnings({ group = "no_power", limit = 9999 })
+check(#r.groups[1].entities == 65 and r.limit == 500, "map_warnings: limit is clamped to 500")
+r = warnings.map_warnings({ group = "no_such_problem" })
+check(#r.groups == 0 and r.others.no_power == 65, "map_warnings: an unknown group is empty, others still counted")
+
+r = warnings.map_warnings({ x = -102, y = 0, radius = 5 })
+check(r.with_problems == 3 and #r.groups == 1 and r.groups[1].problem == "no_fuel"
+  and r.area and r.area.radius == 5,
+  "map_warnings: the area filter keeps only machines inside it and echoes the area")
+check(r.groups[1].entities[1].x == -102 or r.groups[1].entities[1].x == -102.0,
+  "map_warnings: inside an area, distances count from its centre")
+r = warnings.map_warnings({ x1 = 0, y1 = -1, x2 = 10.5, y2 = 1 })
+check(r.with_problems == 10 and r.area.shape == "rect", "map_warnings: rectangle filter")
+
+r = warnings.map_warnings({ cell = 32, limit = 0 })
+local np = r.groups[1]
+check(r.cell == 32 and np.cells and #np.cells == 3 and np.cells[1].count == 32 and np.cells[2].count == 31 and np.cells[3].count == 2
+  and np.cells[1].x1 == 32 and np.cells[1].x2 == 64,
+  "map_warnings: cell= counts each group per map square, busiest first")
+check(r.groups[2].cells[1].count == 3 and r.groups[2].cells[1].x1 == -128,
+  "map_warnings: squares are floor-aligned on negative coordinates")
+local ok, err = pcall(warnings.map_warnings, { cell = 2 })
+check(not ok and tostring(err):find("cell must be"), "map_warnings: absurd cell sizes are refused")
+
+found = { ent("car", "car", S.no_fuel, 31.96875, 0.5) }
+r = warnings.map_warnings({ cell = 32 })
+local q = r.groups[1].cells[1]
+check(q.x1 == 0 and q.x2 == 32 and r.groups[1].entities[1].x == 32,
+  "map_warnings: squares use the raw position, not the rounded display value")
+local e1 = r.groups[1].entities[1]
+check(e1._x == nil and e1._y == nil and e1._d == nil, "map_warnings: helper fields stay out of the reply")
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)
