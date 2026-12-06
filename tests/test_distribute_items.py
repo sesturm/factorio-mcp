@@ -251,3 +251,58 @@ async def test_fill_to_plan_names_the_missing_amount():
     rcon = FakeRcon(plan_reply(count=None, fill_to=20, requested=30, planned=30, shortfall=0))
     out = await reg(rcon)["distribute_items"](**BASE, fill_to=20, dry_run=True)
     assert "fill_to 20" in out and "missing up to fill_to 30, planned 30." in out and "short" not in out
+
+
+# ----------------------------------------------------------- review round
+
+async def test_pending_jobs_turn_inventory_refusals_into_a_preview():
+    rcon = FakeRcon(plan_reply(preview=True, held=0, planned=0, issues=["you hold no coal (main inventory)"]),
+                    queued(11))
+    out = await reg(rcon)["distribute_items"](**BASE, count=50)
+    assert methods(rcon) == ["plan_distribution", "enqueue"]
+    assert out.startswith("Plan preview (earlier jobs pending; the job re-plans at start): coal over 2 boiler")
+    assert "Now: you hold no coal (main inventory)" in out and "Job #11 (distribute) queued" in out
+
+
+async def test_replace_tells_the_plan_that_nothing_stays_pending():
+    rcon = FakeRcon(plan_reply(), queued())
+    await reg(rcon)["distribute_items"](**BASE, count=50, replace=True)
+    plan_cmd = rcon.commands[0]
+    assert '\\"replace\\":true' in plan_cmd
+    rcon = FakeRcon(plan_reply(), queued())
+    await reg(rcon)["distribute_items"](**BASE, count=50)
+    assert "replace" not in rcon.commands[0]
+
+
+@pytest.mark.parametrize("kw, msg", [
+    ({"radius": T.DISTRIBUTE_MAX_RADIUS + 1}, "at most 100"),
+    ({"radius": 0}, "above 0"),
+    ({"radius": 5, "count": T.DISTRIBUTE_MAX_AMOUNT + 1}, "10000"),
+    ({"radius": 5, "fill_to": T.DISTRIBUTE_MAX_AMOUNT + 1}, "10000"),
+])
+async def test_limits_on_the_direct_call(kw, msg):
+    kw = {"count": 5, **kw} if "fill_to" not in kw else kw
+    rcon = FakeRcon()
+    with pytest.raises(ToolError, match=msg):
+        await reg(rcon)["distribute_items"](item="coal", entity_name="boiler", **kw)
+    assert rcon.commands == []
+
+
+def test_plan_step_limits_match_the_tool():
+    T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=0.3, count=T.DISTRIBUTE_MAX_AMOUNT)
+    with pytest.raises(ValueError):
+        T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=101, count=1)
+    with pytest.raises(ValueError):
+        T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=0, count=1)
+    with pytest.raises(ValueError):
+        T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=5, fill_to=T.DISTRIBUTE_MAX_AMOUNT + 1)
+    with pytest.raises(ValueError, match="pick_up"):
+        T.PlanStep(type="pick_up", radius=0.3)  # pick_up keeps 0.5..25
+    assert "distribute" in T.PlanStep.model_fields["count"].description
+    assert "distribute" in T.PlanStep.model_fields["x2"].description
+
+
+def test_plan_text_takes_a_prefix():
+    import json
+    plan = json.loads(plan_reply())["data"]
+    assert T.distribute_plan_text(plan, "Nothing to do: ").startswith("Nothing to do: coal over 2 boiler")

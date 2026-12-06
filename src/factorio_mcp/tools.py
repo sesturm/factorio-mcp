@@ -86,7 +86,8 @@ class PlanStep(BaseModel):
     text: str | None = Field(None, max_length=4000, description="say: what to say when this step runs (cut to 400 characters)")
     recipe: str | None = Field(None, description="craft: the recipe to craft; place / set_recipe: the recipe to set on the machine")
     count: int | None = Field(None, ge=1, le=10000, description="craft: recipe executions (a belt craft makes 2); "
-                              "mine: mining operations; wait_until: the item count to wait for")
+                              "mine: mining operations; wait_until: the item count to wait for; distribute: the "
+                              "total to split evenly over the targets (instead of fill_to)")
     item_count: int | None = Field(None, ge=1, le=100000, description="craft: pieces of the recipe's product wanted "
                                    "instead of count, rounded up to whole crafts")
     seconds: float | None = Field(None, ge=0, le=3600, description="wait_until: wait this long")
@@ -105,24 +106,25 @@ class PlanStep(BaseModel):
     pickup_from: Point | None = Field(None, description=PICKUP_FROM)
     optional: bool | None = Field(None, description="true: if this step fails, the steps after it still run (e.g. a fuel top-up)")
     fast_replace: bool | None = Field(None, description="place: swap one of your buildings standing there; the same item refreshes it (else the step fails)")
-    radius: float | None = Field(None, ge=0.5, le=100, description="pick_up: sweep radius around the target in tiles "
-                                 "(default 5, max 25); distribute: circle around x, y (default: around you), max 100")
+    radius: float | None = Field(None, gt=0, le=100, description="pick_up: sweep radius around the target in tiles "
+                                 "(default 5, 0.5 to 25); distribute: circle around x, y (default: around you), "
+                                 "above 0, max 100")
     clear: bool | None = Field(None, description="set_recipe: remove the machine's recipe instead of setting one")
     entity_name: str | None = Field(None, description="distribute: target buildings by entity name (or entity_type)")
     entity_type: str | None = Field(None, description="distribute: target buildings by entity type (or entity_name)")
-    fill_to: int | None = Field(None, ge=1, le=100000, description="distribute: top each target up to this many "
+    fill_to: int | None = Field(None, ge=1, le=10000, description="distribute: top each target up to this many "
                                 "(instead of count = total to split)")
-    x1: float | None = Field(None, description="distribute: rectangle instead of radius (with y1, x2, y2)")
-    y1: float | None = None
-    x2: float | None = None
-    y2: float | None = None
+    x1: float | None = Field(None, description="distribute: rectangle west edge, instead of radius (with y1, x2, y2)")
+    y1: float | None = Field(None, description="distribute: rectangle north edge")
+    x2: float | None = Field(None, description="distribute: rectangle east edge")
+    y2: float | None = Field(None, description="distribute: rectangle south edge")
 
     @model_validator(mode="after")
     def _one_craft_amount(self) -> "PlanStep":
         if self.item_count is not None and self.count is not None:
             raise ValueError("craft: give either count (recipe runs) or item_count (pieces), not both")
-        if self.type == "pick_up" and self.radius is not None and self.radius > 25:
-            raise ValueError("pick_up: radius is at most 25 tiles")
+        if self.type == "pick_up" and self.radius is not None and not 0.5 <= self.radius <= 25:
+            raise ValueError("pick_up: radius is 0.5 to 25 tiles")
         return self
 
 
@@ -233,6 +235,7 @@ STEP_TOOL = {"pick_up": "pick_up", "distribute": "distribute_items"}
 DISTRIBUTE_MAX_RADIUS = 100
 DISTRIBUTE_MAX_SIDE = 200
 DISTRIBUTE_MAX_TARGETS = 100
+DISTRIBUTE_MAX_AMOUNT = 10000  # count / fill_to, tool and run_plan step alike
 
 
 def distribute_task(item: str | None, entity_name: str | None, entity_type: str | None, count: int | None,
@@ -245,6 +248,9 @@ def distribute_task(item: str | None, entity_name: str | None, entity_type: str 
         raise ValueError("give exactly one building filter: entity_name or entity_type")
     if (count is None) == (fill_to is None):
         raise ValueError("give exactly one of count or fill_to")
+    for what, v in (("count", count), ("fill_to", fill_to)):
+        if v is not None and not 1 <= v <= DISTRIBUTE_MAX_AMOUNT:
+            raise ValueError(f"{what} is 1 to {DISTRIBUTE_MAX_AMOUNT}")
     rect = (x1, y1, x2, y2)
     has_rect = any(v is not None for v in rect)
     if radius is not None and has_rect:
@@ -327,13 +333,16 @@ def gated_tools(names: list[str] | tuple[str, ...], mod_version: tuple[int, ...]
     return sorted(n for n in names if n in TOOL_MIN_MOD and TOOL_MIN_MOD[n] > mod_version)
 
 
-def distribute_plan_text(plan: dict[str, Any]) -> str:
-    """The plan_distribution answer as the reply's first lines."""
+def distribute_plan_text(plan: dict[str, Any], prefix: str = "Plan: ") -> str:
+    """The plan_distribution answer as the reply's first lines; a preview (earlier
+    jobs pending) says so and lists what would stop it right now."""
+    if plan.get("preview"):
+        prefix = prefix.rstrip(": ") + " preview (earlier jobs pending; the job re-plans at start): "
     targets = as_list(plan.get("targets"))
     item, label = plan.get("item"), plan.get("label")
     mode = f"count {plan['count']}" if plan.get("count") is not None else f"fill_to {plan.get('fill_to')}"
     asked = "requested" if plan.get("count") is not None else "missing up to fill_to"
-    head = (f"Plan: {item} over {len(targets)} {label} target(s) ({plan.get('matched', len(targets))} matched, "
+    head = (f"{prefix}{item} over {len(targets)} {label} target(s) ({plan.get('matched', len(targets))} matched, "
             f"{mode}, nearest-next); you hold {plan.get('held')}, {asked} {plan.get('requested')}, planned "
             f"{plan.get('planned')}")
     short = int(plan.get("shortfall") or 0)
@@ -348,6 +357,9 @@ def distribute_plan_text(plan: dict[str, Any]) -> str:
         groups.setdefault(str(sk.get("reason")), []).append(f"{sk.get('name')} ({sk.get('x'):.1f}, {sk.get('y'):.1f})")
     if groups:
         lines.append("  Skipped up front: " + "; ".join(f"{r} ({len(ps)}): {', '.join(ps)}" for r, ps in groups.items()))
+    issues = [str(i) for i in as_list(plan.get("issues"))]
+    if issues:
+        lines.append("  Now: " + "; ".join(issues))
     return "\n".join(lines)
 
 
@@ -1611,21 +1623,25 @@ def register(app: MCPServer, game: Game) -> None:
           f"radius (max {DISTRIBUTE_MAX_RADIUS}) around x,y (default: around you) or in the rectangle x1,y1,x2,y2 "
           f"(sides max {DISTRIBUTE_MAX_SIDE}); more than {DISTRIBUTE_MAX_TARGETS} targets is refused. Give exactly "
           "one: count = a total split evenly (the remainder goes to the targets holding the least), or fill_to = "
-          "top every target up to that many, counting what it holds. Fuel goes into the fuel slot of buildings "
-          "that burn it, ammo into turrets, anything else into the input. Holding less than needed spreads what "
-          "you hold evenly. Refused up front (nothing queued): no matching target, none that accepts the item, "
-          "you hold none of it. The reply shows the plan (targets in visiting order, shares, shortfall) first; "
-          "dry_run=true only plans. The job walks nearest-next with normal walking and reach, rechecks each "
-          "target right before inserting, and skips it with a reason: wrong fuel category, does not accept, full, "
+          "top every target up to that many, counting what it holds. Items come only from your MAIN inventory "
+          "(never your gun's ammo or armor). Fuel goes into the fuel slot of buildings that burn it, ammo into "
+          "turrets, anything else into the input. Holding less than needed spreads what you hold evenly, and what "
+          "one target doesn't take is re-split over the targets not yet visited. Refused up front (nothing "
+          "queued): no matching target, more than the limit, and, with no earlier jobs pending, none that accepts "
+          "the item or none of it held; with jobs pending the plan is a preview and the job re-plans at start. "
+          "The reply shows the plan (targets in visiting order, shares, shortfall) first; dry_run=true only plans. "
+          "The job walks nearest-next with normal walking and reach, rechecks each target right before inserting, "
+          "and skips it with a reason: wrong fuel category, does not accept, full, occupied (another item), "
           "already at fill_to, gone, not ours, unreachable (after 2 approach tries), out of items. It ends with "
           "what went into each target (what the game accepted), the skipped ones by reason with positions, and "
-          "the shortfall, marked PARTIAL when short; it fails only when nothing went in.")
+          "the shortfall with its cause (you held too little, or no remaining target took the rest), marked "
+          "PARTIAL; it fails only when nothing went in.")
     async def distribute_items(
         item: Annotated[str, Field(description='item to hand out, e.g. "coal" ("name@quality" for other qualities)')],
         entity_name: Annotated[str | None, Field(description='target buildings by entity name, e.g. "boiler", "stone-furnace"')] = None,
         entity_type: Annotated[str | None, Field(description='target buildings by entity type, e.g. "furnace", "ammo-turret"')] = None,
-        count: Annotated[int | None, Field(ge=1, le=100000, description="total to split evenly over the targets")] = None,
-        fill_to: Annotated[int | None, Field(ge=1, le=100000, description="top every target up to this many of the item")] = None,
+        count: Annotated[int | None, Field(ge=1, le=DISTRIBUTE_MAX_AMOUNT, description="total to split evenly over the targets")] = None,
+        fill_to: Annotated[int | None, Field(ge=1, le=DISTRIBUTE_MAX_AMOUNT, description="top every target up to this many of the item")] = None,
         x: float | None = None, y: float | None = None,
         radius: Annotated[float | None, Field(gt=0, le=DISTRIBUTE_MAX_RADIUS, description="circle around x, y (default: around you)")] = None,
         x1: AreaX1 = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
@@ -1637,16 +1653,20 @@ def register(app: MCPServer, game: Game) -> None:
         await game.bridge()  # the bind learns the live mod version
         mod_gate("distribute_items")
         params = {k: v for k, v in task.items() if k != "type"}
+        if replace:
+            params["replace"] = True  # the queue is dropped first: nothing stays pending
+        # With earlier jobs pending the mod only previews (inventory and
+        # acceptance may change before the job starts; it re-plans then).
         plan = await game.call("plan_distribution", params)
         text = distribute_plan_text(plan)
         if dry_run:
             return f"{text}\nDry run: nothing queued."
-        if not plan.get("planned"):
-            return "Nothing to do: " + text[len("Plan: "):] + "\nNo job queued."
+        if not plan.get("planned") and not plan.get("preview"):
+            return distribute_plan_text(plan, "Nothing to do: ") + "\nNo job queued."
         try:
             out = await run_job(task, wait_s, replace, optional)
         except (ToolError, ModError) as e:
-            raise ToolError(f"{e}\n{text.replace('Plan: ', 'Plan was: ', 1)}") from e
+            raise ToolError(f"{e}\n{distribute_plan_text(plan, 'Plan was: ')}") from e
         return f"{text}\n{out}"
 
     @tool("Take items out of the entity at x,y into your inventory: specific counts, or all=true (walks within reach). "

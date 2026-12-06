@@ -1,13 +1,15 @@
 -- distribute: one job that spreads one item over the character's own
 -- buildings matching a name or type in an area (#58). The plan (targets,
--- shares, shortfall) is computed from the character's inventory when the job
--- starts; the character then walks nearest-next from target to target with
--- the shared approach logic (walking, reach), rechecks each target right
--- before inserting, and ends with one report: what went where, what was
--- skipped and why, and what was missing.
+-- shares, shortfall) is computed from the character's MAIN inventory when the
+-- job starts; the character then walks nearest-next from target to target
+-- with the shared approach logic (walking, reach), rechecks each target right
+-- before inserting, re-splits what is still undelivered over the targets not
+-- yet visited, and ends with one report: what went where, what was skipped
+-- and why, and what was missing.
 --
 -- M.plan(params) is the same planning as plain data (the plan_distribution
--- query): the MCP server shows it before queueing and refuses up front.
+-- query): the MCP server shows it before queueing and refuses up front. With
+-- earlier jobs pending it only previews (the job re-plans at start).
 local companion = require("scripts.companion")
 local compat = require("scripts.compat")
 local vision = require("scripts.vision")
@@ -17,13 +19,16 @@ local approach = require("scripts.actions.approach")
 local M = {}
 
 M.MAX_TARGETS = 100      -- more matching buildings than this: refused
-M.MAX_RADIUS = 100       -- tiles, circle area
+M.MAX_RADIUS = 100       -- tiles, circle area (any radius above 0)
 M.MAX_SIDE = 200         -- tiles, rectangle area
+M.MAX_AMOUNT = 10000     -- count / fill_to
 M.APPROACH_ATTEMPTS = 2  -- walks to one target before it is skipped as unreachable
 
--- skip reasons, in report order
-local REASONS = { "wrong fuel category", "does not accept", "full", "already at fill_to", "gone", "not ours",
-  "unreachable", "out of items" }
+-- skip reasons, in report order ("occupied" carries the item: "occupied (wood)")
+local REASONS = { "wrong fuel category", "does not accept", "full", "occupied", "already at fill_to", "gone",
+  "not ours", "unreachable", "out of items" }
+local RANK = {}
+for i, r in ipairs(REASONS) do RANK[r] = i end
 
 local function dist_sq(a, b)
   local dx, dy = a.x - b.x, a.y - b.y
@@ -32,8 +37,22 @@ end
 
 local function pos_text(p) return string.format("(%.1f, %.1f)", p.x, p.y) end
 
-local function whole(v)
-  return type(v) == "number" and v >= 1 and v == math.floor(v)
+local function whole(v, max)
+  return type(v) == "number" and v >= 1 and v <= max and v == math.floor(v)
+end
+
+-- The character's main inventory: the only one items are handed out from
+-- (never the gun's ammo, the armor or the trash slots).
+local function main_inv(c)
+  local ok, inv = pcall(function() return c.get_main_inventory() end)
+  return ok and inv or nil
+end
+
+local function held_count(c, key)
+  local inv = main_inv(c)
+  if not inv then return 0 end
+  local ok, n = pcall(items.count, inv, key)
+  return ok and n or 0
 end
 
 -- ------------------------------------------------------------ validation
@@ -59,8 +78,12 @@ local function validate(p, c)
   if (p.count == nil) == (p.fill_to == nil) then
     error("give exactly one of count or fill_to")
   end
-  if p.count ~= nil and not whole(p.count) then error("count must be a whole number >= 1") end
-  if p.fill_to ~= nil and not whole(p.fill_to) then error("fill_to must be a whole number >= 1") end
+  if p.count ~= nil and not whole(p.count, M.MAX_AMOUNT) then
+    error(string.format("count must be a whole number from 1 to %d", M.MAX_AMOUNT))
+  end
+  if p.fill_to ~= nil and not whole(p.fill_to, M.MAX_AMOUNT) then
+    error(string.format("fill_to must be a whole number from 1 to %d", M.MAX_AMOUNT))
+  end
 
   local a = p.area
   if type(a) ~= "table" then
@@ -90,7 +113,7 @@ local function validate(p, c)
     error("distribute needs an area: {center?, radius} or {x1, y1, x2, y2}")
   end
   return {
-    item = p.item, item_name = name, filter = filter,
+    item = p.item, item_name = name, filter = filter, entity_type = p.entity_type,
     label = by_name and p.entity_name or ("building of type " .. p.entity_type),
     count = p.count, fill_to = p.fill_to,
   }
@@ -150,11 +173,21 @@ local function can_take(inv, key)
   return ok and yes == true
 end
 
--- Why an inventory that could hold the item refuses it right now.
+-- Why an inventory that could hold the item refuses it right now: "full"
+-- (holds the item, no room), "occupied (<item>)" (its slots hold something
+-- else) or "does not accept".
 local function why_not(inv, key)
   local ok, reason = pcall(function()
     if items.count(inv, key) > 0 then return "full" end
-    if not inv.is_empty() and inv.count_empty_stacks() == 0 then return "full" end
+    if not inv.is_empty() and inv.count_empty_stacks() == 0 then
+      local other
+      pcall(function()
+        for k in pairs(items.inventory_map(inv)) do
+          if not other or k < other then other = k end
+        end
+      end)
+      return other and ("occupied (" .. other .. ")") or "full"
+    end
     return "does not accept"
   end)
   return ok and reason or "does not accept"
@@ -192,15 +225,22 @@ local function select_slot(e, key, item_name)
     if can_take(inv, key) then return inv end
     refused = refused or why_not(inv, key)
   end
-  if refused == "full" then return nil, "full" end
+  if refused and refused ~= "does not accept" then return nil, refused end
   if wrong_fuel then return nil, "wrong fuel category" end
   return nil, refused or "does not accept"
 end
 
 -- ---------------------------------------------------------------- planning
 
--- n split evenly over list (in place: field `f`); the remainder one by one to
--- the entries holding the least (ties: visiting order).
+-- One tie-break everywhere: the target holding the least first, then
+-- visiting order.
+local function least_first(a, b)
+  if a.holds ~= b.holds then return a.holds < b.holds end
+  return a.order < b.order
+end
+
+-- n split evenly over list (field `f`); the remainder one by one to the
+-- least-filled.
 local function split_even(list, n, f)
   if #list == 0 then return end
   local base = math.floor(n / #list)
@@ -208,10 +248,7 @@ local function split_even(list, n, f)
   for _, t in ipairs(list) do t[f] = base end
   local by_least = {}
   for i, t in ipairs(list) do by_least[i] = t end
-  table.sort(by_least, function(a, b)
-    if a.holds ~= b.holds then return a.holds < b.holds end
-    return a.order < b.order
-  end)
+  table.sort(by_least, least_first)
   for i = 1, rem do by_least[i][f] = by_least[i][f] + 1 end
 end
 
@@ -225,10 +262,7 @@ local function split_capped(list, n)
   while left > 0 and #open > 0 do
     local per = math.floor(left / #open)
     if per == 0 then
-      table.sort(open, function(a, b)
-        if a.holds ~= b.holds then return a.holds < b.holds end
-        return a.order < b.order
-      end)
+      table.sort(open, least_first)
       for i = 1, left do open[i].share = open[i].share + 1 end
       left = 0
     else
@@ -244,19 +278,53 @@ local function split_capped(list, n)
   end
 end
 
-local function skip_entry(reason, e, pos)
-  local name = "?"
-  pcall(function() name = e.name end)
+-- One skip record shape for the plan and the job.
+local function skip_record(reason, name, pos)
   return { reason = reason, name = name, position = { x = pos.x, y = pos.y } }
 end
 
--- Shared by the plan query and the job. Errors are the up-front refusals.
-local function make_plan(c, p)
+-- Skips grouped by reason in REASONS order: { {reason, list of "name (x, y)"}, ... }
+local function group_skips(skipped)
+  local by, order = {}, {}
+  for _, s in ipairs(skipped) do
+    if not by[s.reason] then
+      by[s.reason] = {}
+      order[#order + 1] = s.reason
+    end
+    table.insert(by[s.reason], s.name .. " " .. pos_text(s.position))
+  end
+  local function rank(r) return RANK[r] or RANK[(r:match("^(%a+) %(") or "")] or #REASONS + 1 end
+  table.sort(order, function(a, b)
+    if rank(a) ~= rank(b) then return rank(a) < rank(b) end
+    return a < b
+  end)
+  local out = {}
+  for _, r in ipairs(order) do out[#out + 1] = { reason = r, entries = by[r] } end
+  return out
+end
+
+local function groups_text(skipped, with_entries)
+  local parts = {}
+  for _, g in ipairs(group_skips(skipped)) do
+    parts[#parts + 1] = with_entries and string.format("%s (%d): %s", g.reason, #g.entries, table.concat(g.entries, ", "))
+      or g.reason
+  end
+  return parts
+end
+
+-- Shared by the plan query and the job. Errors are refusals; `soft` turns
+-- the inventory-bound ones into `issues` (held: nothing held now; accepts:
+-- no target takes the item now).
+local function make_plan(c, p, soft)
+  soft = soft or {}
   local v = validate(p, c)
   local ok, found = pcall(c.surface.find_entities_filtered, v.filter)
   if not ok then
-    -- the game rejects an unknown entity type in the filter
-    error("no entity type called '" .. tostring(p.entity_type or p.entity_name) .. "'")
+    local msg = tostring(found):gsub("^__[%w%-_]+__/[%w%-_/%.]+:%d+: ", "")
+    if v.entity_type and msg:lower():find("type", 1, true) and msg:find(v.entity_type, 1, true) then
+      error("no entity type called '" .. v.entity_type .. "'")
+    end
+    error("couldn't search the area: " .. msg)
   end
   found = vision.filter_known(found, c.surface, c.force)
   local mine = {}
@@ -271,8 +339,13 @@ local function make_plan(c, p)
     error(string.format("%d matching %s in that area; distribute takes at most %d per call — use a smaller area",
       #mine, v.label, M.MAX_TARGETS))
   end
-  local held = items.count(c, v.item)
-  if held <= 0 then error("you hold no " .. v.item) end
+  local issues = {}
+  local held = held_count(c, v.item)
+  if held <= 0 then
+    local msg = "you hold no " .. v.item .. " (main inventory)"
+    if not soft.held then error(msg) end
+    issues[#issues + 1] = msg
+  end
 
   -- nearest-next visiting order from where the character stands
   local order, left, from = {}, {}, c.position
@@ -288,30 +361,27 @@ local function make_plan(c, p)
     from = e.position
   end
 
-  local targets, skipped = {}, {}
+  local targets, skipped, at_level = {}, {}, false
   for _, e in ipairs(order) do
     local pos = { x = e.position.x, y = e.position.y }
     local inv, reason = select_slot(e, v.item, v.item_name)
     if not inv then
-      skipped[#skipped + 1] = skip_entry(reason, e, pos)
+      skipped[#skipped + 1] = skip_record(reason, e.name, pos)
     else
       local h = items.count(inv, v.item)
       if v.fill_to and h >= v.fill_to then
-        skipped[#skipped + 1] = skip_entry("already at fill_to", e, pos)
+        skipped[#skipped + 1] = skip_record("already at fill_to", e.name, pos)
+        at_level = true
       else
         targets[#targets + 1] = { entity = e, name = e.name, position = pos, holds = h, order = #targets + 1 }
       end
     end
   end
-  local at_level = false
-  for _, s in ipairs(skipped) do if s.reason == "already at fill_to" then at_level = true end end
   if #targets == 0 and not at_level then
-    local groups = {}
-    for _, s in ipairs(skipped) do groups[s.reason] = true end
-    local why = {}
-    for _, r in ipairs(REASONS) do if groups[r] then why[#why + 1] = r end end
-    error(string.format("none of the %d matching %s accepts %s (%s)", #order, v.label, v.item,
-      table.concat(why, ", ")))
+    local msg = string.format("none of the %d matching %s accepts %s (%s)", #order, v.label, v.item,
+      table.concat(groups_text(skipped, false), ", "))
+    if not soft.accepts then error(msg) end
+    issues[#issues + 1] = msg
   end
 
   local requested
@@ -332,22 +402,38 @@ local function make_plan(c, p)
     end
   end
   local planned = 0
-  for _, t in ipairs(targets) do planned = planned + t.share end
+  for _, t in ipairs(targets) do
+    t.planned = t.share
+    planned = planned + t.share
+  end
   return {
     item = v.item, item_name = v.item_name, label = v.label, count = v.count, fill_to = v.fill_to,
     held = held, requested = requested, planned = planned, matched = #order,
-    targets = targets, skipped = skipped,
+    targets = targets, skipped = skipped, issues = issues,
   }
 end
 
+-- Earlier jobs in this character's lane (the plan then only previews).
+local function jobs_pending()
+  local ok, busy = pcall(function()
+    local l = storage.tasks.by_companion[companion.context()]
+    return l ~= nil and (l.active ~= nil or #l.queue > 0)
+  end)
+  return ok and busy == true
+end
+
 -- The plan as plain data (no entities): the plan_distribution query.
+-- `replace` = the queue is about to be dropped, so nothing is pending.
 function M.plan(params)
   local c = companion.require_companion()
-  local plan = make_plan(c, params or {})
+  params = params or {}
+  local preview = jobs_pending() and not params.replace
+  local plan = make_plan(c, params, preview and { held = true, accepts = true } or nil)
   local out = {
     item = plan.item, label = plan.label, count = plan.count, fill_to = plan.fill_to,
     held = plan.held, requested = plan.requested, planned = plan.planned,
     shortfall = plan.requested - plan.planned, matched = plan.matched, targets = {}, skipped = {},
+    preview = preview or nil, issues = (#plan.issues > 0) and plan.issues or nil,
   }
   for i, t in ipairs(plan.targets) do
     out.targets[i] = { name = t.name, x = t.position.x, y = t.position.y, holds = t.holds, want = t.want,
@@ -363,25 +449,40 @@ end
 
 function M.start(task)
   local c = companion.require_companion()
-  local plan = make_plan(c, task)
+  -- a job that finds no accepting target ends with its report (tick), it
+  -- doesn't refuse; nothing held is still refused
+  local plan = make_plan(c, task, { accepts = true })
   plan.idx, plan.attempts, plan.inserted = 1, 0, 0
-  -- fill_to with enough in hand: each target gets what it misses at the visit
-  plan.scarce = plan.planned < plan.requested
+  -- fill_to with too little in hand: visits stay capped at their share
+  plan.scarce = plan.fill_to ~= nil and plan.planned < plan.requested
   task._d = plan
 end
 
-local function skip(d, t, reason)
-  d.skipped[#d.skipped + 1] = { reason = reason, name = t.name, position = t.position }
+-- Re-split what is still undelivered over the targets not yet visited
+-- (count mode, and fill_to when short), with the same tie-break.
+local function resplit(d)
+  if not (d.count or d.scarce) then return end
+  local rest = {}
+  for i = d.idx, #d.targets do rest[#rest + 1] = d.targets[i] end
+  local left = math.max(d.planned - d.inserted, 0)
+  if d.count then split_even(rest, left, "share") else split_capped(rest, left) end
+end
+
+local function advance(task, d)
+  d.idx, d.attempts = d.idx + 1, 0
+  task._approach = nil
+  resplit(d)
 end
 
 local function report(d)
+  local requested = d.requested
   if d.fill_to then
     -- the need as counted at each visit (plan-time need where never visited)
-    d.requested = 0
-    for _, t in ipairs(d.targets) do d.requested = d.requested + t.want end
+    requested = 0
+    for _, t in ipairs(d.targets) do requested = requested + t.want end
   end
-  local short = d.requested - d.inserted
-  local served = 0
+  local short = requested - d.inserted
+  local served, no_share = 0, 0
   local done, less = {}, {}
   for _, t in ipairs(d.targets) do
     local got = t.got or 0
@@ -389,35 +490,37 @@ local function report(d)
       served = served + 1
       done[#done + 1] = string.format("%s %s %d", t.name, pos_text(t.position), got)
     end
-    if got < t.want then
-      less[#less + 1] = string.format("%s %s got %d of %d", t.name, pos_text(t.position), got, t.want)
+    if t.no_share then no_share = no_share + 1 end
+    -- below its planned share (only targets that were served; skips are named
+    -- under Skipped; a fill_to target that reached fill_to isn't below)
+    if t.got and got < t.planned and not (d.fill_to and t.after and t.after >= d.fill_to) then
+      less[#less + 1] = string.format("%s %s got %d of %d", t.name, pos_text(t.position), got, t.planned)
     end
   end
   local parts = {}
   local asked = d.fill_to and string.format("missing up to fill_to %d (counted at each visit)", d.fill_to)
     or "requested"
   local head = string.format("inserted %d of %d %s %s into %d of %d %s target(s); you held %d at the start",
-    d.inserted, d.requested, d.item, asked, served, d.matched, d.label, d.held)
+    d.inserted, requested, d.item, asked, served, d.matched, d.label, d.held)
   parts[1] = ((short > 0) and "PARTIAL: " or "") .. head
   if #done > 0 then parts[#parts + 1] = "Inserted: " .. table.concat(done, "; ") end
-  if #d.skipped > 0 then
-    local by = {}
-    for _, s in ipairs(d.skipped) do
-      by[s.reason] = by[s.reason] or {}
-      table.insert(by[s.reason], s.name .. " " .. pos_text(s.position))
-    end
-    local groups = {}
-    for _, r in ipairs(REASONS) do
-      if by[r] then groups[#groups + 1] = string.format("%s (%d): %s", r, #by[r], table.concat(by[r], ", ")) end
-    end
-    parts[#parts + 1] = "Skipped: " .. table.concat(groups, "; ")
-  end
+  if no_share > 0 then parts[#parts + 1] = string.format("%d target(s) got no share (count < targets)", no_share) end
+  if #d.skipped > 0 then parts[#parts + 1] = "Skipped: " .. table.concat(groups_text(d.skipped, true), "; ") end
   if short > 0 then
-    parts[#parts + 1] = string.format("Short by %d", short)
-      .. (#less > 0 and (": " .. table.concat(less, "; ")) or "")
+    local why = {}
+    if d.held < requested then why[#why + 1] = string.format("you held only %d", d.held) end
+    -- what could have gone out (what was asked, at most what I held) but didn't
+    local left = math.min(requested, d.held) - d.inserted
+    if left > 0 then why[#why + 1] = string.format("%d stayed with you: no remaining target took them", left) end
+    parts[#parts + 1] = string.format("Short by %d", short) .. (#why > 0 and (": " .. table.concat(why, "; ")) or "")
   end
+  if #less > 0 then parts[#parts + 1] = "Got less than planned: " .. table.concat(less, "; ") end
   local detail = table.concat(parts, ". ")
-  if d.inserted == 0 and d.requested > 0 then return { status = "failed", detail = detail } end
+  -- failed when nothing went in although something was needed (not merely
+  -- every target already at fill_to)
+  local needed = requested > 0
+  for _, s in ipairs(d.skipped) do if s.reason ~= "already at fill_to" then needed = true end end
+  if d.inserted == 0 and needed then return { status = "failed", detail = detail } end
   return { status = "done", detail = detail }
 end
 
@@ -426,7 +529,15 @@ local function recheck(d, t, c)
   local e = t.entity
   if not (e and e.valid) then return nil, "gone" end
   if not same_force(e, c) then return nil, "not ours" end
+  -- the live position (wagons and cars move); reports name it too
+  local ok, pos = pcall(function() return { x = e.position.x, y = e.position.y } end)
+  if not ok then return nil, "gone" end
+  t.position = pos
   return select_slot(e, d.item, d.item_name)
+end
+
+local function skip(d, t, reason)
+  d.skipped[#d.skipped + 1] = skip_record(reason, t.name, t.position)
 end
 
 function M.tick(task)
@@ -442,49 +553,55 @@ function M.tick(task)
       inv, reason = nil, "already at fill_to"
       t.want = 0
     end
-    -- nothing left for it: a share of 0 (held less than targets) or empty hands
-    if inv and (t.share <= 0 or items.count(c, d.item) <= 0) then inv, reason = nil, "out of items" end
-    if not inv then
-      skip(d, t, reason)
-      d.idx, d.attempts = d.idx + 1, 0
-      task._approach = nil
+    if inv and t.share <= 0 and d.count and t.want <= 0 then
+      -- count < targets: this one never had a share; no walk, no skip
+      t.no_share = true
+      advance(task, d)
     else
-      local reached = approach.ensure(task, c, t.position, c.reach_distance)
-      if type(reached) == "table" then
-        task._approach = nil
-        d.attempts = d.attempts + 1
-        if d.attempts >= M.APPROACH_ATTEMPTS then
-          skip(d, t, "unreachable")
-          d.idx, d.attempts = d.idx + 1, 0
-        end
-        return nil
-      end
-      if reached ~= "ok" then return nil end
-
-      -- in reach: check again right now, then insert what the game takes
-      inv, reason = recheck(d, t, c)
-      local n = t.share
-      if inv and d.fill_to then
-        -- what it misses right now (inserters and burning change it meanwhile)
-        local need = d.fill_to - items.count(inv, d.item)
-        t.want = math.max(need, 0)
-        n = d.scarce and math.min(n, need) or need
-        if n <= 0 then inv, reason = nil, "already at fill_to" end
-      end
-      local have = items.count(c, d.item)
-      if inv and have <= 0 then inv, reason = nil, "out of items" end
+      if inv and (t.share <= 0 or held_count(c, d.item) <= 0) then inv, reason = nil, "out of items" end
       if not inv then
         skip(d, t, reason)
+        advance(task, d)
       else
-        n = math.min(n, have)
-        local put = 0
-        if n > 0 then put = items.move_from_character(c, inv, d.item, n) end
-        t.got = put
-        d.inserted = d.inserted + put
-        if put == 0 and n > 0 then skip(d, t, why_not(inv, d.item)) end
+        local reached = approach.ensure(task, c, t.position, c.reach_distance)
+        if type(reached) == "table" then
+          task._approach = nil
+          d.attempts = d.attempts + 1
+          if d.attempts >= M.APPROACH_ATTEMPTS then
+            skip(d, t, "unreachable")
+            advance(task, d)
+          end
+          return nil
+        end
+        if reached ~= "ok" then return nil end
+
+        -- in reach: check again right now, then insert what the game takes
+        inv, reason = recheck(d, t, c)
+        local n = t.share
+        if inv and d.fill_to then
+          -- what it misses right now (inserters and burning change it meanwhile)
+          local need = d.fill_to - items.count(inv, d.item)
+          t.want = math.max(need, 0)
+          n = d.scarce and math.min(n, need) or need
+          if n <= 0 then inv, reason = nil, "already at fill_to" end
+        end
+        local main = main_inv(c)
+        local have = held_count(c, d.item)
+        if inv and (not main or have <= 0) then inv, reason = nil, "out of items" end
+        if not inv then
+          skip(d, t, reason)
+        else
+          n = math.min(n, have)
+          local put = 0
+          if n > 0 then put = items.move(main, inv, d.item, n) end -- main inventory only, stack by stack
+          t.got = put
+          d.inserted = d.inserted + put
+          pcall(function() t.after = items.count(inv, d.item) end)
+          if put == 0 and n > 0 then skip(d, t, why_not(inv, d.item)) end
+        end
+        advance(task, d)
+        return nil
       end
-      d.idx, d.attempts = d.idx + 1, 0
-      return nil
     end
   end
   return report(d)
