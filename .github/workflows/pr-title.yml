@@ -1,0 +1,55 @@
+name: PR title
+
+# The PR title becomes the squash commit subject that yeet reads for the next version
+# and the changelog (.yeet.yaml), so it must be a Conventional Commit. Separate from
+# ci.yml so that editing a title reruns only this check, not the test jobs.
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-title-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: Conventional Commit title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The checker comes from the base commit, so a pull request cannot change the check
+      # that judges its own title.
+      - name: Checkout the checker from the base commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+          sparse-checkout: scripts/check_pr_title.py
+          sparse-checkout-cone-mode: false
+
+      # Bootstrap only: the pull request that introduces the checker has none on its base.
+      # Then, and only then, its own copy is used; every later pull request uses the base one.
+      - name: Checkout the checker from the pull request (base has none)
+        if: hashFiles('base/scripts/check_pr_title.py') == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pr
+          persist-credentials: false
+          sparse-checkout: scripts/check_pr_title.py
+          sparse-checkout-cone-mode: false
+
+      - name: Check title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if [ -f base/scripts/check_pr_title.py ]; then
+            python3 base/scripts/check_pr_title.py
+          else
+            echo "::notice::The base commit has no scripts/check_pr_title.py; using the pull request's copy."
+            python3 pr/scripts/check_pr_title.py
+          fi

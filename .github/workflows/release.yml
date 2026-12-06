@@ -1,0 +1,217 @@
+name: Release
+
+# yeet (https://github.com/monkescience/yeet) keeps one release PR "chore: release vX.Y.Z"
+# up to date on every push to main. Merging that PR makes the next run create the tag
+# vX.Y.Z and the GitHub release; the zip jobs then attach factorio-mcp_X.Y.Z.zip.
+# Setup (GitHub App, YEET_APP_ID, YEET_APP_PRIVATE_KEY) and repair: docs/RELEASING.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Repair only: attach the mod zip to this existing release (vX.Y.Z). Empty = normal
+          run (yeet, then the release of the current manifest version).
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+# One release run at a time in the whole repository (any ref, push or manual), so two
+# runs never delete or upload the same asset at once. A running release is never cancelled;
+# of several waiting runs GitHub keeps only the newest, which works from the current state.
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: yeet release
+    # workflow_dispatch can pick any branch; releases come only from main. A repair run
+    # (input tag) does not run yeet.
+    if: github.ref == 'refs/heads/main' && (inputs.tag || '') == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.YEET_APP_ID }}
+          private-key: ${{ secrets.YEET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Run yeet
+        uses: docker://ghcr.io/monkescience/yeet:v0.18.5@sha256:476a44ca9f8417dd67b3245469251eee7425ed1f45d1e18333a0f00a591d0b37 # v0.18.5
+        with:
+          args: release
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          DO_NOT_TRACK: "1"
+
+  # Which release needs a zip? yeet sets no step outputs, and the tag it creates points at
+  # the merge commit of the release PR, which is not HEAD when a newer push superseded that
+  # run. So this job asks GitHub: the release of the manifest version on this commit (or,
+  # in a repair run, of the input tag) needs a zip unless it already has a complete,
+  # non-empty factorio-mcp_X.Y.Z.zip; incomplete ones are replaced. A push run therefore
+  # repairs only the release of the current manifest version; an older release is repaired
+  # by a manual run with its tag. Runs also when the yeet job failed (needs only orders).
+  plan-zip:
+    name: Find the release that needs a mod zip
+    needs: release
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      upload: ${{ steps.plan.outputs.upload }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      asset: ${{ steps.plan.outputs.asset }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/release_asset.py
+            mod/factorio-mcp/info.json
+          sparse-checkout-cone-mode: false
+
+      - name: Plan
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }} # read-only here (workflow default)
+          INPUT_TAG: ${{ inputs.tag }}
+        run: python3 scripts/release_asset.py plan mod/factorio-mcp/info.json
+
+  # Builds from the release tag with read-only permissions and no token: this job runs the
+  # repository's code at that tag (its own package-mod, so older tags work too). The zip is
+  # checked with scripts/release_asset.py from this workflow's commit (checker/), which also
+  # exists for tags older than the script. The publisher gets only the zip, on a fresh runner.
+  build-zip:
+    name: Build the mod zip from the release tag
+    needs: plan-zip
+    if: ${{ !cancelled() && needs.plan-zip.outputs.upload == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the checker from this commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: checker
+          persist-credentials: false
+          sparse-checkout: scripts/release_asset.py
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.plan-zip.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+
+      # package-mod names the zip after the manifest at the tag, so the check covers the
+      # tag's version too.
+      - name: Build and check
+        env:
+          VERSION: ${{ needs.plan-zip.outputs.version }}
+          ASSET: ${{ needs.plan-zip.outputs.asset }}
+        run: |
+          set -euo pipefail
+          (cd src && uv run --locked factorio-mcp package-mod --out "$GITHUB_WORKSPACE/dist")
+          python3 checker/scripts/release_asset.py verify "dist/${ASSET}" "$VERSION"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mod-zip
+          path: dist/${{ needs.plan-zip.outputs.asset }}
+          if-no-files-found: error
+          retention-days: 1
+
+  # Only this job can write. It runs nothing from the build and nothing from the tag: it
+  # takes the artifact on a fresh runner and compares it, file by file and byte for byte,
+  # with the mod directory of the release tag (sparse checkout into tagged/, used as data
+  # only). The checker is scripts/release_asset.py from this workflow's own commit
+  # (github.sha, the main commit this run was started from) in verifier/: standard library
+  # only, so the write token never runs code from the tag or the build. A build or a build
+  # dependency that altered the mod code therefore cannot get its zip published, and tags
+  # from before the checker existed can be repaired the same way.
+  publish-zip:
+    name: Attach the mod zip to the release
+    needs: [plan-zip, build-zip]
+    if: ${{ !cancelled() && needs.build-zip.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mod-zip
+          path: dist
+
+      - name: Checkout the checker from this workflow's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: verifier
+          persist-credentials: false
+          sparse-checkout: scripts/release_asset.py
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout the mod tree at the release tag (data only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.plan-zip.outputs.tag }}
+          path: tagged
+          persist-credentials: false
+          sparse-checkout: mod/factorio-mcp/
+          sparse-checkout-cone-mode: false
+
+      - name: Check the zip against the tagged mod tree
+        env:
+          VERSION: ${{ needs.plan-zip.outputs.version }}
+          ASSET: ${{ needs.plan-zip.outputs.asset }}
+        run: |
+          set -euo pipefail
+          files=$(ls dist)
+          if [ "$files" != "$ASSET" ]; then
+            echo "::error::Artifact holds '${files}', expected only ${ASSET}."
+            exit 1
+          fi
+          python3 -I verifier/scripts/release_asset.py verify-payload "dist/${ASSET}" tagged/mod/factorio-mcp "$VERSION"
+
+      # Just in time: re-read the release now, delete same-named assets that are not
+      # complete, and upload only if no complete zip exists by now (one that appeared during
+      # the build is kept). Nothing from the plan is reused, so any re-run is safe.
+      - name: Replace incomplete assets
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan-zip.outputs.tag }}
+          ASSET: ${{ needs.plan-zip.outputs.asset }}
+        run: python3 -I verifier/scripts/release_asset.py prepare-upload "$TAG" "$ASSET"
+
+      - name: Upload the mod zip
+        if: steps.prepare.outputs.upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan-zip.outputs.tag }}
+          ASSET: ${{ needs.plan-zip.outputs.asset }}
+        run: gh release upload "$TAG" "dist/${ASSET}" --repo "$GITHUB_REPOSITORY"

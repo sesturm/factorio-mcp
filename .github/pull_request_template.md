@@ -1,3 +1,13 @@
+<!--
+Title: a Conventional Commit, type(scope)!: description (checked by CI; it becomes the squash
+commit that the release tool reads). Allowed types: TYPES in scripts/check_pr_title.py.
+Scope and "!" (breaking change) are optional. Examples:
+  feat(drive): stop before buildings in the way
+  fix: count partial crafts as partial
+  docs: explain the release flow
+feat bumps the minor version, fix/perf the patch version, a breaking change (any type) the
+minor version before 1.0; other non-breaking types cause no release.
+-->
 Closes #
 
 ## What and why
@@ -16,7 +26,7 @@ Closes #
 - [ ] Python and Lua agree on shared limits and rounding (8)
 - [ ] README tool table, `docs/PROTOCOL.md` and tool descriptions match the code (9)
 - [ ] Each fix has a test that failed before it; same pattern searched in the whole file (10, 11)
-- [ ] No manifest version bump (only in release PRs) and no local paths, names or secrets (14, 15)
+- [ ] Title is a Conventional Commit; no manifest version bump (only the yeet release PR); no local paths, names or secrets (13, 14, 15)
 
 ## Tests
 

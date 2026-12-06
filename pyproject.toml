@@ -1,8 +1,8 @@
 [project]
 name = "factorio-mcp"
-# Python package version, not bumped per release: the release version is the
-# mod's (mod/factorio-mcp/info.json), which the server checks via TOOL_MIN_MOD.
-version = "0.1.0"
+# The version is the mod's: hatchling reads it from mod/factorio-mcp/info.json
+# (see [tool.hatch.version]), so a release bumps only the mod manifest.
+dynamic = ["version"]
 description = "Policy-free MCP server that lets one AI agent control one Factorio character, fairly (no cheats), over RCON"
 readme = "README.md"
 license = "MIT"
@@ -20,6 +20,14 @@ dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "mod/factorio-mcp/info.json"
+pattern = '"version":\s*"(?P<version>[^"]+)"'
+
+[tool.uv]
+# Rebuild the installed package when the mod manifest (its version source) changes.
+cache-keys = [{ file = "pyproject.toml" }, { file = "mod/factorio-mcp/info.json" }]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/factorio_mcp"]

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _dist_version
+from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -70,6 +74,23 @@ INSTRUCTION_MODES = {"full": INSTRUCTIONS, "short": SHORT_INSTRUCTIONS}
 def instructions_for(cfg: Config) -> str:
     template = INSTRUCTION_MODES.get(cfg.instructions, INSTRUCTIONS)
     return template.format(character=cfg.character, wait=cfg.default_wait_s)
+
+
+MOD_MANIFEST = Path(__file__).resolve().parents[2] / "mod" / "factorio-mcp" / "info.json"
+
+
+def package_version() -> str:
+    """The release version: the installed package's, which hatchling reads from
+    the mod manifest (pyproject.toml). Without installed metadata (a bare source
+    tree) read the manifest directly; if that fails too, say "unknown"."""
+    try:
+        return _dist_version("factorio-mcp")
+    except PackageNotFoundError:
+        pass
+    try:
+        return str(json.loads(MOD_MANIFEST.read_text(encoding="utf-8"))["version"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unknown"
 
 
 class StrictMCPServer(MCPServer):
@@ -142,7 +163,7 @@ def build_app(cfg: Config) -> MCPServer:
 
     app = StrictMCPServer(
         name="factorio-mcp",
-        version="0.1.0",
+        version=package_version(),
         instructions=instructions_for(cfg),
         lifespan=lifespan,
         game=game,
