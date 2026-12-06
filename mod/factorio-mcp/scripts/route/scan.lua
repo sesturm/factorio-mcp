@@ -23,7 +23,8 @@ local function d4(dir16) return math.floor((dir16 or 0) / 4) % 4 end
 function M.build(opts, x1, y1, x2, y2)
   local surface, force = opts.surface, opts.force
   local W, H = x2 - x1 + 1, y2 - y1 + 1
-  local g = { W = W, H = H, x0 = x1, y0 = y1, feed = {}, touch = {}, belt = {}, ug = {}, fluid_src = {} }
+  local g = { W = W, H = H, x0 = x1, y0 = y1, feed = {}, touch = {}, belt = {}, ug = {}, fluid_src = {},
+    fluid_src_fluid = {}, fluid_src_who = {} }
 
   local function idx(x, y)
     x, y = math.floor(x) - x1, math.floor(y) - y1
@@ -70,7 +71,8 @@ function M.build(opts, x1, y1, x2, y2)
     if not ok then end
   end
 
-  -- fluid connections: record which tiles foreign connections point at
+  -- fluid connections: record which tiles foreign connections point at, and
+  -- the fluid each holds (or is filtered to; false = empty, so unknown)
   if opts.fluid then
     for _, e in ipairs(surface.find_entities_filtered({ area = area })) do
       pcall(function()
@@ -82,13 +84,18 @@ function M.build(opts, x1, y1, x2, y2)
         end
         local src = idx(e.position.x, e.position.y)
         for k = 1, nfb do
+          local fluid = compat.fluid_name(e, k) or false
           for _, c in ipairs(compat.pipe_connections(e, k)) do
             if c.connection_type ~= "underground" and c.target_position then
               local t = idx(c.target_position.x, c.target_position.y)
               if t then
                 g.fluid_src[t] = g.fluid_src[t] or {}
+                g.fluid_src_fluid[t] = g.fluid_src_fluid[t] or {}
+                g.fluid_src_who[t] = g.fluid_src_who[t] or {}
                 local s = idx(c.position.x, c.position.y) or src
                 table.insert(g.fluid_src[t], s or -1)
+                table.insert(g.fluid_src_fluid[t], fluid)
+                table.insert(g.fluid_src_who[t], { name = e.name, x = e.position.x, y = e.position.y })
               end
             end
           end

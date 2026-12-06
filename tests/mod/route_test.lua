@@ -11,11 +11,14 @@ end
 
 -- Legend: . free   # blocked   T tree (soft)   x inserter/drill tile (touch)
 --         > < ^ v  foreign belt facing east/west/north/south (occupies, feeds next tile)
---         u foreign underground-belt   p foreign pipe (connects to 4 neighbours)
+--         u foreign underground-belt   p foreign pipe (connects to 4 neighbours), empty
+--         w / c  foreign pipe holding water / crude-oil
 --         S start  G goal
 local DIRS = { [">"] = 1, ["<"] = 3, ["^"] = 0, ["v"] = 2 }
 local function grid(rows)
-  local g = { H = #rows, W = #rows[1], blocked = {}, soft = {}, feed = {}, touch = {}, belt = {}, ug = {}, fluid_src = {} }
+  local g = { H = #rows, W = #rows[1], blocked = {}, soft = {}, feed = {}, touch = {}, belt = {}, ug = {}, fluid_src = {},
+    fluid_src_fluid = {} }
+  local FLUIDS = { p = false, w = "water", c = "crude-oil" }
   local S, G
   for y, row in ipairs(rows) do
     for x = 1, #row do
@@ -29,11 +32,14 @@ local function grid(rows)
         local n = core.neighbour(g, i, DIRS[ch])
         if n then g.feed[n] = true end
       elseif ch == "u" then g.belt[i] = true; g.ug[i] = "underground-belt"
-      elseif ch == "p" then
+      elseif FLUIDS[ch] ~= nil then
         g.blocked[i] = true
         for d = 0, 3 do
           local n = core.neighbour(g, i, d)
-          if n then g.fluid_src[n] = g.fluid_src[n] or {}; table.insert(g.fluid_src[n], i) end
+          if n then
+            g.fluid_src[n] = g.fluid_src[n] or {}; table.insert(g.fluid_src[n], i)
+            g.fluid_src_fluid[n] = g.fluid_src_fluid[n] or {}; table.insert(g.fluid_src_fluid[n], FLUIDS[ch])
+          end
         end
       elseif ch == "S" then S = i
       elseif ch == "G" then G = i end
@@ -178,6 +184,77 @@ do
   end
   check(ok, "pipes: the tile after a pipe-to-ground exit is straight ahead of its opening")
   if pl then check(pl[#pl].kind == "pipe", "pipes: a route never ends on a pipe-to-ground exit") end
+end
+
+-- 8c. (#15) joining a network of the same fluid: start or goal may sit next to it
+do
+  local pl = route({ "wS.....G" }, { kind = "pipe", allow_ug = false, fluid = "water" })
+  check(pl ~= nil and #pl == 7, "pipes: start next to a water pipe routes when the route carries water")
+  local none, st = route({ "wS.....G" }, { kind = "pipe", allow_ug = false })
+  check(none == nil and st.expansions == 0, "pipes: without a known fluid the start next to a pipe stays refused")
+  local plg = route({ "S.....Gw" }, { kind = "pipe", allow_ug = false, fluid = "water" })
+  check(plg ~= nil and #plg == 7, "pipes: goal next to a water pipe routes when the route carries water")
+  local pls = route({ "S.....G", "wwwwwww" }, { kind = "pipe", allow_ug = false, fluid = "water" })
+  check(pls ~= nil and #pls == 7, "pipes: may run alongside its own fluid's network")
+end
+
+-- 8d. (#15) a foreign line across the way is passed underground, never touched
+do
+  local rows = {
+    "....c....",
+    "....c....",
+    "S...c...G",
+    "....c....",
+    "....c....",
+  }
+  local pl, st, g = route(rows, { kind = "pipe", allow_ug = true, fluid = "water" })
+  check(pl ~= nil and count(pl, "ptg") == 2, "pipes: a crude line across a water route is passed with a pipe-to-ground pair")
+  local ok = pl ~= nil
+  for _, p in ipairs(pl or {}) do
+    local src = g.fluid_src[p.tile]
+    if src then
+      for k, s in ipairs(src) do
+        -- a pipe-to-ground only connects through its opening (p.d)
+        local connects = p.kind == "pipe" or s == core.neighbour(g, p.tile, p.d)
+        if connects and g.fluid_src_fluid[p.tile][k] ~= "water" then ok = false end
+      end
+    end
+  end
+  check(ok, "pipes: no placement connects to the crude line")
+  local none, st2 = route(rows, { kind = "pipe", allow_ug = false, fluid = "water" })
+  check(none == nil and next(st2.fluid_refused or {}) ~= nil, "pipes: without undergrounds there is no way, and the refusal names the foreign line")
+end
+
+-- 8e. (#15) a start between two fluids, or next to an empty line, is refused
+do
+  local pl, st = route({ "wSc....G" }, { kind = "pipe", allow_ug = true, fluid = "water" })
+  check(pl == nil and st.expansions == 0, "pipes: a start touching water and crude would mix them: refused")
+  check(st.fluid_refused and next(st.fluid_refused) ~= nil, "pipes: the refused start is reported as a fluid conflict")
+  local pl2 = route({ "pS.....G" }, { kind = "pipe", allow_ug = true, fluid = "water" })
+  check(pl2 == nil, "pipes: an empty neighbour line counts as unknown fluid: refused")
+end
+
+-- 8f. (#15) the pipe validator: a route never puts two pieces on one tile, and
+-- no own pipe-to-ground sits inside one of its own underground spans
+do
+  local g = grid({ "............" })
+  local pl = {
+    { kind = "pipe", tile = 5, d = 0, state = 20 },
+    { kind = "ptg", tile = 4, d = 1, state = 9001 }, { kind = "ptg", tile = 2, d = 3, state = 9001 },
+    { kind = "pipe", tile = 1, d = 0, state = 4 },
+    { kind = "ptg", tile = 2, d = 3, state = 9002 }, { kind = "ptg", tile = 9, d = 1, state = 9002 },
+  }
+  local bad, why = core.validate_pipes(g, pl, 10)
+  check(bad == 9002 and why and why:find("tile"), "pipe validator: a tile used twice bans the later state")
+  local pl2 = {
+    { kind = "ptg", tile = 0, d = 3, state = 7001 }, { kind = "ptg", tile = 6, d = 1, state = 7001 },
+    { kind = "pipe", tile = 7, d = 0, state = 28 },
+    { kind = "ptg", tile = 3, d = 0, state = 7002 }, { kind = "ptg", tile = 15, d = 2, state = 7002 },
+  }
+  local bad2 = core.validate_pipes(g, pl2, 10)
+  check(bad2 == 7001, "pipe validator: an own pipe-to-ground inside an underground span bans that span")
+  local ok = route({ "S.#######.G" }, { kind = "pipe", allow_ug = true, ug_max = 10 })
+  check(ok and core.validate_pipes(g, ok, 10) == nil, "pipe validator: a clean route passes")
 end
 
 -- 9. trees cost extra but are usable (soft)
