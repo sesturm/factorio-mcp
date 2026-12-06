@@ -12,6 +12,7 @@ local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
 local provenance = require("scripts.provenance")
 local vision = require("scripts.vision")
+local compat = require("scripts.compat")
 
 local M = {}
 
@@ -331,28 +332,23 @@ local function renames_in(list, station, rename_to)
   return hit
 end
 
-local function interrupts_of(t)
-  local ok, ls = pcall(function() return t.get_schedule and t.get_schedule() end)
-  if not ok or not ls then return nil, nil end
-  local ok2, list = pcall(function() return ls.get_interrupts() end)
-  if not ok2 then return nil, nil end
-  return ls, list
-end
-
 local function schedule_names(t, station, rename_to)
   local hit = false
   local sched = t.schedule
   if renames_in(sched and sched.records, station, rename_to) then hit = true end
-  local ls, ints = interrupts_of(t)
+  local ints, ls = compat.train_interrupts(t)
   local ihit = false
   for _, int in ipairs(ints or {}) do
     if renames_in(int.targets, station, rename_to) then ihit = true end
     if renames_in(int.conditions, station, rename_to) then ihit = true end
   end
   if rename_to then
-    -- writing LuaTrain.schedule drops the interrupts (measured in 2.1): put them back
-    if hit then t.schedule = sched end
-    if ihit or (hit and ints and #ints > 0) then (t.get_schedule() or ls).set_interrupts(ints) end
+    if hit then
+      local _, lost = compat.write_train_schedule(t, sched, ints or {})
+      if lost > 0 then error("the game refused the interrupts back") end
+    elseif ihit then
+      ls.set_interrupts(ints)
+    end
   end
   return hit or ihit
 end

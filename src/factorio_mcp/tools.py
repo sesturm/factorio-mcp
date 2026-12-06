@@ -1284,7 +1284,8 @@ def register(app: MCPServer, game: Game) -> None:
           "inactivity (seconds), item_count/fluid_count (item, compare, count), passenger_present, "
           "passenger_not_present, fuel_full; join (\"or\" default, or \"and\") ties a condition to the one before, "
           "AND binds tighter than OR (as in the game). Example: loader [{type: full}], unloader [{type: empty}, "
-          "{type: inactivity, seconds: 10, join: or}]. The reply lists every stop's conditions as the game took them.")
+          "{type: inactivity, seconds: 10, join: or}]. The train's interrupts are kept. The reply lists every stop's "
+          "conditions as the game took them.")
     async def set_train_schedule(train_id: int, stops: Annotated[list[TrainStop], Field(min_length=1, max_length=10)]) -> str:
         uses_conditions = any(s.conditions for s in stops)
         if uses_conditions:
@@ -1309,6 +1310,11 @@ def register(app: MCPServer, game: Game) -> None:
         out = f"Train #{r['train_id']} set to automatic with {r['stops']} stop(s)."
         for i, line in enumerate(as_list(r.get("schedule")), start=1):
             out += f"\n  {i}. {line}"
+        if r.get("interrupts"):
+            out += f"\nKept its {r['interrupts']} interrupt(s)."
+        if r.get("interrupts_lost"):
+            out += (f"\nThe train lost its {r['interrupts_lost']} interrupt(s): the game refused them back "
+                    "— set them again in the train's schedule.")
         return out + ("" if r.get("fueled") else "\nIts locomotives have no fuel.")
 
     @tool("Create a new body for your character at the spawn point (after death), with the scenario's respawn kit.")

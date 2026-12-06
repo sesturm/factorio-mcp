@@ -3,6 +3,7 @@
 -- these methods handle what placement can't — schedules and dispatch.
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
+local compat = require("scripts.compat")
 
 local M = {}
 
@@ -219,7 +220,8 @@ function M.set_train_schedule(params)
     summary[#summary + 1] = s.station .. ": " .. text
   end
 
-  train.schedule = { current = 1, records = records }
+  -- keeps the train's interrupts (writing the records alone drops them in 2.1)
+  local kept, lost = compat.write_train_schedule(train, { current = 1, records = records })
   train.manual_mode = false
 
   -- Warn about the classic gotcha: a schedule without fuel goes nowhere.
@@ -241,6 +243,8 @@ function M.set_train_schedule(params)
     schedule = summary,
     running = not train.manual_mode,
     fueled = fueled,
+    interrupts = kept > 0 and kept or nil,
+    interrupts_lost = lost > 0 and lost or nil,
   }
 end
 

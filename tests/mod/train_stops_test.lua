@@ -165,7 +165,30 @@ end }, {
   __newindex = function(_, k, v)
     if k == "schedule" then t12_state.schedule = v; t12_state.interrupts = {} else error("read-only " .. k) end
   end })
-local all_trains = { t15, t8, t9, t10, t_foreign, t11, t12 }
+-- set_train_schedule targets: as in 2.1, writing LuaTrain.schedule drops the
+-- interrupts, and get_schedule() hands out a fresh LuaSchedule each time
+local function interrupt_train(id, interrupts, refuse_restore)
+  local st = { schedule = nil, interrupts = interrupts }
+  local t = setmetatable({ id = id, state = 7, carriages = {}, get_contents = function() return {} end,
+    get_schedule = function()
+      return { get_interrupts = function() return st.interrupts end,
+        set_interrupts = function(list)
+          if refuse_restore then error("refused") end
+          st.interrupts = list
+        end }
+    end }, {
+    __index = function(_, k) if k == "schedule" then return st.schedule end end,
+    __newindex = function(tt, k, v)
+      if k == "schedule" then st.schedule = v; st.interrupts = {} else rawset(tt, k, v) end
+    end })
+  t.manual_mode = true
+  return t, st
+end
+local t16, t16_state = interrupt_train(16, { { name = "Refuel", inside_interrupt = false,
+  conditions = { { type = "fuel_item_count_any", compare_type = "or" } },
+  targets = { { station = "Depot", wait_conditions = { { type = "inactivity", ticks = 300 } } } } } })
+local t17, t17_state = interrupt_train(17, { { name = "Refuel", conditions = {}, targets = {} } }, true)
+local all_trains = { t15, t8, t9, t10, t_foreign, t11, t12, t16, t17 }
 game.train_manager = { get_trains = function(o)
   local out = {}
   for _, t in ipairs(all_trains) do
@@ -310,6 +333,22 @@ do
   check(recs[1].wait_conditions[1].type == "full" and recs[2].wait_conditions[1].ticks == 1200
     and recs[3].wait_conditions[1].ticks == 300, "schedule: wait shorthand (full, seconds, default 5 s)")
   check(r.schedule[2] == "Stein West: 20 s passed", "schedule: shorthand summary")
+
+  -- writing the records keeps the train's interrupts (2.1 drops them otherwise)
+  r = trains.set_train_schedule({ train_id = 16, stops = { { station = "Stein Ost", wait = "full" } } })
+  check(t16_state.schedule.records[1].station == "Stein Ost" and t16.manual_mode == false,
+    "schedule: records written on a train with interrupts")
+  check(#t16_state.interrupts == 1 and t16_state.interrupts[1].name == "Refuel"
+    and t16_state.interrupts[1].targets[1].station == "Depot"
+    and t16_state.interrupts[1].conditions[1].type == "fuel_item_count_any",
+    "schedule: the train keeps its interrupts")
+  check(r.interrupts == 1 and r.interrupts_lost == nil, "schedule: result counts the kept interrupts")
+  check(r.interrupts ~= nil and trains.set_train_schedule({ train_id = 15, stops = { { station = "Stein Ost" } } }).interrupts == nil,
+    "schedule: no interrupt count for a train without interrupts")
+  -- the game refuses them back: say so instead of claiming they were kept
+  r = trains.set_train_schedule({ train_id = 17, stops = { { station = "Stein Ost", wait = "full" } } })
+  check(t17_state.schedule.records[1].station == "Stein Ost" and r.interrupts_lost == 1 and r.interrupts == nil,
+    "schedule: interrupts the game won't take back are reported lost")
 
   -- validation
   local function bad(conds, sub, what)
