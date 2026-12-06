@@ -590,6 +590,41 @@ do -- a "hold fire" verdict cached between scans does not become a permanent ski
   u.valid = false
 end
 
+do -- give-up after the stand-off shrink steps: a fresh check that finds a safe gun keeps the target and fires
+  clear_world()
+  local tank = cannon_tank(2000, 60)
+  local sp = enemy("biter-spawner", "unit-spawner", 2000, 0)
+  local task = { radius = 20, target = { x = 2000, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 13000
+  fight.start(task)
+  fight.tick(task)
+  local f = task._vfight
+  local goal = f.goal
+  tank.position = { x = goal.x, y = goal.y }
+  f.next_scan = 10 ^ 9
+  f.shrink = { [sp.unit_number] = 6 }
+  -- a stale "hold fire" verdict for exactly this shot (the own entity has gone since)
+  f.hz = { ["tank-cannon"] = { key = string.format("%s|%s|%.1f,%.1f|%.0f,%.0f", "tank-cannon", "explosive-cannon-shell",
+    0 + 2000, 0, goal.x, goal.y), until_tick = 10 ^ 9, hz = "gun-turret at (2001, 1) in the blast radius" } }
+  game.tick = 13001
+  fight.tick(task)
+  check(not f.skipped[sp.unit_number] and f.target == sp and aimed_at(sp.position),
+    "give-up: the fresh check finds a safe shot -> keeps the target and fires")
+end
+
+do -- defend_area: a stale cached hold does not decide the scan
+  clear_world()
+  local tank = cannon_tank(2100, 0)
+  local w = enemy("small-worm-turret", "turret", 2100, -20)
+  local task = { radius = 30, vehicle_weapon = "cannon" }
+  local def = { anchor = { x = 2100, y = 0 }, kills = 0,
+    hz = { ["tank-cannon"] = { key = string.format("%s|%s|%.1f,%.1f|%.0f,%.0f", "tank-cannon", "explosive-cannon-shell",
+      2100, -20, 2100, 0), until_tick = 10 ^ 9, hz = "gun-turret at (2101, -19) in the blast radius" } } }
+  game.tick = 13100
+  local r = vf.guard_tick(task, c, tank, def)
+  check(r == nil and def.vtarget == w and aimed_at(w.position), "defend: scans on fresh verdicts, not a stale hold")
+end
+
 do -- defend_area, parked, cannon only: skip the enemy beside an own turret, shoot the clear one
   clear_world()
   local tank = cannon_tank(1400, 0)

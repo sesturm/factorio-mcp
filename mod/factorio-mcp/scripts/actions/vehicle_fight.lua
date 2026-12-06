@@ -861,9 +861,15 @@ function M.tick(task, c)
       f.goal, f.drv, f.next_scan = nil, nil, 0
       if f.shrink[k] > 6 then
         f.hz = nil -- a lasting skip is decided on a fresh verdict
-        local _, hz = safe_gun(c, car, guns, f.want, target, f.tgun, f, 0)
-        if hz then skip(f, target, "own", hz) else skip(f, target, "range") end
-        f.target = nil
+        local g2, hz = safe_gun(c, car, guns, f.want, target, f.tgun, f, 0)
+        if g2 then
+          -- the cached hold was stale: the shot is safe, keep the target
+          shoot(c, car, g2, target, f)
+          f.tgun = g2.name
+        else
+          if hz then skip(f, target, "own", hz) else skip(f, target, "range") end
+          f.target = nil
+        end
       end
     elseif type(r) == "table" then
       -- can't get there: leave this target
@@ -897,6 +903,7 @@ function M.guard_tick(task, c, car, def)
     if game.tick >= (def.next_vscan or 0) then
       def.next_vscan = game.tick + SCAN_TICKS
       def.vheld = nil
+      def.hz = nil -- scan on fresh verdicts (a stale hold would be reported)
       local reach = max_range(guns)
       local near = {}
       for _, e in ipairs(visible_enemies(c, def.anchor, task.radius + 8)) do
