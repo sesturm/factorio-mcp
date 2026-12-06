@@ -320,6 +320,7 @@ do -- the same, not facing the waypoint: it shunts toward it first; a vehicle th
   end
   check(r == nil and #requests == before + 1, "drive_to: no waypoint reached, not facing it -> in the end a new route ("
     .. tostring(r and r.detail) .. ")")
+  check(task._drv.shunt_total == 5, "drive_to: ... after its 5 shunting moves (" .. tostring(task._drv.shunt_total) .. ")")
 end
 
 do -- swung off the route: a fresh route from here, and an honest message in the end

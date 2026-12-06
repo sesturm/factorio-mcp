@@ -172,7 +172,10 @@ local function make_tank(x, y, shell)
   end)
   local t = add { name = "tank", type = "car", force = pf, position = { x = x, y = y }, orientation = 0, speed = 0,
     health = 2000, max_health = 2000, unit_number = 1,
-    prototype = { indexed_guns = { gun("tank-cannon", 30), gun("tank-machine-gun", 20) } },
+    -- a real tank has a collision mask and box; the drive guard refuses one it can't read (#74)
+    prototype = { indexed_guns = { gun("tank-cannon", 30), gun("tank-machine-gun", 20) },
+      collision_mask = { layers = { object = true, player = true, train = true } },
+      collision_box = { left_top = { x = -0.9, y = -1.3 }, right_bottom = { x = 0.9, y = 1.3 } } },
     selected_gun_index = 2 }
   t.get_inventory = function(k) if k == defines.inventory.car_ammo then return ammo end end
   t.get_fuel_inventory = function() return inventory(1) end

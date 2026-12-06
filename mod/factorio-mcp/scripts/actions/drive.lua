@@ -54,6 +54,10 @@
 -- corner, the building in the way (or else the nearest one) and the moves
 -- used. A parked drive reports its moves.
 --
+-- Unknown collision data (#74): a vehicle whose own collision mask can't be
+-- read isn't driven at all; an own entity whose mask can't be read counts as
+-- solid for every guard, the corner sweep and the open-spot search.
+--
 -- Turning (measured in Factorio 2.1): a vehicle with tank controls
 -- (prototype.tank_driving) turns rotation_speed per tick whichever way it
 -- rolls, even standing; a car turns only while rolling, rotation_speed *
@@ -221,16 +225,19 @@ local function radius_at(car, speed)
   return math.max(tank, car_r)
 end
 
--- Half length / half width of a vehicle's collision box (along / across it).
+-- Half length / half width of a vehicle's collision box (along / across it),
+-- and whether the box could be read (if not: a car's size, and the guarded
+-- driving refuses to move it, see `guard_blind`).
 local function half_size(car)
-  local hl, hw = 1, 0.7
+  local hl, hw, known = 1, 0.7, false
   pcall(function()
     local b = car.prototype.collision_box
     local lt, rb = b.left_top or b[1], b.right_bottom or b[2]
     hl = math.max(math.abs(lt.y or lt[2]), math.abs(rb.y or rb[2]))
     hw = math.max(math.abs(lt.x or lt[1]), math.abs(rb.x or rb[1]))
+    known = true
   end)
-  return hl, hw
+  return hl, hw, known
 end
 M.half_size = half_size
 
@@ -291,7 +298,16 @@ local function vehicle_layers(car)
   return layers
 end
 
--- Would the vehicle's collision mask collide with this entity's?
+-- The guards can't see for this vehicle: its collision mask or its box
+-- can't be read (#74). Then it isn't driven at all.
+local function guard_blind(car)
+  local _, _, known = half_size(car)
+  return not known or vehicle_layers(car) == nil
+end
+
+-- Would the vehicle's collision mask collide with this entity's? true,
+-- false, or nil when the entity's mask can't be read (#74: the guards count
+-- that as solid, see `solid`).
 local function collides(vlayers, e)
   -- a fully open gate is a passage: its prototype mask is the closed gate's
   if e.type == "gate" then
@@ -299,17 +315,24 @@ local function collides(vlayers, e)
     pcall(function() open = e.is_opened() end)
     if open then return false end
   end
-  local layers
+  local layers, tiles_only
   pcall(function()
     local m = e.prototype.collision_mask
-    if m and m.colliding_with_tiles_only then return end
+    if m and m.colliding_with_tiles_only then tiles_only = true return end
     layers = mask_layers(m)
   end)
-  if not layers then return false end
+  if tiles_only then return false end
+  if not layers then return nil end
   for layer in pairs(layers) do
     if vlayers[layer] then return true end
   end
   return false
+end
+
+-- Does this entity stop the vehicle, as far as the guards go? Unknown
+-- (its mask can't be read) counts as solid: unknown is not harmless.
+local function solid(vlayers, e)
+  return collides(vlayers, e) ~= false
 end
 
 local function box_of(e)
@@ -337,7 +360,7 @@ function M.blocker(c, car, sign, reach, beyond)
   local best, best_d
   for _, e in ipairs(c.surface.find_entities_filtered({ area = M.lane_area(lane), force = car.force })) do
     if e.valid and e ~= car and e ~= c and not GUARD_SKIP_TYPES[e.type]
-      and not (e.type == "character" and e.vehicle) and collides(layers, e) then
+      and not (e.type == "character" and e.vehicle) and solid(layers, e) then
       local x1, y1, x2, y2 = box_of(e)
       if x1 and M.lane_hits_box(lane, x1, y1, x2, y2) then
         local d = (e.position.x - lane.ox) * lane.fx + (e.position.y - lane.oy) * lane.fy
@@ -362,7 +385,7 @@ local function own_obstacles(c, car, r)
   for _, e in ipairs(c.surface.find_entities_filtered({ area = { { p.x - r, p.y - r }, { p.x + r, p.y + r } },
     force = car.force })) do
     if e.valid and e ~= car and e ~= c and not GUARD_SKIP_TYPES[e.type]
-      and not (e.type == "character" and e.vehicle) and collides(layers, e) then
+      and not (e.type == "character" and e.vehicle) and solid(layers, e) then
       local x1, y1, x2, y2 = box_of(e)
       if x1 then out[#out + 1] = { e = e, box = { x1, y1, x2, y2 } } end
     end
@@ -498,7 +521,7 @@ function M.box_free(c, car, p, half)
   local x1, y1, x2, y2 = p.x - half, p.y - half, p.x + half, p.y + half
   for _, e in ipairs(c.surface.find_entities_filtered({ area = { { x1, y1 }, { x2, y2 } } })) do
     if e.valid and e ~= car and e ~= c and not GUARD_SKIP_TYPES[e.type]
-      and not (e.type == "character" and e.vehicle) and collides(layers, e) then
+      and not (e.type == "character" and e.vehicle) and solid(layers, e) then
       local a1, b1, a2, b2 = box_of(e)
       if a1 and a1 < x2 and a2 > x1 and b1 < y2 and b2 > y1 then return false end
     end
@@ -574,7 +597,7 @@ function M.sweep_fits(c, car, at, h_in, turn)
   for _, e in ipairs(c.surface.find_entities_filtered({
     area = { { at.x - reach, at.y - reach }, { at.x + reach, at.y + reach } } })) do
     if e.valid and e ~= car and e ~= c and not GUARD_SKIP_TYPES[e.type]
-      and not (e.type == "character" and e.vehicle) and collides(layers, e) then
+      and not (e.type == "character" and e.vehicle) and solid(layers, e) then
       local x1, y1, x2, y2 = box_of(e)
       if x1 then list[#list + 1] = { x1, y1, x2, y2 } end
     end
@@ -605,9 +628,13 @@ function M.sweep_fits(c, car, at, h_in, turn)
       end
     end
     if any_water then
+      -- the body and the lane it keeps clear (their bounding boxes: wider,
+      -- the careful way)
       local ex = math.abs(body.fx) * body.half_len + math.abs(body.fy) * body.half_w
       local ey = math.abs(body.fy) * body.half_len + math.abs(body.fx) * body.half_w
       if water(x - ex, y - ey, x + ex, y + ey) then return false end
+      local la = M.lane_area(lane)
+      if water(la[1][1], la[1][2], la[2][1], la[2][2]) then return false end
     end
   end
   return true
@@ -651,15 +678,42 @@ function M.next_corner(c, car, path, from_wp, after)
   return nil
 end
 
-local function blocked_result(c, car, hit, goal)
+local UNKNOWN_NOTE = " (its collision data can't be read, so I count it as solid)"
+
+-- UNKNOWN_NOTE when the guards only count the entity `e` as solid because
+-- its mask can't be read (#74), else "".
+local function unknown_note(car, e)
+  local layers = vehicle_layers(car)
+  return (layers and collides(layers, e) == nil) and UNKNOWN_NOTE or ""
+end
+
+-- The vehicle's own collision mask can't be read: the guard can't tell what
+-- it would hit, so it isn't driven at all (#74).
+local function unreadable_result(c, car)
   c.riding_state = { acceleration = defines.riding.acceleration.braking, direction = defines.riding.direction.straight }
   return {
     status = "failed",
     detail = string.format(
-      "stopped the %s at (%.1f, %.1f): your %s at (%.1f, %.1f) is in the way and I won't drive through it — "
+      "stopped the %s at (%.1f, %.1f): its collision data can't be read, so the guard can't tell what it would "
+      .. "hit and I won't drive it — exit_vehicle and walk", car.name, car.position.x, car.position.y),
+  }
+end
+
+-- `hit` is the entity in the way, or {name, position} when the report is
+-- made again later, then with `unreadable` as it was: the guard only counted
+-- it as solid because its mask can't be read (#74). (Only keys a LuaEntity
+-- has are read from `hit`: it raises on any other.)
+local function blocked_result(c, car, hit, goal, unreadable)
+  c.riding_state = { acceleration = defines.riding.acceleration.braking, direction = defines.riding.direction.straight }
+  if unreadable == nil then unreadable = unknown_note(car, hit) ~= "" end
+  return {
+    status = "failed",
+    detail = string.format(
+      "stopped the %s at (%.1f, %.1f): your %s at (%.1f, %.1f)%s is in the way and I won't drive through it — "
       .. "the way to (%.1f, %.1f) is blocked for the vehicle; walk instead or pick a goal with a clear lane",
-      car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y, goal.x, goal.y),
-    blocked = { name = hit.name, x = hit.position.x, y = hit.position.y },
+      car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y,
+      unreadable and UNKNOWN_NOTE or "", goal.x, goal.y),
+    blocked = { name = hit.name, x = hit.position.x, y = hit.position.y, unreadable = unreadable or nil },
   }
 end
 
@@ -668,9 +722,10 @@ local function wedged_result(c, car, hit)
   return {
     status = "failed",
     detail = string.format(
-      "the %s at (%.1f, %.1f) is wedged right beside your %s at (%.1f, %.1f): it can't drive off without scraping "
+      "the %s at (%.1f, %.1f) is wedged right beside your %s at (%.1f, %.1f)%s: it can't drive off without scraping "
       .. "it, so I won't move it — exit_vehicle and walk, or move that %s",
-      car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y, hit.name),
+      car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y, unknown_note(car, hit),
+      hit.name),
     blocked = { name = hit.name, x = hit.position.x, y = hit.position.y },
     wedged = true,
   }
@@ -681,9 +736,10 @@ local function touched_result(c, car, hit)
   return {
     status = "failed",
     detail = string.format(
-      "stopped the %s at (%.1f, %.1f) at once: it bumped your %s at (%.1f, %.1f) and I won't push on — "
+      "stopped the %s at (%.1f, %.1f) at once: it bumped your %s at (%.1f, %.1f)%s and I won't push on — "
       .. "check that %s, then walk or drive from open ground",
-      car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y, hit.name),
+      car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y, unknown_note(car, hit),
+      hit.name),
     blocked = { name = hit.name, x = hit.position.x, y = hit.position.y },
     wedged = true,
   }
@@ -1100,7 +1156,8 @@ local function run_shunt(c, car, task, d)
     if cause.blocked then
       -- said from where it stands now (shunting may have moved it)
       local b = cause.blocked
-      cause = blocked_result(c, car, { name = b.name, position = { x = b.x, y = b.y } }, task.target)
+      cause = blocked_result(c, car, { name = b.name, position = { x = b.x, y = b.y } }, task.target,
+        b.unreadable or false)
     end
     return repath_or_fail(c, car, task, d, cause), true
   end
@@ -1181,6 +1238,13 @@ function M.follow_route(c, car, task, d)
   -- phase "route": pure pursuit along the waypoints (not past a corner the
   -- vehicle has to shunt at)
   local path, pos = d.path, car.position
+  -- corners first, from the waypoint it steers at now: the look-ahead below
+  -- must not skip a bend close by (it stops at a corner found)
+  if not d.escape and not d.corner and d.wp < #path
+    and (d.wp ~= d.corner_wp or game.tick - (d.corner_tick or 0) >= CORNER_CHECK_TICKS) then
+    d.corner_wp, d.corner_tick = d.wp, game.tick
+    d.corner = M.next_corner(c, car, path, d.wp, d.corner_after)
+  end
   while d.wp < #path and not (d.corner and d.wp >= d.corner.wp)
     and dist_sq(pos, path[d.wp]) < LOOKAHEAD * LOOKAHEAD do
     d.wp = d.wp + 1
@@ -1188,10 +1252,10 @@ function M.follow_route(c, car, task, d)
   if d.wp ~= d.progress_wp then
     d.progress_wp, d.progress_tick = d.wp, game.tick
   end
-  if not d.escape and not d.corner and d.wp < #path
-    and (d.wp ~= d.corner_wp or game.tick - (d.corner_tick or 0) >= CORNER_CHECK_TICKS) then
-    d.corner_wp, d.corner_tick = d.wp, game.tick
-    d.corner = M.next_corner(c, car, path, d.wp, d.corner_after)
+  if d.wp < #path and dist_sq(pos, path[d.wp]) > (LOOKAHEAD + OFF_ROUTE) ^ 2 then
+    -- swung wide: a fresh route from here (the old one is far away), before
+    -- anything else steers back to it
+    return lost_route(c, car, task, d)
   end
   local r
   if d.corner and d.wp >= d.corner.wp and game.tick - d.progress_tick <= NO_PROGRESS_TICKS then
@@ -1215,9 +1279,6 @@ function M.follow_route(c, car, task, d)
   elseif d.wp >= #path then
     r = drive_leg(c, car, goal, arrive, d, d.escape and { pass_through = true, final = task.target } or nil)
     if r == "arrived" and leg_arrived(d) then return nil end
-  elseif dist_sq(pos, path[d.wp]) > (LOOKAHEAD + OFF_ROUTE) ^ 2 then
-    -- swung wide: a fresh route from here (the old one is far away)
-    return lost_route(c, car, task, d)
   elseif game.tick - d.progress_tick > NO_PROGRESS_TICKS then
     -- circling without reaching the next waypoint: shunt to face it first
     -- (once per waypoint), else a fresh route from here
@@ -1417,12 +1478,20 @@ local function plan_move(c, car, s, target)
   local first = s.last and -s.last or 1
   local best, best_score, hit
   local order = 0
+  -- the strip each gear drives into from where it stands now: the
+  -- simulation starts one tick on, a turn can swing that strip off a pole
+  local reach = shunt_reach(SHUNT_SPEED_TPS)
+  local strip_now = { [1] = M.blocker(c, car, 1, reach, true), [-1] = M.blocker(c, car, -1, reach, true) }
   for _, kind in ipairs({ "toward", "straight", "away" }) do
     for _, gear in ipairs({ first, -first }) do
       order = order + 1
       local turn = 0
       if kind ~= "straight" then
         turn = M.steer_for(car, kind == "toward" and sense or -sense, gear)
+      end
+      if turn and strip_now[gear] then
+        hit = hit or strip_now[gear]
+        turn = nil
       end
       if turn then
         local pose_after, ticks, stopper = simulate_move(car, list, clear_now, pose, gear, turn, target)
@@ -1509,6 +1578,8 @@ local function crawl(c, car, s)
   if turn ~= 0 and M.turn_blocker(c, car, turn, v) then turn = 0 end
   local swing = M.turn_blocker(c, car, turn, v)
   if swing then s.hit = swing return "stopped" end
+  local w = M.wedged(c, car)
+  if w then return wedged_result(c, car, w) end
   ride(c, car, s, crawl_pedal(speed, acc.accelerating), dir_of(turn))
   return nil
 end
@@ -1524,6 +1595,10 @@ function M.shunt_tick(c, car, d)
   local rdir = defines.riding.direction
   local s = d.shunt
   local speed = car.speed or 0
+  if guard_blind(car) then
+    -- the guard can't tell what the vehicle would hit: no crawl, no move
+    return shunt_failed(c, car, d, s, "its collision data can't be read, so no move can be guarded")
+  end
   local bumped, halted = contact(c, car, s, CONTACT_CRAWL_SPEED)
   if bumped then return touched_result(c, car, bumped) end
   local diff = wrap(s.heading - (car.orientation or 0))
@@ -1553,6 +1628,8 @@ function M.shunt_tick(c, car, d)
       if hit then s.hit, done = hit, true end
     end
     if not done then
+      local w = M.wedged(c, car)
+      if w then return wedged_result(c, car, w) end
       ride(c, car, s, crawl_pedal(speed * m.gear, m.gear > 0 and acc.accelerating or acc.reversing), dir_of(m.turn))
       return nil
     end
@@ -1560,7 +1637,8 @@ function M.shunt_tick(c, car, d)
   end
 
   if s.stage == "approach" or s.stage == "leave" then
-    local r = crawl(c, car, s)
+    -- stopped short against something: the crawl ends on this tick
+    local r = halted and "stopped" or crawl(c, car, s)
     if r ~= "there" and r ~= "stopped" then return r end
     if s.stage == "leave" then
       -- out of the corner as far as it could crawl: the route goes on from
@@ -1569,6 +1647,10 @@ function M.shunt_tick(c, car, d)
       return "aligned"
     end
     s.stage, s.stage_tick, s.approached = "stop", game.tick, true
+    if halted then
+      ride(c, car, s, acc.braking, rdir.straight)
+      return nil
+    end
   end
 
   if s.stage == "stop" then
@@ -1618,25 +1700,35 @@ function M.shunt_tick(c, car, d)
     if not corner then M.brake(c) return "stuck" end
     return shunt_failed(c, car, d, s, out_of_moves)
   end
-  if not vehicle_layers(car) then
-    -- the guard can't tell what the vehicle would hit: no move at all
-    return shunt_failed(c, car, d, s, "its collision data can't be read, so no move can be guarded")
-  end
   local w = M.wedged(c, car)
   if w then return wedged_result(c, car, w) end
   local plan, hit = plan_move(c, car, s, s.heading)
+  if plan then
+    -- right before it starts: the strip it drives into and the body's swing
+    -- from where it stands now (the plan looked one tick on)
+    local now = M.blocker(c, car, plan.gear, shunt_reach(SHUNT_SPEED_TPS), true)
+      or M.turn_blocker(c, car, plan.turn, plan.gear * SHUNT_SPEED_TPS / 60)
+    if now then plan, hit = nil, now end
+  end
   if not plan then
     s.hit = hit or s.hit
-    if corner and s.moves > 0 and math.abs(diff) >= CORNER_MIN_TURN then
-      -- turned partway in, no move left that keeps clear, and still a
-      -- corner's worth to go: give up here. Less than that is a bend the
-      -- drive follows (and guards) as before, like a corner with no move.
+    if corner and math.abs(diff) >= CORNER_MIN_TURN then
+      -- no move that keeps clear, and still a corner's worth to go: give up
+      -- here. Less than that is a bend the drive follows (and guards) as
+      -- before.
       return shunt_failed(c, car, d, s, "no shunting move left that keeps clear of your buildings")
     end
     M.brake(c)
     return "stuck"
   end
   local gear, turn = plan.gear, plan.turn
+  if speed * gear < -0.0001 then
+    -- still rolling the other way: a car would steer with the other sense
+    -- for that tick; wait for the standstill, the move isn't counted yet
+    ride(c, car, s, acc.braking, rdir.straight)
+    s.stage, s.stage_tick = "stop", game.tick
+    return nil
+  end
   s.moves = s.moves + 1
   d.shunt_total = (d.shunt_total or 0) + 1
   s.last = gear
@@ -1661,6 +1753,9 @@ function M.steer(c, car, goal, arrive_within, d, opts)
   local pos = car.position
   local dist = math.sqrt(dist_sq(pos, goal))
   local speed_tps = math.abs(car.speed) * 60 -- tiles per second
+
+  -- the guard needs the vehicle's collision mask: unreadable, no driving (#74)
+  if guard_blind(car) then return unreadable_result(c, car) end
 
   local bumped = contact(c, car, d)
   if bumped then return touched_result(c, car, bumped) end
@@ -1812,6 +1907,9 @@ function M.steer_back(c, car, goal, arrive_within, d, opts)
   local pos = car.position
   local dist = math.sqrt(dist_sq(pos, goal))
   local speed_tps = math.abs(car.speed) * 60
+
+  -- the guard needs the vehicle's collision mask: unreadable, no driving (#74)
+  if guard_blind(car) then return unreadable_result(c, car) end
 
   local bumped = contact(c, car, d)
   if bumped then return touched_result(c, car, bumped) end

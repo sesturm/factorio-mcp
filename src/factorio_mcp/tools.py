@@ -1483,8 +1483,9 @@ def register(app: MCPServer, game: Game) -> None:
           f"{SHUNT_MAX_PER_CORNER} moves per corner and {SHUNT_MAX_PER_DRIVE} per drive; out of moves at a corner it "
           "stops and names its position, the corner, the building in the way (or else the nearest one) and the moves "
           "used; a missed waypoint it can't turn toward is handled as before (new route, blocked report); a parked drive "
-          f"reports its shunting moves. Shunting needs mod {fmt_version(DRIVE_SHUNT_MIN_MOD)}; older mods give up "
-          "such corners with 'kept losing the route'. "
+          f"reports its shunting moves. Shunting needs mod {fmt_version(DRIVE_SHUNT_MIN_MOD)}; with older mods "
+          "such a corner ends in re-routing and then 'kept losing the route' or a report naming the building in "
+          "the way. "
           "Route and guard need mod 0.3.7; older mods steer straight.")
     async def drive_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=2, le=15)] = 3,
                        wait_s: WaitS = None, replace: Replace = False) -> str:
