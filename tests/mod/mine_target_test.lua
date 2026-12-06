@@ -215,6 +215,46 @@ check(r.status == "error" and m6.valid, "a point next to a building takes nothin
 check(r.detail:find("assembling-machine-1", 1, true) and r.detail:find("60.5, 60.5", 1, true),
   "and names the nearest building to aim at: " .. r.detail)
 
+-- ------------- the power guard is checked again right before the removal
+-- (the network can change while the character walks and mines)
+world = {}
+fresh_character()
+local p7 = ent("small-electric-pole", "electric-pole", 70.5, 70.5, 0.15, { force = "player", supply = 2.5 })
+local t7 = { type = "mine", target = { x = 70.5, y = 70.5 } }
+local ok7, err7 = pcall(mine.start, t7)
+check(ok7, "a pole that feeds nothing passes the start check: " .. tostring(err7))
+-- meanwhile a machine is built that only this pole powers
+local m7 = ent("assembling-machine-1", "assembling-machine", 72.5, 70.5, 1.4, { force = "player", buffer = 100 })
+local r7
+for _ = 1, 2000 do
+  game.tick = game.tick + 1
+  r7 = mine.tick(t7)
+  if r7 then break end
+end
+check(r7 and r7.status == "failed" and p7.valid and m7.valid,
+  "a pole that became essential meanwhile is kept: " .. tostring(r7 and r7.detail))
+check(r7 and r7.detail:find("deconstruct", 1, true) and r7.detail:find("allow_power_cut", 1, true),
+  "and the refusal points to deconstruct's allow_power_cut")
+
+-- --------- the removal and the done result come in the same tick (a cancel
+-- in between would record a removed building as cancelled)
+world = {}
+fresh_character()
+local b8 = ent("transport-belt", "transport-belt", 80.5, 80.5, 0.5, { force = "player" })
+local removed_at
+local orig_mine = b8.mine
+b8.mine = function(spec) removed_at = game.tick; return orig_mine(spec) end
+local t8 = { type = "mine", target = { x = 80.5, y = 80.5 } }
+mine.start(t8)
+local r8, done_at
+for _ = 1, 2000 do
+  game.tick = game.tick + 1
+  r8 = mine.tick(t8)
+  if r8 then done_at = game.tick break end
+end
+check(r8 and r8.status == "done" and removed_at ~= nil and done_at == removed_at,
+  "the job is done in the tick the building is removed (" .. tostring(removed_at) .. " vs " .. tostring(done_at) .. ")")
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)

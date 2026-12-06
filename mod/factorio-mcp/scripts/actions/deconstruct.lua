@@ -283,6 +283,19 @@ function M.tick(task)
   d.remaining = nil
   c.mining_state = { mining = false }
 
+  -- a single target's pole was checked at start; walking and mining take a
+  -- while, and the network may have changed since: check again before it goes
+  if e.type == "electric-pole" and task.allow_power_cut ~= true and not task.area then
+    local why = M.power_cut_reason(e)
+    if why then
+      return {
+        status = "failed",
+        detail = string.format("won't take down the %s at (%.1f, %.1f): %s (it changed while I was on my way) — "
+          .. "pass allow_power_cut=true if that is intended", e.name, e.position.x, e.position.y, why),
+      }
+    end
+  end
+
   local inv = c.get_main_inventory()
   local before = inv.get_item_count()
   local name = e.name
@@ -299,6 +312,9 @@ function M.tick(task)
   d.removed = d.removed + 1
   d.items = d.items + gained
   d.current = nil
+  -- the last target: report done in the tick it was removed, so a cancel
+  -- can't record a job whose building is already gone as cancelled
+  if d.idx > #d.queue then return { status = "done", detail = summary(d) } end
   return nil
 end
 

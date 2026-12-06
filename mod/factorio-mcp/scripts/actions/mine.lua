@@ -408,7 +408,10 @@ function M.tick(task)
   end
   if task._mode == "building" then
     local r = deconstruct.tick(task)
-    if r and r.status == "done" then
+    if r and r.status == "failed" then
+      -- the power guard's way out is deconstruct's, mine has no such flag
+      r.detail = (r.detail:gsub("pass allow_power_cut=true", "use deconstruct with allow_power_cut=true"))
+    elseif r and r.status == "done" then
       local b = task._building
       r.detail = string.format("mined the %s at (%.1f, %.1f) — a building, so it went into my inventory (+%d items)",
         b.name, b.x, b.y, task._d.items)
