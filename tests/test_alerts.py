@@ -356,3 +356,36 @@ async def test_long_job_wait_gets_one_alerts_line():
     assert out.count("ALERTS") == 1, out
     assert HDR.format(n=polls) + f"full-output {polls} (+{polls})" in out
     assert "no-power" not in out  # flapped +1/-1 and ended where it started
+
+
+# ------------------------------------------------------- power early warning (#13)
+# The mod puts "POWER <signal>: <detail>" / "POWER <signal> cleared" parts in
+# front of the counts when a power warning is raised or cleared. Folding keeps
+# each signal's latest state, in front.
+
+def test_summary_keeps_power_parts_first_latest_state():
+    lines = [
+        "ALERTS: POWER fuel-low: 4 of 9 boilers down to their last fuel item, no-power 3 (+3 since your last call)",
+        "ALERTS: POWER near-capacity: steam-engine deliver 8.4 MW of 9.0 MW (93%) over the last minute",
+        "ALERTS: POWER near-capacity cleared, no-power 5 (+2 since your last call)",
+    ]
+    line = summarize_alerts(lines)[0]
+    assert line.startswith(HDR.format(n=3) + "POWER fuel-low: 4 of 9 boilers down to their last fuel item, "
+                           "POWER near-capacity cleared, no-power 5 (+5)")
+
+
+def test_summary_power_only_lines_fold():
+    lines = ["ALERTS: POWER fuel-balance: coal 100 mined vs 200 used in 10 min (-10/min)",
+             "ALERTS: POWER fuel-balance cleared"]
+    line = summarize_alerts(lines)[0]
+    assert line == HDR.format(n=2) + "POWER fuel-balance cleared"
+
+
+def test_state_shows_active_power_warnings():
+    from factorio_mcp.format import state
+    text = state({"power_warnings": [
+        {"signal": "death-spiral", "detail": "2 electric drills of 14 on coal short of power"},
+        {"signal": "fuel-low", "detail": "4 of 9 boilers down to their last fuel item"},
+    ]})
+    assert ("Power warnings: death-spiral (2 electric drills of 14 on coal short of power); "
+            "fuel-low (4 of 9 boilers down to their last fuel item).") in text

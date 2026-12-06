@@ -13,6 +13,7 @@
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local analyze = require("scripts.analyze")
+local power_watch = require("scripts.power_watch")
 
 local M = {}
 
@@ -87,11 +88,49 @@ local function label(sname)
   return (sname:gsub("_", "-"))
 end
 
+-- Power early warnings (scripts/power_watch.lua) that were raised or cleared
+-- since this character's last response, as digest parts: "POWER <signal>:
+-- <detail>" / "POWER <signal> cleared". Same baseline rule as the counts: the
+-- first response on a surface takes the current state silently. The details
+-- never contain ", " (the digest's separator). Returns the parts and a
+-- function that saves the new baseline: called only once the digest is built,
+-- so a digest that fails later does not swallow a transition.
+local function power_parts(name, c)
+  local parts, commit = {}, function() end
+  local ok = pcall(function()
+    local now = {}
+    local details = {}
+    for _, w in ipairs(power_watch.active(c.surface, c.force)) do
+      now[w.signal] = true
+      details[w.signal] = (w.detail or ""):gsub(", ", "; ")
+    end
+    local seen = storage.alert_power_seen
+    local mine = seen and seen[name]
+    local before = mine and mine[c.surface.name]
+    commit = function()
+      storage.alert_power_seen = storage.alert_power_seen or {}
+      storage.alert_power_seen[name] = storage.alert_power_seen[name] or {}
+      storage.alert_power_seen[name][c.surface.name] = now
+    end
+    if not before then return end
+    for _, sig in ipairs(power_watch.ORDER) do
+      if now[sig] and not before[sig] then
+        parts[#parts + 1] = "POWER " .. sig .. (details[sig] ~= "" and (": " .. details[sig]) or "")
+      elseif before[sig] and not now[sig] then
+        parts[#parts + 1] = "POWER " .. sig .. " cleared"
+      end
+    end
+  end)
+  if not ok then return {}, function() end end
+  return parts, commit
+end
+
 -- The digest line for this character, or nil when nothing changed (or on any
 -- internal error — a digest must never fail the response it rides on).
 function M.line(name)
   local ok, line = pcall(function()
     local c = companion.require_companion(name)
+    local parts, commit_power = power_parts(name, c)
     local counts = current_counts(c.surface, c.force)
     local seen = storage.alert_seen
     if not seen then
@@ -109,7 +148,9 @@ function M.line(name)
       -- baseline, silently. A standing problem is the round reads' job; the
       -- digest reports CHANGE since the last call.
       mine[c.surface.name] = copy(counts)
-      return nil
+      commit_power()
+      if #parts == 0 then return nil end
+      return "ALERTS: " .. table.concat(parts, ", ")
     end
     local items = {}
     for sname, n in pairs(counts) do
@@ -124,12 +165,12 @@ function M.line(name)
       end
     end
     mine[c.surface.name] = copy(counts)
-    if #items == 0 then return nil end
+    commit_power()
+    if #items == 0 and #parts == 0 then return nil end
     table.sort(items, function(a, b)
       if math.abs(a.d) ~= math.abs(b.d) then return math.abs(a.d) > math.abs(b.d) end
       return a.sname < b.sname
     end)
-    local parts = {}
     for i, it in ipairs(items) do
       if i > MAX_ITEMS then
         parts[#parts + 1] = "+" .. (#items - MAX_ITEMS) .. " more"

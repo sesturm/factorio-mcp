@@ -224,6 +224,7 @@ RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
 ROUTE_PIPE_FLUID_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # route_pipe fluid= (older mods ignore it)
 # route_belt checks ghosts and queued belts and returns `overbuild` from this mod on (#16)
 ROUTE_BELT_OVERBUILD_MIN_MOD: tuple[int, ...] = (0, 3, 8)
+PRODUCTION_ELECTRIC_MIN_MOD: tuple[int, ...] = (0, 3, 8)  # production_stats kind="electric", issue #14
 
 
 # map_warnings (0.3.7 parameters): the default prints the whole list while it
@@ -1061,14 +1062,30 @@ def register(app: MCPServer, game: Game) -> None:
                 f"center ({r['center']['x']}, {r['center']['y']}); {r['trees_in_area']} tree(s) inside.")
 
     @tool("Your force's item and fluid production and consumption on your surface, per minute over a time window "
-          "(like the production statistics window), plus all-time totals.")
+          "(like the production statistics window), plus all-time totals. kind=\"electric\" shows electricity "
+          "instead: average power made and drawn per entity over the window (all electric networks on your surface) "
+          "and a timeline, oldest first, that shows when an outage or overload started (use window 1h or 10h).")
     async def production_stats(
         window: Literal["5s", "1m", "10m", "1h", "10h", "50h", "250h", "1000h"] = "1m",
-        names: Annotated[list[str] | None, Field(description="only these items/fluids (default: all seen)")] = None,
-        kind: Literal["both", "item", "fluid"] = "both",
+        names: Annotated[list[str] | None, Field(description="only these items/fluids, for kind=electric entity "
+                                                             "names (default: all seen)")] = None,
+        kind: Literal["both", "item", "fluid", "electric"] = "both",
         top: Annotated[int, Field(ge=1, le=200)] = 20,
+        buckets: Annotated[int | None, Field(ge=1, le=30, description="kind=electric: timeline steps "
+                                                                      "(default 10)")] = None,
     ) -> str:
-        r = await game.call("production_stats", {"window": window, "names": names, "kind": kind, "top": top})
+        params: dict[str, Any] = {"window": window, "names": names, "kind": kind, "top": top}
+        if kind == "electric":
+            await game.bridge()  # the version is known once bound
+            v = getattr(game, "mod_version", None)
+            if v is not None and v < PRODUCTION_ELECTRIC_MIN_MOD:
+                raise ToolError(f"production_stats kind=electric needs factorio-mcp mod "
+                                f"{fmt_version(PRODUCTION_ELECTRIC_MIN_MOD)} on the game server (it runs {fmt_version(v)})")
+            if buckets is not None:
+                params["buckets"] = buckets
+        r = await game.call("production_stats", params)
+        if r.get("kind") == "electric":
+            return fmt.electric_stats(r)
         rows = as_list(r.get("rows"))
         if not rows:
             return f"No production or consumption recorded on {r.get('surface')} (window {window})."

@@ -76,11 +76,13 @@ function M.dispatch(method, params_json)
   -- warning counts. heartbeat is a transport keepalive the agent never
   -- sees — and updating the delta baseline there would silently swallow the
   -- very alerts this exists to surface.
-  local alert_line
+  -- Only a session that holds the character gets (and consumes) its digest.
+  local alert_line, held
   local scoped = not UNSCOPED[method] and method ~= "heartbeat"
   local ok, result = pcall(function()
     if not UNSCOPED[method] then
       companion.touch(params.companion, params.session)
+      held = true
       companion.set_context(params.companion)
     end
     local r = handler(params)
@@ -96,7 +98,7 @@ function M.dispatch(method, params_json)
     respond(env, method == "get_chunk")
   else
     local env = { ok = false, error = M.clean_error(result) }
-    if scoped then
+    if scoped and held then
       pcall(function()
         companion.set_context(params.companion)
         alert_line = alerts.line(params.companion)
