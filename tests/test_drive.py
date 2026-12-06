@@ -45,5 +45,7 @@ def test_drive_to_description_qualifies_mod_version_and_short_hops():
 
 def test_drive_to_description_explains_the_way_out_of_a_base():
     desc = reg(FakeRcon()).descriptions["drive_to"]
-    assert "nearest open spot" in desc  # #47: a short leg out of a built-up area first
+    assert "short guarded leg out" in desc  # #47: out of a built-up area first
+    assert "backing up if the way lies behind" in desc
+    assert "nearest open spot" in desc  # a built-over goal
     assert "mod 0.3.8" in desc

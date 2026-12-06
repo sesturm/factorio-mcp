@@ -374,6 +374,21 @@ do -- the open-spot search
     "free_spot: the nearest open spot, beside the pole line (" .. (p and (p.x .. "," .. p.y) or "none") .. ")")
 end
 
+do -- free_spot ranks by real distance across rings and keeps to the radius
+  reset(0, 0, 0, 0)
+  local o = { x = 50, y = 50 }
+  for i = -3, 3 do -- every spot out to ring 3 taken, but the corner (3, 3)
+    for j = -3, 3 do
+      if not (i == 3 and j == 3) then building("pipe", o.x + i, o.y + j) end
+    end
+  end
+  local p = drive.free_spot(c, car, o, 0.4, 12)
+  check(p and math.abs(d2(p, o) - 4) < 1e-9,
+    "free_spot: a ring-4 spot 4 tiles off beats the ring-3 corner 4.2 off (" .. (p and (p.x .. "," .. p.y) or "none") .. ")")
+  p = drive.free_spot(c, car, o, 0.4, 3.5)
+  check(p == nil, "free_spot: nothing within the radius -> none (the corner lies 4.2 off)")
+end
+
 do -- start blocked: a slim route toward the goal, cut where the full box first fits; then the route from there
   reset(0, 0, 0, 0)
   building("medium-electric-pole", -1.4, 0.6) -- poles at both flanks: no room for the route's box here
@@ -436,8 +451,58 @@ do -- no slim route toward the goal: a leg to the nearest open spot, slimmer sti
   end
   check(#halves >= 2 and halves[#halves] < halves[1], "escape: no path -> asks again with a smaller box")
   check(task._drv.phase == "direct", "escape: no path at all -> a direct hop to the nearby spot (guarded)")
-  check(c.riding_state.acceleration ~= acc.accelerating or not drive.blocker(c, car, 1, 1),
-    "escape: the direct hop never accelerates into a pole")
+  local spot = task._drv.escape.to
+  check(spot.y < 0 and task._drv.gear == 1 and c.riding_state.acceleration == acc.accelerating,
+    "escape: the direct hop drives off toward the spot ahead while its lane is clear")
+  building("small-electric-pole", 0, -2.1) -- now a pole in that lane, just past the nose
+  game.tick = game.tick + 1
+  drive.tick(task)
+  check(c.riding_state.acceleration ~= acc.accelerating,
+    "escape: ... and never accelerates into a pole in its lane")
+end
+
+do -- a repath that ends in a direct hop out picks the gear for that hop, not the old route's
+  reset(0, 0, 0, 0)
+  local task = seated_task(0, -60)
+  drive.tick(task)
+  answer(#requests, { { 0, 0 }, { 0, -10 }, { 0, -58 } })
+  drive.tick(task) -- driving the route forward
+  check(task._drv.phase == "route" and task._drv.steer and not task._drv.gear, "repath: on the route, forward")
+  building("medium-electric-pole", -1.4, -0.6) -- the way out now lies behind
+  building("medium-electric-pole", 1.4, -0.6)
+  game.tick = game.tick + 11 * 60 -- no progress: a fresh route, which must start with a leg out
+  drive.tick(task)
+  check(task._drv.escape and task._drv.escape.probe, "repath: the start is blocked -> a leg out")
+  for _ = 1, 5 do
+    answer(#requests, nil)
+    drive.tick(task)
+    if task._drv.phase == "direct" then break end
+  end
+  local d = task._drv
+  check(d.phase == "direct" and d.escape and d.escape.to.y > 0, "repath: no path out -> a direct hop to the spot behind")
+  check(d.gear == -1 and c.riding_state.acceleration == acc.reversing,
+    "repath: the direct hop backs out (gear " .. tostring(d.gear) .. ")")
+end
+
+do -- a finished leg out starts the route at its checked waypoint, not a whole-tile search from where it stopped
+  reset(0, 0, 0, 0)
+  for i = 0, 110 do -- corridor walls: the route's box fits only on the corridor's centre line
+    building("stone-wall", -2.0, 3 - 0.3 * i)
+    building("stone-wall", 2.0, 3 - 0.3 * i)
+  end
+  building("medium-electric-pole", -1.4, 0.6) -- no room at the start
+  building("medium-electric-pole", 1.4, 0.6)
+  local task = seated_task(0, -60)
+  drive.tick(task)
+  answer(#requests, { { 0, 0 }, { 0, -1 }, { 0, -2 }, { 0, -3 }, { 0, -10 }, { 0, -58 } })
+  drive.tick(task)
+  check(task._drv.escape and task._drv.escape.to.y == -2, "leg out: ends at the first waypoint with room")
+  car.position = { x = 0.4, y = -1.3 } -- within reach of it, off the centre line
+  drive.tick(task) -- leg done
+  drive.tick(task) -- the route
+  local m = requests[#requests]
+  check(m.start.x == 0 and m.start.y == -2 and m.bounding_box[2][1] == ROUTE_HALF and m.goal.y == -60,
+    "leg out: the full route starts at the checked waypoint (" .. m.start.x .. "," .. m.start.y .. ")")
 end
 
 do -- boxed in: no open spot anywhere near -> an honest failure with what to do
@@ -522,6 +587,15 @@ do -- a turn that swings the body into a building is driven straight instead
     and c.riding_state.acceleration == acc.accelerating, "turn guard: wants left, drives straight on")
   drive.steer(c, car, { x = 20, y = -5 }, 3, {})
   check(c.riding_state.direction == defines.riding.direction.right, "turn guard: a turn away is steered")
+end
+
+do -- the turn guard checks the body all through the turn, not just where it ends up
+  reset(0, 0, 0, 0)
+  -- just off the left rear: turning right while rolling north, the rear swings
+  -- over it mid-turn, but the body has moved on past it 8 ticks later
+  local pole = building("small-electric-pole", -0.975, 1.025, 0.05)
+  check(drive.turn_blocker(c, car, 1, 0.04) == pole, "turn guard: the swept body mid-turn hits the pole")
+  check(drive.turn_blocker(c, car, -1, 0.04) == nil, "turn guard: turning the other way doesn't")
 end
 
 do -- an unexpected stop against a building: stop at once, don't push on

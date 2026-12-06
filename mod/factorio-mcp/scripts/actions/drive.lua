@@ -266,28 +266,39 @@ function M.wedged(c, car)
     body_rect(p.x, p.y, car.orientation or 0, hl, hw, 0, WEDGE_CLEARANCE))
 end
 
--- The own building a turn would swing the body into: the pose after
--- TURN_TICKS of turning (`turn` 1 = right/clockwise, -1 = left) at `speed`
--- (tiles/tick, negative backwards), with TURN_MARGIN around it, against what
--- is clear of the body now; a predicted touch always counts.
+-- The own building a turn would swing the body into: every pose over the
+-- next TURN_TICKS of turning (`turn` 1 = right/clockwise, -1 = left) at
+-- `speed` (tiles/tick, negative backwards), with TURN_MARGIN around it,
+-- against what is clear of the body now; a predicted touch always counts.
+-- Each tick's pose is checked, not just the last: a corner swinging out
+-- mid-turn can cross a building the body has moved past 8 ticks later.
 function M.turn_blocker(c, car, turn, speed)
   local hl, hw = half_size(car)
   local rot = 0.01
   pcall(function() rot = car.prototype.rotation_speed or rot end)
   local o0 = car.orientation or 0
-  local fx, fy = heading(o0 + turn * rot * TURN_TICKS / 2)
-  local dist = (speed or 0) * TURN_TICKS
   local p = car.position
-  local x, y, o = p.x + fx * dist, p.y + fy * dist, o0 + turn * rot * TURN_TICKS
-  local list = own_obstacles(c, car, hl + hw + math.abs(dist) + 1)
+  local reach = math.abs((speed or 0) * TURN_TICKS)
+  local list = own_obstacles(c, car, hl + hw + reach + 1)
+  if #list == 0 then return nil end
   local now = body_rect(p.x, p.y, o0, hl, hw, TURN_MARGIN)
-  local touch = body_rect(x, y, o, hl, hw, 0)
-  local near = body_rect(x, y, o, hl, hw, TURN_MARGIN)
-  for _, ob in ipairs(list) do
+  local clear_now = {}
+  for i, ob in ipairs(list) do
     local b = ob.box
-    if M.lane_hits_box(touch, b[1], b[2], b[3], b[4])
-      or (M.lane_hits_box(near, b[1], b[2], b[3], b[4]) and not M.lane_hits_box(now, b[1], b[2], b[3], b[4])) then
-      return ob.e
+    clear_now[i] = not M.lane_hits_box(now, b[1], b[2], b[3], b[4])
+  end
+  for k = 1, TURN_TICKS do
+    local fx, fy = heading(o0 + turn * rot * k / 2)
+    local dist = (speed or 0) * k
+    local x, y, o = p.x + fx * dist, p.y + fy * dist, o0 + turn * rot * k
+    local touch = body_rect(x, y, o, hl, hw, 0)
+    local near = body_rect(x, y, o, hl, hw, TURN_MARGIN)
+    for i, ob in ipairs(list) do
+      local b = ob.box
+      if M.lane_hits_box(touch, b[1], b[2], b[3], b[4])
+        or (clear_now[i] and M.lane_hits_box(near, b[1], b[2], b[3], b[4])) then
+        return ob.e
+      end
     end
   end
   return nil
@@ -367,25 +378,28 @@ function M.box_free(c, car, p, half)
   return tiles == 0
 end
 
--- The clear spot for a box of half size `half` nearest `center`, searched
--- ring by ring (`step` tiles apart) out to `radius`; nil if there is none.
+-- The clear spot for a box of half size `half` nearest `center` (straight
+-- line distance, at most `radius`), sampled `step` tiles apart ring by ring;
+-- nil if there is none. A ring's corners lie farther out than the next
+-- ring's sides, so the search goes on until no later ring can be closer.
 function M.free_spot(c, car, center, half, radius, step)
   if M.box_free(c, car, center, half) then return { x = center.x, y = center.y } end
   step = step or 1
+  local limit = radius * radius + 1e-9
+  local best, best_d
   for r = 1, math.floor(radius / step) do
-    local best, best_d
+    if best and (r * step) ^ 2 >= best_d then break end
     for i = -r, r do
       for j = -r, r do
         if math.max(math.abs(i), math.abs(j)) == r then
           local p = { x = center.x + i * step, y = center.y + j * step }
           local dd = dist_sq(p, center)
-          if (not best or dd < best_d) and M.box_free(c, car, p, half) then best, best_d = p, dd end
+          if dd <= limit and (not best or dd < best_d) and M.box_free(c, car, p, half) then best, best_d = p, dd end
         end
       end
     end
-    if best then return best end
   end
-  return nil
+  return best
 end
 
 local function blocked_result(c, car, hit, goal)
@@ -624,7 +638,16 @@ local function request_route(c, car, task, d)
     local w = M.wedged(c, car)
     if w then return wedged_result(c, car, w) end
   end
-  local spot = M.free_spot(c, car, car.position, route_half(car, 1), ESCAPE_RADIUS)
+  -- a leg out just ended by its checked open waypoint: the route starts
+  -- there (a whole-tile search from where the vehicle stopped can miss a
+  -- clear strip only as wide as the box)
+  local spot, open = nil, d.open
+  d.open = nil
+  if open and dist_sq(open, car.position) <= START_SNAP * START_SNAP
+    and M.box_free(c, car, open, route_half(car, 1)) then
+    spot = { x = open.x, y = open.y }
+  end
+  spot = spot or M.free_spot(c, car, car.position, route_half(car, 1), ESCAPE_RADIUS)
   if not spot then return boxed_in(c, car) end
   if math.sqrt(dist_sq(spot, car.position)) > START_SNAP then
     d.escapes = (d.escapes or 0) + 1
@@ -663,6 +686,7 @@ local function no_route(c, car, task, d, why)
     end
     if math.sqrt(dist_sq(car.position, d.escape.to)) <= DIRECT_MAX_DIST then
       d.phase = "direct"
+      d.steer, d.gear = nil, nil -- steering and gear for this hop, not the last route's
       return nil
     end
     M.brake(c)
@@ -683,6 +707,7 @@ local function no_route(c, car, task, d, why)
   end
   if math.sqrt(dist_sq(car.position, goal)) <= DIRECT_MAX_DIST then
     d.phase = "direct" -- a short hop: steer straight, the guard still watches
+    d.steer, d.gear = nil, nil
     return nil
   end
   M.brake(c)
@@ -726,6 +751,7 @@ end
 -- The current leg is done: after a leg out, the route itself (next tick).
 local function leg_arrived(d)
   if d.escape then
+    d.open = d.escape.to -- checked: the full route box fits there
     d.escape = nil
     d.phase = "drive"
     d.steer, d.gear = nil, nil
