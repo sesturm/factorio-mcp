@@ -2129,11 +2129,15 @@ def register(app: MCPServer, game: Game) -> None:
                          + ("…" if len(mine_first) > 10 else ""))
         for e in as_list(r.get("effects")):
             lines.append("Effect: " + e)
+        for w in as_list(r.get("warnings")):
+            lines.append("Warning: " + w)
         if not build:
             lines.append("Nothing was built. Call again with build=true, or pass the placements to build_plan.")
             return "\n".join(lines)
         if unavailable:
             raise ToolError("\n".join(lines) + "\nNot building: the route needs items you neither carry nor can craft.")
+        if as_list(r.get("overbuild")):
+            raise ToolError("\n".join(lines) + "\nNot building: the route would build over a belt that is not part of it.")
         b = await game.bridge()
         if replace:
             game.new_queue()
@@ -2206,9 +2210,11 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Plan a belt route between two points on explored ground and optionally build it (build=true queues normal "
           "build jobs: items from your inventory, auto-crafted if missing). A* over tiles and facings with underground "
-          "belts to cross obstacles and other belts; never placed where a foreign belt, inserter or drill would "
-          "interact with it; checked for self side-loading. Returns placements, bill of materials, trees to mine "
-          "and the effect on a joined belt.")
+          "belts to cross obstacles and other belts. Never builds over a belt that is not part of the route: built "
+          "belts, belt ghosts and belts queued in anyone's build jobs; never placed where a foreign belt, inserter or "
+          "drill would interact with it; checked for self side-loading. Join an existing belt only on purpose, with "
+          "port \"belt\" at the start (continue it) or the end (join it). Returns placements, bill of materials, "
+          "trees to mine, the effect on a joined belt and warnings; a refusal says what blocked it.")
     async def route_belt(
         start: Endpoint,
         end: Endpoint,
@@ -2225,10 +2231,14 @@ def register(app: MCPServer, game: Game) -> None:
         wait_s: WaitS = None,
         replace: Replace = False,
     ) -> str:
-        return await route("belt", {"from": start.model_dump(exclude_none=True), "to": end.model_dump(exclude_none=True), "belt": belt, "allow_underground": allow_underground,
-                                    "clear_obstacles": clear_obstacles, "margin": margin, "avoid": avoid,
-                                    "planned_belts": planned_belts, "through_inserters": through_inserters},
-                     build, wait_s, replace)
+        params: dict[str, Any] = {
+            "from": start.model_dump(exclude_none=True), "to": end.model_dump(exclude_none=True), "belt": belt,
+            "allow_underground": allow_underground, "clear_obstacles": clear_obstacles, "margin": margin,
+            "avoid": avoid, "planned_belts": planned_belts, "through_inserters": through_inserters}
+        if build and replace:
+            # the build cancels this character's queue first: its queued belts don't block the route
+            params["replace_queue"] = True
+        return await route("belt", params, build, wait_s, replace)
 
     @tool("Plan a pipe route between two points on explored ground and optionally build it (build=true queues normal "
           "build jobs). Never connects to a line of another fluid, nor to an empty one (unknown fluid); joins an "

@@ -68,6 +68,8 @@ end
 --   fluid_src_fluid[i] parallel list: the fluid each of those connections holds
 --                (or is filtered to), false when empty/unknown; optional
 --   ug[i]        name of a foreign underground (belt or pipe-to-ground) on i
+--   ug_dir[i]    direction 0..3 of that underground belt, if known (optional)
+--   belt_who[i]  what the foreign belt on i is (for reports; optional)
 -- } with i = y*W + x (0-based local coordinates).
 
 function M.index(g, x, y) return y * g.W + x end
@@ -88,8 +90,19 @@ local function step_to(g, i, d, k)
   return y * g.W + x
 end
 
+-- Could the foreign underground on tile j pair with an underground of ours
+-- running along d? Only one of the same name on the same axis can; one whose
+-- direction is unknown counts as able to (conservative).
+local function same_axis_ug(g, j, d, name)
+  if not (g.ug and g.ug[j] == name) then return false end
+  local od = g.ug_dir and g.ug_dir[j]
+  return od == nil or od % 2 == d % 2
+end
+M.same_axis_ug = same_axis_ug
+
 -- A same-named foreign underground anywhere on the line near the span would
--- pair with (or steal) one of our ends: reject conservatively.
+-- pair with (or steal) one of our ends: reject conservatively. Undergrounds on
+-- the crossing axis never pair with ours (a crossing bus is fine).
 local function ug_conflict(g, a, b, d, name, maxd)
   if not g.ug then return false end
   local lo = -maxd
@@ -101,7 +114,7 @@ local function ug_conflict(g, a, b, d, name, maxd)
   end
   for k = lo, dist + maxd do
     local j = step_to(g, a, d, k)
-    if j and g.ug[j] == name then return true end
+    if j and same_axis_ug(g, j, d, name) then return true end
   end
   return false
 end
@@ -111,7 +124,10 @@ end
 --   kind = "belt" | "pipe",
 --   starts = { {tile=i, dirs={d...}|nil} },   -- belt: first belt's direction(s); pipe: dirs ignored
 --   goal_tiles = {[i]=true}, goal_dirs = {[i]={[d]=true}}|nil,   -- belt: required final direction per goal tile
---   endpoint = {[i]=true},                   -- start/goal tiles exempt from touch/feed/fluid rules
+--   endpoint = {[i]=true},                   -- start/goal tiles exempt from touch/fluid rules
+--   feed_ok = {[i]=true},                    -- belts: tiles a foreign belt may feed (the start of a
+--                                            -- route continuing that belt); everywhere else a belt
+--                                            -- fed by a foreign one would take its items
 --   endpoint_src = {[i]=true},               -- fluid sources that belong to endpoint entities
 --   allow_ug, ug_name, ug_max,               -- underground item name and max distance (entrance..exit)
 --   fluid = name|nil,                        -- pipes: the route's fluid; foreign connections holding
@@ -135,6 +151,10 @@ function M.search(g, opts)
   local endpoint = opts.endpoint or {}
   local ep_src = opts.endpoint_src or {}
   local allow_touch = opts.allow_touch == true -- belts may pass inserter pickup/drop and drill drop tiles
+  local feed_ok = opts.feed_ok or {}
+  -- why tiles were refused (for the "no route" explanation)
+  local belt_refused, feed_refused, into_refused = {}, {}, {}
+  local ug_refused = 0
   local is_belt = opts.kind ~= "pipe"
 
   -- heuristic target: centroid-free — take the nearest goal tile by Manhattan
@@ -154,12 +174,13 @@ function M.search(g, opts)
     return not g.blocked[i] and not (g.belt and g.belt[i])
   end
 
-  -- belt at tile i facing d
+  -- belt at tile i facing d: never on a foreign belt, never on a tile a
+  -- foreign belt outputs into (it would pour its items into the route)
   local function belt_ok(i, d)
-    if not free(i) then return false end
-    if not endpoint[i] then
-      if g.feed[i] or (g.touch[i] and not allow_touch) then return false end
-    end
+    if g.belt and g.belt[i] then belt_refused[i] = true return false end
+    if g.blocked[i] then return false end
+    if g.feed[i] and not feed_ok[i] then feed_refused[i] = true return false end
+    if not endpoint[i] and g.touch[i] and not allow_touch then return false end
     return true
   end
 
@@ -258,7 +279,13 @@ function M.search(g, opts)
       local i, d = tile_of(st), st % 4
       local from_ptg = st >= N4
       local goal_ok = opts.goal_tiles[i] and not from_ptg -- a pipe route never ends on an exit
-      if goal_ok and opts.goal_dirs and opts.goal_dirs[i] then goal_ok = opts.goal_dirs[i][d] end
+      if goal_ok and opts.goal_dirs and opts.goal_dirs[i] then
+        goal_ok = opts.goal_dirs[i][d]
+      elseif goal_ok and is_belt and g.belt then
+        -- free final direction: don't point the last belt into a foreign belt (it would side-load it)
+        local o = neighbour(g, i, d)
+        if o and g.belt[o] then goal_ok = false; into_refused[o] = true end
+      end
       if goal_ok then found = st break end
       expansions = expansions + 1
       if expansions > max_exp then break end
@@ -275,8 +302,12 @@ function M.search(g, opts)
             for k = 2, opts.ug_max or 5 do
               local m = step_to(g, n, d, k)
               if not m then break end
-              if belt_ok(m, d) and not ug_conflict(g, n, m, d, opts.ug_name, opts.ug_max or 5) then
-                relax(st, m * 4 + d, k * c_step + c_ug + extra(n) + extra(m), k)
+              if belt_ok(m, d) then
+                if ug_conflict(g, n, m, d, opts.ug_name, opts.ug_max or 5) then
+                  ug_refused = ug_refused + 1
+                else
+                  relax(st, m * 4 + d, k * c_step + c_ug + extra(n) + extra(m), k)
+                end
               end
             end
           end
@@ -303,7 +334,8 @@ function M.search(g, opts)
   end
 
   if not found then
-    return nil, { expansions = expansions, exhausted = expansions > max_exp, fluid_refused = fluid_refused }
+    return nil, { expansions = expansions, exhausted = expansions > max_exp, fluid_refused = fluid_refused,
+      belt_refused = belt_refused, feed_refused = feed_refused, into_refused = into_refused, ug_refused = ug_refused }
   end
 
   -- reconstruct: list of {tile, d, move}
@@ -318,7 +350,8 @@ function M.search(g, opts)
     local s = rev[k]
     path[#path + 1] = { tile = tile_of(s), d = s % 4, move = move[s], state = s }
   end
-  return path, { expansions = expansions, cost = gscore[found], fluid_refused = fluid_refused }
+  return path, { expansions = expansions, cost = gscore[found], fluid_refused = fluid_refused,
+    belt_refused = belt_refused, feed_refused = feed_refused, into_refused = into_refused, ug_refused = ug_refused }
 end
 
 -- Path -> placements (local tile coordinates). Belts: {kind, tile, d,
@@ -372,7 +405,7 @@ function M.validate_belts(g, pl, ug_max, ug_name)
         local j = step_to(g, p.tile, p.d, k)
         if not j then break end
         local here = at[j]
-        if (here and here.p.kind == "ug") or (g.ug and g.ug[j] == ug_name) then
+        if (here and here.p.kind == "ug") or same_axis_ug(g, j, p.d, ug_name) then
           if not (here and here.idx == idx + 1 and partner and partner.ug_type == "output") then
             return p.state, "underground at step " .. idx .. " would pair with the wrong exit"
           end

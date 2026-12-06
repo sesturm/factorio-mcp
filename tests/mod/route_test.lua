@@ -11,13 +11,15 @@ end
 
 -- Legend: . free   # blocked   T tree (soft)   x inserter/drill tile (touch)
 --         > < ^ v  foreign belt facing east/west/north/south (occupies, feeds next tile)
---         u foreign underground-belt   p foreign pipe (connects to 4 neighbours), empty
+--         u foreign underground-belt (direction unknown)
+--         h / k foreign underground-belt facing east (horizontal axis) / south (vertical axis)
+--         p foreign pipe (connects to 4 neighbours), empty
 --         w / c  foreign pipe holding water / crude-oil
 --         S start  G goal
 local DIRS = { [">"] = 1, ["<"] = 3, ["^"] = 0, ["v"] = 2 }
 local function grid(rows)
-  local g = { H = #rows, W = #rows[1], blocked = {}, soft = {}, feed = {}, touch = {}, belt = {}, ug = {}, fluid_src = {},
-    fluid_src_fluid = {} }
+  local g = { H = #rows, W = #rows[1], blocked = {}, soft = {}, feed = {}, touch = {}, belt = {}, ug = {}, ug_dir = {},
+    fluid_src = {}, fluid_src_fluid = {} }
   local FLUIDS = { p = false, w = "water", c = "crude-oil" }
   local S, G
   for y, row in ipairs(rows) do
@@ -32,6 +34,8 @@ local function grid(rows)
         local n = core.neighbour(g, i, DIRS[ch])
         if n then g.feed[n] = true end
       elseif ch == "u" then g.belt[i] = true; g.ug[i] = "underground-belt"
+      elseif ch == "h" then g.belt[i] = true; g.ug[i] = "underground-belt"; g.ug_dir[i] = 1
+      elseif ch == "k" then g.belt[i] = true; g.ug[i] = "underground-belt"; g.ug_dir[i] = 2
       elseif FLUIDS[ch] ~= nil then
         g.blocked[i] = true
         for d = 0, 3 do
@@ -261,6 +265,60 @@ end
 do
   local pl = route({ "S.TTT.G", "#######" }, { allow_ug = false })
   check(pl ~= nil and #pl == 7, "soft: goes through trees when that's the only way")
+end
+
+-- 11. (#16) foreign belts are never overbuilt, never fed into, never feed the route
+do
+  local none, st = route({ "S...v...G" }, { allow_ug = false })
+  check(none == nil and st.belt_refused and next(st.belt_refused) ~= nil,
+    "foreign belt: no way without undergrounds, and the refusal counts the belt tiles")
+  -- a goal with free direction does not point its last belt into a foreign belt (that would side-load it)
+  local pl, _, g = route({ "S...Gv", "......" }, { allow_ug = false })
+  local last = pl and pl[#pl]
+  local out = last and core.neighbour(g, last.tile, last.d)
+  check(last ~= nil and not g.belt[out], "goal: the last belt does not output into a foreign belt")
+  -- a required goal direction into a foreign belt is kept (an explicit join)
+  local g2, S2, G2 = grid({ "S...Gv" })
+  local p2 = core.search(g2, { kind = "belt", starts = { { tile = S2 } }, goal_tiles = { [G2] = true },
+    goal_dirs = { [G2] = { [1] = true } }, endpoint = { [S2] = true, [G2] = true }, allow_ug = false })
+  check(p2 ~= nil, "goal: an explicit direction into a belt is honoured")
+  -- a foreign belt that outputs into the start tile would pour its items into the route
+  local fed, st2 = route({ ">S....G" }, { allow_ug = false })
+  check(fed == nil and st2.feed_refused and next(st2.feed_refused) ~= nil,
+    "start fed by a foreign belt: refused unless the route continues that belt")
+  local g3, S3 = grid({ ">S....G" })
+  local ok = route({ ">S....G" }, { allow_ug = false, feed_ok = { [S3] = true } })
+  check(ok ~= nil, "start fed by the belt it continues (feed_ok): routed")
+  local gfed = route({ "S....G<" }, { allow_ug = false })
+  check(gfed == nil, "goal fed by a foreign belt: refused (it would side-load into the route)")
+end
+
+-- 12. (#16) undergrounds pass under foreign belts but never pair with a foreign underground
+do
+  -- a same-tier underground on the same axis just behind the entrance could pair with our exit
+  local bad, st = route({ "hS.###.G" })
+  check(bad == nil and st.ug_refused and st.ug_refused > 0,
+    "underground: a same-axis foreign underground near the span is refused")
+  -- one on the crossing axis cannot pair with ours
+  local okp = route({ "kS.###.G" })
+  check(okp ~= nil and count(okp, "ug") == 2, "underground: a crossing-axis foreign underground does not block")
+  -- unknown direction stays conservative
+  check(route({ "uS.###.G" }) == nil, "underground: a foreign underground of unknown direction is refused")
+  -- a same-axis one ahead of the exit, in the same column
+  check(route({ "S.###..h", "######G#" }) == nil,
+    "underground: a same-axis foreign underground just past the exit is refused")
+  check(route({ "S.###..k", "######G#" }) ~= nil, "underground: the same spot on the crossing axis is fine")
+  -- validator: a crossing-axis underground ahead of the entrance is not a pairing conflict
+  local g = grid({ "..k...." })
+  local pl = {
+    { kind = "ug", tile = 0, d = 1, ug_type = "input", state = 1 },
+    { kind = "ug", tile = 4, d = 1, ug_type = "output", state = 2 },
+  }
+  check(core.validate_belts(g, pl, 5, "underground-belt") == nil,
+    "validator: a crossing-axis underground inside the span is no wrong pairing")
+  local gh = grid({ "..h...." })
+  check(core.validate_belts(gh, pl, 5, "underground-belt") ~= nil,
+    "validator: a same-axis underground inside the span pairs wrongly")
 end
 
 -- 10. performance: 150x150, 25% blocked, corner to corner

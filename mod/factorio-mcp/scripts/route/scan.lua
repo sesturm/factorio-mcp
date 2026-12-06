@@ -9,22 +9,83 @@
 -- precise fluid connections and fog of war.
 local vision = require("scripts.vision")
 local compat = require("scripts.compat")
+local companion = require("scripts.companion")
 
 local M = {}
 
 local UNIT = { [0] = { 0, -1 }, [1] = { 1, 0 }, [2] = { 0, 1 }, [3] = { -1, 0 } }
 local BELT_TYPES = { "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1", "linked-belt" }
+M.BELT_TYPES = BELT_TYPES
 
 local function d4(dir16) return math.floor((dir16 or 0) / 4) % 4 end
 
+local BELT_TYPE_SET = {}
+for _, t in ipairs(BELT_TYPES) do BELT_TYPE_SET[t] = true end
+
+-- Belts that are coming but not built yet: every character's active and
+-- queued build_plan / place jobs (#16). A route over them would be refused
+-- tile by tile when the earlier job has built its belt, or block that job.
+-- skip_lane: a character whose queue is about to be replaced (replace=true).
+-- Returns { {name, type, x, y, dir16, ug_type, job, who}, ... } on surface.
+function M.queued_belts(surface, skip_lane)
+  local out = {}
+  local lanes = storage and storage.tasks and storage.tasks.by_companion
+  if not lanes then return out end
+  local function entity_of(item, entity)
+    local ep
+    pcall(function()
+      if entity then ep = prototypes.entity[entity]
+      else
+        local ip = prototypes.item[(string.match(item or "", "^(.-)@[%w%-_]+$") or item)]
+        ep = ip and ip.place_result
+      end
+    end)
+    if ep and BELT_TYPE_SET[ep.type] then return ep end
+  end
+  local function add(task, who, item, entity, pos, dir, ug_type)
+    if type(pos) ~= "table" then return end
+    local x, y = tonumber(pos.x or pos[1]), tonumber(pos.y or pos[2])
+    if not x or not y then return end
+    local ep = entity_of(item, entity)
+    if ep then
+      out[#out + 1] = { name = ep.name, type = ep.type, x = x, y = y, dir16 = tonumber(dir) or 0, ug_type = ug_type,
+        job = task.id, who = who }
+    end
+  end
+  for who, l in pairs(lanes) do
+    local same = true
+    pcall(function()
+      local body = companion.get(who)
+      if body and body.valid and body.surface ~= surface then same = false end
+    end)
+    if same and who ~= skip_lane then
+      local list = {}
+      if l.active then list[#list + 1] = l.active end
+      for _, q in ipairs(l.queue or {}) do list[#list + 1] = q end
+      for _, t in ipairs(list) do
+        if t.type == "build_plan" and type(t.steps) == "table" then
+          for k = math.max(1, tonumber(t._index) or 1), #t.steps do
+            local st = t.steps[k]
+            if type(st) == "table" then add(t, who, st.item, st.entity, st.position, st.direction, st.underground_type) end
+          end
+        elseif t.type == "place" then
+          add(t, who, t.item, nil, t.position, t.direction, t.underground_type)
+        end
+      end
+    end
+  end
+  return out
+end
+
 -- Build a grid covering [x1..x2] x [y1..y2] (tile coordinates, inclusive).
 -- opts = {surface, force, place_name (belt or pipe entity), ug_name,
---         clear_obstacles, avoid = {{x1,y1,x2,y2},...}, planned = {{x,y,dir16},...}}
+--         clear_obstacles, avoid = {{x1,y1,x2,y2},...}, planned = {{x,y,dir16},...},
+--         queued = false to ignore belts in build jobs, skip_lane = character whose jobs don't count}
 function M.build(opts, x1, y1, x2, y2)
   local surface, force = opts.surface, opts.force
   local W, H = x2 - x1 + 1, y2 - y1 + 1
-  local g = { W = W, H = H, x0 = x1, y0 = y1, feed = {}, touch = {}, belt = {}, ug = {}, fluid_src = {},
-    fluid_src_fluid = {}, fluid_src_who = {} }
+  local g = { W = W, H = H, x0 = x1, y0 = y1, feed = {}, touch = {}, belt = {}, ug = {}, ug_dir = {}, belt_who = {}, feed_who = {},
+    fluid_src = {}, fluid_src_fluid = {}, fluid_src_who = {} }
 
   local function idx(x, y)
     x, y = math.floor(x) - x1, math.floor(y) - y1
@@ -35,25 +96,64 @@ function M.build(opts, x1, y1, x2, y2)
 
   local area = { { x1 - 1, y1 - 1 }, { x2 + 2, y2 + 2 } }
 
-  -- belts of every force: their tiles are taken, and the tile each outputs into is fed
-  for _, e in ipairs(surface.find_entities_filtered({ area = area, type = BELT_TYPES })) do
-    local d = d4(e.direction)
+  -- A belt-like thing: its tiles are taken, and the tile it outputs into is fed.
+  -- who = { kind = "belt"|"ghost"|"queued"|"planned", name, x, y, job, by }
+  local function add_belt(btype, name, x, y, dir16, ug_type, who)
+    if not who.name then who.name = name end
+    if who.x == nil then who.x, who.y = x, y end
+    local d = d4(dir16)
     local u = UNIT[d]
     local tiles
-    if e.type == "splitter" then
+    if btype == "splitter" then
       local px, py = -u[2] * 0.5, u[1] * 0.5
-      tiles = { { e.position.x + px, e.position.y + py }, { e.position.x - px, e.position.y - py } }
+      tiles = { { x + px, y + py }, { x - px, y - py } }
     else
-      tiles = { { e.position.x, e.position.y } }
+      tiles = { { x, y } }
     end
     for _, t in ipairs(tiles) do
       local i = idx(t[1], t[2])
-      if i then g.belt[i] = true end
-      if e.type == "underground-belt" and i then g.ug[i] = e.name end
-      local feeds = not (e.type == "underground-belt" and e.belt_to_ground_type == "input")
+      if i then
+        g.belt[i] = true
+        -- a built belt outranks a ghost or a queued one on the same tile in reports
+        if not g.belt_who[i] or who.kind == "belt" then g.belt_who[i] = who end
+        if btype == "underground-belt" then g.ug[i] = name; g.ug_dir[i] = d end
+      end
+      local feeds = not (btype == "underground-belt" and ug_type == "input")
       if feeds then
         local j = idx(t[1] + u[1], t[2] + u[2])
-        if j then g.feed[j] = true end
+        if j then
+          g.feed[j] = true
+          if not g.feed_who[j] or who.kind == "belt" then g.feed_who[j] = who end
+        end
+      end
+    end
+  end
+
+  -- belts of every force
+  for _, e in ipairs(surface.find_entities_filtered({ area = area, type = BELT_TYPES })) do
+    local ug_type
+    if e.type == "underground-belt" then ug_type = e.belt_to_ground_type end
+    add_belt(e.type, e.name, e.position.x, e.position.y, e.direction, ug_type, { kind = "belt" })
+  end
+  -- ghosts of belts (robots or a blueprint will build them)
+  pcall(function()
+    for _, e in ipairs(surface.find_entities_filtered({ area = area, ghost_type = BELT_TYPES })) do
+      local ug_type
+      if e.ghost_type == "underground-belt" then pcall(function() ug_type = e.belt_to_ground_type end) end
+      add_belt(e.ghost_type, e.ghost_name, e.position.x, e.position.y, e.direction, ug_type, { kind = "ghost" })
+    end
+  end)
+  -- belts queued in build jobs (any character's), not built yet
+  if opts.queued ~= false then
+    for _, q in ipairs(M.queued_belts(surface, opts.skip_lane)) do
+      local x, y = q.x, q.y
+      if x >= x1 - 1 and x <= x2 + 2 and y >= y1 - 1 and y <= y2 + 2 then
+        if q.type ~= "splitter" then
+          -- a whole number names the tile (build_plan snaps it the same way)
+          if x == math.floor(x) then x = x + 0.5 end
+          if y == math.floor(y) then y = y + 0.5 end
+        end
+        add_belt(q.type, q.name, x, y, q.dir16, q.ug_type, { kind = "queued", job = q.job, by = q.who })
       end
     end
   end
@@ -115,12 +215,9 @@ function M.build(opts, x1, y1, x2, y2)
     end
   end
   for _, b in ipairs(opts.planned or {}) do
-    local i = idx(b[1], b[2])
-    if i then
-      g.belt[i] = true
-      local u = UNIT[d4(b[3])]
-      local j = idx(b[1] + u[1], b[2] + u[2])
-      if j then g.feed[j] = true end
+    if type(b) == "table" and tonumber(b[1]) and tonumber(b[2]) then
+      add_belt("transport-belt", "transport-belt", tonumber(b[1]), tonumber(b[2]), tonumber(b[3]) or 0, nil,
+        { kind = "planned" })
     end
   end
 
