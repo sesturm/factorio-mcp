@@ -298,6 +298,11 @@ ROUTE_PIPE_FLUID_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # route_pipe fluid= (olde
 # route_belt checks ghosts and queued belts and returns `overbuild` from this mod on (#16)
 ROUTE_BELT_OVERBUILD_MIN_MOD: tuple[int, ...] = (0, 3, 8)
 PRODUCTION_ELECTRIC_MIN_MOD: tuple[int, ...] = (0, 3, 8)  # production_stats kind="electric", issue #14
+# drive_to shunts through corners tighter than the turning circle (#59); the
+# limits are the mod's (SHUNT_MAX_PER_CORNER / SHUNT_MAX_PER_DRIVE in drive.lua)
+DRIVE_SHUNT_MIN_MOD: tuple[int, ...] = (0, 4, 0)
+SHUNT_MAX_PER_CORNER = 5
+SHUNT_MAX_PER_DRIVE = 30
 
 
 # map_warnings (0.3.7 parameters): the default prints the whole list while it
@@ -1472,7 +1477,13 @@ def register(app: MCPServer, game: Game) -> None:
           "names the building; with no route it drives a goal within 12 tiles directly (still guarded) and "
           "refuses longer trips (walk instead). Parked tight among buildings it first takes a short guarded leg out "
           "(backing up if the way lies behind), a built-over goal becomes the nearest open spot by it, and wedged "
-          "right beside a building it won't move at all (mod 0.3.8). "
+          "right beside a building it won't move at all (mod 0.3.8). A corner tighter than its turning circle, or a "
+          "waypoint it missed, is taken by shunting: it stops and turns in short crawl-speed moves back and forth, "
+          "each guarded in its own direction right before and while it moves, at most "
+          f"{SHUNT_MAX_PER_CORNER} moves per corner and {SHUNT_MAX_PER_DRIVE} per drive; out of moves it stops and "
+          "names its position, the corner, the nearest building in the way and the moves used, and a parked drive "
+          f"reports its shunting moves. Shunting needs mod {fmt_version(DRIVE_SHUNT_MIN_MOD)}; older mods give up "
+          "such corners with 'kept losing the route'. "
           "Route and guard need mod 0.3.7; older mods steer straight.")
     async def drive_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=2, le=15)] = 3,
                        wait_s: WaitS = None, replace: Replace = False) -> str:

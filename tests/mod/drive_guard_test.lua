@@ -69,7 +69,7 @@ local c = { valid = true, name = "character", type = "character", force = pf, su
   position = { x = 0, y = 0 } }
 local car = add({ name = "tank", type = "car", force = pf, position = { x = 0, y = 0 }, orientation = 0, speed = 0,
   prototype = { collision_box = { left_top = { x = -0.9, y = -1.3 }, right_bottom = { x = 0.9, y = 1.3 } },
-    collision_mask = VEHICLE_MASK, rotation_speed = 0.0035 },
+    collision_mask = VEHICLE_MASK, rotation_speed = 0.0035, tank_driving = true },
   burner = { inventory = { get_item_count = function() return 10 end } } })
 c.vehicle = car
 car.get_driver = function() return c end
@@ -290,8 +290,8 @@ do -- a short hop without a route is driven directly, still guarded
   check(c.riding_state.acceleration == acc.reversing, "drive_to: direct hop still won't ram a pole")
 end
 
-do -- circling without reaching the next waypoint: a fresh route after 10 s
-  reset(0, 0, 0, 0)
+do -- circling without reaching the next waypoint (already facing it, so no shunting): a fresh route after 10 s
+  reset(0, 0, 0.25, 0)
   local task = seated_task(0, -60)
   drive.tick(task)
   answer(#requests, { { 0, 0 }, { 6, 0 }, { 6, -58 } })
@@ -303,7 +303,7 @@ do -- circling without reaching the next waypoint: a fresh route after 10 s
 end
 
 do -- swung off the route: a fresh route from here, and an honest message in the end
-  reset(0, 0, 0, 0)
+  reset(0, 0, 0.75, 0) -- facing west, back toward the route: nothing to shunt
   local task = seated_task(0, -60)
   drive.tick(task)
   answer(#requests, { { 0, 0 }, { 0, -10 }, { 0, -58 } })
