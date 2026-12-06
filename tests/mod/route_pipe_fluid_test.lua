@@ -215,5 +215,33 @@ do
   check(not ok, "another force's pipe tile is not a usable start")
 end
 
+-- 8. several fluids at both ends: the default fluid is one both ends can take
+local function add_machine(x, y, boxes)
+  -- boxes: { {fluid, dir}, ... }, one connection per box, pointing to dir
+  local e = { valid = true, name = "chemical-plant", type = "assembling-machine", position = { x = x + 0.5, y = y + 0.5 },
+    force = FORCE, fluids_count = #boxes }
+  e.get_fluid = function(k) return nil end
+  e.get_fluid_filter = function(k) return boxes[k][1] end
+  e.get_fluid_box_pipe_connections = function(k)
+    local d = boxes[k][2]
+    return { { connection_type = "normal", position = { x = x + 0.5, y = y + 0.5 },
+      target_position = { x = x + DX[d] + 0.5, y = y + DY[d] + 0.5 } } }
+  end
+  ents[#ents + 1] = e
+  return e
+end
+do
+  reset()
+  add_machine(0, 2, { { "water", 3 }, { "crude-oil", 2 }, { "light-oil", 0 } })
+  add_machine(10, 2, { { "crude-oil", 3 }, { "light-oil", 2 } })
+  local ok, r = route({ x = 0, y = 2 }, { x = 10, y = 2 })
+  check(ok, "first free connection carries water, the goal only crude/light: routed" .. (ok and "" or (" — " .. tostring(r))))
+  if ok then check(r.fluid == "crude-oil", "it picks the first fluid both ends share (crude-oil)") end
+  local ok2, r2 = route({ x = 0, y = 2 }, { x = 10, y = 2 }, { fluid = "light-oil" })
+  check(ok2 and r2.fluid == "light-oil", "fluid= still chooses among the shared fluids")
+  local ok3, r3 = route({ x = 0, y = 2 }, { x = 10, y = 2 }, { fluid = "water" })
+  check(not ok3 and tostring(r3):find("no free connection for water"), "fluid=water: refused, the goal has no water connection")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)

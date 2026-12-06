@@ -179,6 +179,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
 
 # Options of older tools that need a newer mod (the tool itself stays listed).
 RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
+ROUTE_PIPE_FLUID_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # route_pipe fluid= (older mods ignore it)
 
 
 # map_warnings (0.3.7 parameters): the default prints the whole list while it
@@ -2082,6 +2083,12 @@ def register(app: MCPServer, game: Game) -> None:
                                   "allow_underground": allow_underground, "clear_obstacles": clear_obstacles,
                                   "margin": margin, "avoid": avoid}
         if fluid:
+            # bind first: the version is known after it even if the earlier probe failed
+            await game.bridge()
+            v = getattr(game, "mod_version", None)
+            if v is not None and v < ROUTE_PIPE_FLUID_MIN_MOD:
+                raise ToolError(f"route_pipe fluid= needs factorio-mcp mod {fmt_version(ROUTE_PIPE_FLUID_MIN_MOD)} on "
+                                f"the game server (it runs {fmt_version(v)}, which would ignore it); leave fluid out")
             params["fluid"] = fluid
         if max_expansions is not None:
             params["max_expansions"] = max_expansions

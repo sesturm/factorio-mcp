@@ -191,12 +191,22 @@ function M.pipe_endpoints(c, g, from, to, params, endpoint, endpoint_src)
       fluid = both[1]
     elseif #both > 1 then
       -- an entity with several fluid boxes: keep the old choice (its first
-      -- free connection) unless fluid= says otherwise
+      -- free connection) when both ends share that fluid, else its first free
+      -- connection of a shared fluid; fluid= overrides. An unknown (empty,
+      -- unfiltered) first connection decides nothing here.
+      local shared = {}
+      for _, f in ipairs(both) do shared[f] = true end
       for _, ep in ipairs({ from, to }) do
         if not fluid and not ep.plain and ep.entity then
-          local first = ep.cands[1]
-          if first.fluid then
-            fluid = first.fluid
+          local pick = ep.cands[1].fluid
+          if pick and not shared[pick] then
+            pick = nil
+            for _, cd in ipairs(ep.cands) do
+              if cd.fluid and shared[cd.fluid] then pick = cd.fluid; break end
+            end
+          end
+          if pick then
+            fluid = pick
             notes[#notes + 1] = string.format("%s has free connections for %s; used the %s one — pass fluid= to "
               .. "choose another", ep.entity.name, table.concat(both, ", "), fluid)
           end
