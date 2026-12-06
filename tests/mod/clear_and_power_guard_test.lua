@@ -1,9 +1,10 @@
 -- Offline tests (0.3.2):
 --  * placement.clear_natural fells a tree in the footprint with vanilla
---    hand-mining time before building (Sebi: "fälle einfach Bäume").
+--    hand-mining time before building (trees in the way are felled, not
+--    routed around).
 --  * deconstruct.power_cut_reason refuses a pole that is the only wire link
---    of its network or the only pole powering a building (29.11.2026 a
---    science block blacked out when bridge poles were taken down).
+--    of its network or the only pole powering a building (a science block
+--    once blacked out when bridge poles were taken down).
 local here = (arg and arg[0] or "."):match("^(.*)/[^/]+$") or "."
 package.path = here .. "/../../mod/factorio-mcp/?.lua;" .. package.path
 

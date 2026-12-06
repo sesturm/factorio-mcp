@@ -1,9 +1,13 @@
-"""The agent files of the Factorio project name MCP tools as
-mcp__factorio-<figure>__<tool>. A tool that the server doesn't register is
-silently unavailable to the agent, so every name must exist."""
+"""Agent definition files (e.g. Claude Code `.claude/agents/*.md`) name MCP
+tools as mcp__factorio-<figure>__<tool>. A tool that the server doesn't
+register is silently unavailable to the agent, so every name must exist.
+
+Set FACTORIO_MCP_AGENTS_DIR to the directory with your agent files to run the
+check; without it the file checks are skipped."""
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -12,7 +16,8 @@ import pytest
 from factorio_mcp.game import Config
 from factorio_mcp.server import build_app
 
-AGENTS_DIR = Path("/home/ssturm/factorio/.claude/agents")
+_agents_env = os.environ.get("FACTORIO_MCP_AGENTS_DIR", "")
+AGENTS_DIR = Path(_agents_env) if _agents_env else Path("/nonexistent")
 NOT_OURS = {"factorio-calc"}  # the calculator is a different MCP server
 
 
@@ -26,7 +31,7 @@ def test_registered_tools_include_basics():
     assert {"status", "walk_to", "job_wait", "read_chat", "say", "respawn"} <= names
 
 
-@pytest.mark.skipif(not AGENTS_DIR.is_dir(), reason="project agent files not present")
+@pytest.mark.skipif(not AGENTS_DIR.is_dir(), reason="FACTORIO_MCP_AGENTS_DIR not set")
 def test_agent_files_name_only_registered_tools():
     names = registered_tools()
     bad = []
@@ -52,7 +57,7 @@ def test_pairs_are_registered():
         assert a in names and b in names, f"{a} / {b} not both registered"
 
 
-@pytest.mark.skipif(not AGENTS_DIR.is_dir(), reason="project agent files not present")
+@pytest.mark.skipif(not AGENTS_DIR.is_dir(), reason="FACTORIO_MCP_AGENTS_DIR not set")
 def test_agent_files_carry_tool_pairs():
     bad = []
     for md in sorted(AGENTS_DIR.glob("*.md")):
