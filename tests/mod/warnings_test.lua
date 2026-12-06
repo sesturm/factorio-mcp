@@ -178,5 +178,13 @@ check(r.groups[2].cells[1].count == 3 and r.groups[2].cells[1].x1 == -128,
 local ok, err = pcall(warnings.map_warnings, { cell = 2 })
 check(not ok and tostring(err):find("cell must be"), "map_warnings: absurd cell sizes are refused")
 
+found = { ent("car", "car", S.no_fuel, 31.96875, 0.5) }
+r = warnings.map_warnings({ cell = 32 })
+local q = r.groups[1].cells[1]
+check(q.x1 == 0 and q.x2 == 32 and r.groups[1].entities[1].x == 32,
+  "map_warnings: squares use the raw position, not the rounded display value")
+local e1 = r.groups[1].entities[1]
+check(e1._x == nil and e1._y == nil and e1._d == nil, "map_warnings: helper fields stay out of the reply")
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)

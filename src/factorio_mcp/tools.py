@@ -171,6 +171,8 @@ WARN_AUTO_FULL_MAX = 40
 WARN_AUTO_PER_GROUP = 5
 WARN_GROUP_PAGE = 60
 WARN_GROUP_ALIASES = {"idle": "waiting_for_source_items"}
+MAP_WARNINGS_DETAIL_HELP = ("auto: full list while short, else nearest few per group; summary: counts only; "
+                            "full: up to 60 per group. detail is ignored with group (a group page always has positions)")
 
 
 def warn_group_name(group: str) -> str:
@@ -438,12 +440,12 @@ def register(app: MCPServer, game: Game) -> None:
           "no map warning, usually normal). detail: auto (default) prints the full list while it is short "
           f"(≤{WARN_AUTO_FULL_MAX} positions) and otherwise the nearest {WARN_AUTO_PER_GROUP} per group plus counts; "
           "summary = groups and counts only; full = up to 60 positions per group (20 idle). group=<problem> "
-          "(e.g. \"no_power\", \"idle\") pages one group's positions with offset/limit; by_area=<tiles> adds counts per "
+          "(e.g. \"no_power\", \"idle\") pages one group's positions with offset/limit (whatever the detail); by_area=<tiles> adds counts per "
           "map square; x1,y1,x2,y2 or x,y,radius limits the sweep to an area. The whole-factory punch list; "
           "analyze_factory is the detailed local version.")
     async def map_warnings(
         detail: Annotated[Literal["auto", "summary", "full"], Field(
-            description="auto: full list while short, else nearest few per group; summary: counts only; full: up to 60 per group")] = "auto",
+            description=MAP_WARNINGS_DETAIL_HELP)] = "auto",
         group: Annotated[str | None, Field(description='one problem group with its positions, e.g. "no_power", "no_fuel", "idle"')] = None,
         offset: Annotated[int, Field(ge=0, description="with group: skip this many positions (nearest first)")] = 0,
         limit: Annotated[int | None, Field(ge=1, le=500, description="with group: positions per page (default 60)")] = None,
@@ -453,6 +455,9 @@ def register(app: MCPServer, game: Game) -> None:
         radius: Annotated[float | None, Field(gt=0, le=1000, description="only this circle around x, y (default: the whole map)")] = None,
     ) -> str:
         p: dict[str, Any] = dict(area_params(x1, y1, x2, y2, x, y, radius))
+        # Paging hints repeat the area: without it the next page would sweep
+        # the whole map from the character and the offset would not line up.
+        area_args = "".join(f", {k}={v:g}" for k, v in p.items())
         gname = warn_group_name(group) if group else None
         if gname:
             p["group"] = gname
@@ -518,7 +523,7 @@ def register(app: MCPServer, game: Game) -> None:
                                  "update it to page further)")
                 elif g.get("more"):
                     nxt = start - 1 + len(ents)
-                    lines.append(f"  (+{g['more']} more: map_warnings(group=\"{gname}\", offset={nxt}))")
+                    lines.append(f"  (+{g['more']} more: map_warnings(group=\"{gname}\", offset={nxt}{area_args}))")
             if others:
                 lines.append("Other groups: " + ", ".join(
                     f"{k.replace('_', ' ')} {v}" for k, v in sorted(others.items(), key=lambda kv: -kv[1])))
@@ -545,7 +550,7 @@ def register(app: MCPServer, game: Game) -> None:
             out += pos_lines(ents)
             out += cells_lines(g)
             if mode == "short" and hidden > 0:
-                out.append(f"  (+{hidden} more: map_warnings(group=\"{g['problem']}\", offset={len(ents)}))")
+                out.append(f"  (+{hidden} more: map_warnings(group=\"{g['problem']}\", offset={len(ents)}{area_args}))")
             return out
 
         lines = [head + f"{r.get('with_problems', 0)} with problems in {len(problems)} group(s)."]
@@ -560,7 +565,7 @@ def register(app: MCPServer, game: Game) -> None:
             lines += group_block(g, "idle (no map warning, usually normal — the machine that should feed them is the "
                                     "real signal): ")
         if mode == "summary" and groups:
-            lines.append('Positions: map_warnings(group="<problem>"), nearest first, paged with offset/limit.')
+            lines.append(f'Positions: map_warnings(group="<problem>"{area_args}), nearest first, paged with offset/limit.')
         return "\n".join(lines)
 
     @tool("The game's alert panel, read through any connected player of your force — the same warnings the human "

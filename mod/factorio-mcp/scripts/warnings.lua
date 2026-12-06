@@ -79,6 +79,8 @@ function M.map_warnings(params)
       x = round1(e.position.x),
       y = round1(e.position.y),
       _d = (e.position.x - origin.x) ^ 2 + (e.position.y - origin.y) ^ 2,
+      _x = e.position.x, -- raw position for the squares; x, y are rounded for display
+      _y = e.position.y,
     }
   end
   for _, e in ipairs(vision.filter_known(all, surface, force)) do
@@ -112,7 +114,7 @@ function M.map_warnings(params)
   local function cells_of(g)
     local by, list = {}, {}
     for _, ent in ipairs(g.entities) do
-      local cx, cy = math.floor(ent.x / cell), math.floor(ent.y / cell)
+      local cx, cy = math.floor(ent._x / cell), math.floor(ent._y / cell)
       local k = cx .. "," .. cy
       local q = by[k]
       if not q then
@@ -143,7 +145,7 @@ function M.map_warnings(params)
     local rest = #g.entities - (first - 1) - #page
     if rest > 0 then g.more = rest end
     if only and offset > 0 then g.offset = offset end
-    for _, ent in ipairs(page) do ent._d = nil end
+    for _, ent in ipairs(page) do ent._d, ent._x, ent._y = nil, nil, nil end
     g.entities = page
   end
   table.sort(order, function(p, q)

@@ -159,6 +159,36 @@ async def test_area_and_by_area():
     assert "    x 0…64, y -64…0: 3" in out
 
 
+async def test_paging_hints_keep_the_area_filter():
+    area = {"x1": 0, "y1": -60, "x2": 400, "y2": 60, "shape": "rect"}
+    rcon = FakeRcon(env(data={**BIG, "area": area}))
+    out = await reg(rcon)["map_warnings"](x1=0, y1=-60, x2=400, y2=60)
+    assert '(+395 more: map_warnings(group="no_power", offset=5, x1=0, y1=-60, x2=400, y2=60))' in out
+    g = grp("no_power", 400, "assembling-machine-2")
+    g["entities"], g["more"] = ents("assembling-machine-2", 60), 340
+    circle = {"x1": -50.5, "y1": -50, "x2": 49.5, "y2": 50, "shape": "circle",
+              "center": {"x": -0.5, "y": 0}, "radius": 50}
+    data = {"surface": "nauvis", "entities_checked": 900, "with_problems": 400, "group": "no_power",
+            "limit": 60, "groups": [g], "others": {}, "area": circle}
+    out = await reg(FakeRcon(env(data=data)))["map_warnings"](group="no_power", x=-0.5, y=0, radius=50)
+    assert '(+340 more: map_warnings(group="no_power", offset=60, x=-0.5, y=0, radius=50))' in out
+    summary = {**BIG, "limit": 0, "area": circle,
+               "groups": [{**gg, "entities": [], "more": gg["count"]} for gg in BIG["groups"]]}
+    out = await reg(FakeRcon(env(data=summary)))["map_warnings"](detail="summary", x=-0.5, y=0, radius=50)
+    assert 'map_warnings(group="<problem>", x=-0.5, y=0, radius=50)' in out
+
+
+async def test_group_wins_over_summary_and_returns_positions():
+    g = grp("no_fuel", 3, "boiler")
+    data = {"surface": "nauvis", "entities_checked": 9, "with_problems": 3, "group": "no_fuel",
+            "limit": 60, "groups": [g], "others": {}}
+    rcon = FakeRcon(env(data=data))
+    out = await reg(rcon)["map_warnings"](detail="summary", group="no_fuel")
+    assert sent(rcon) == ("map_warnings", {"group": "no_fuel", "limit": 60})
+    assert out.count("boiler at") == 3
+    assert "detail is ignored with group" in T.MAP_WARNINGS_DETAIL_HELP
+
+
 async def test_area_and_by_area_need_mod_037():
     with pytest.raises(ToolError, match="0.3.7"):
         await reg(FakeRcon(env(data=SMALL)))["map_warnings"](x=0, y=0, radius=50)
