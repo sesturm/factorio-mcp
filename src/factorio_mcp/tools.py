@@ -82,11 +82,12 @@ class BuildStep(BaseModel):
 
 class PlanStep(BaseModel):
     type: Literal["craft", "insert", "extract", "mine", "place", "set_recipe", "rotate", "walk_to", "wait_until", "say",
-                  "pick_up"]
+                  "pick_up", "distribute"]
     text: str | None = Field(None, max_length=4000, description="say: what to say when this step runs (cut to 400 characters)")
     recipe: str | None = Field(None, description="craft: the recipe to craft; place / set_recipe: the recipe to set on the machine")
     count: int | None = Field(None, ge=1, le=10000, description="craft: recipe executions (a belt craft makes 2); "
-                              "mine: mining operations; wait_until: the item count to wait for")
+                              "mine: mining operations; wait_until: the item count to wait for; distribute: the "
+                              "total to split evenly over the targets (instead of fill_to)")
     item_count: int | None = Field(None, ge=1, le=100000, description="craft: pieces of the recipe's product wanted "
                                    "instead of count, rounded up to whole crafts")
     seconds: float | None = Field(None, ge=0, le=3600, description="wait_until: wait this long")
@@ -105,13 +106,25 @@ class PlanStep(BaseModel):
     pickup_from: Point | None = Field(None, description=PICKUP_FROM)
     optional: bool | None = Field(None, description="true: if this step fails, the steps after it still run (e.g. a fuel top-up)")
     fast_replace: bool | None = Field(None, description="place: swap one of your buildings standing there; the same item refreshes it (else the step fails)")
-    radius: float | None = Field(None, ge=0.5, le=25, description="pick_up: sweep radius around the target in tiles (default 5)")
+    radius: float | None = Field(None, gt=0, le=100, description="pick_up: sweep radius around the target in tiles "
+                                 "(default 5, 0.5 to 25); distribute: circle around x, y (default: around you), "
+                                 "above 0, max 100")
     clear: bool | None = Field(None, description="set_recipe: remove the machine's recipe instead of setting one")
+    entity_name: str | None = Field(None, description="distribute: target buildings by entity name (or entity_type)")
+    entity_type: str | None = Field(None, description="distribute: target buildings by entity type (or entity_name)")
+    fill_to: int | None = Field(None, ge=1, le=10000, description="distribute: top each target up to this many "
+                                "(instead of count = total to split)")
+    x1: float | None = Field(None, description="distribute: rectangle west edge, instead of radius (with y1, x2, y2)")
+    y1: float | None = Field(None, description="distribute: rectangle north edge")
+    x2: float | None = Field(None, description="distribute: rectangle east edge")
+    y2: float | None = Field(None, description="distribute: rectangle south edge")
 
     @model_validator(mode="after")
     def _one_craft_amount(self) -> "PlanStep":
         if self.item_count is not None and self.count is not None:
             raise ValueError("craft: give either count (recipe runs) or item_count (pieces), not both")
+        if self.type == "pick_up" and self.radius is not None and not 0.5 <= self.radius <= 25:
+            raise ValueError("pick_up: radius is 0.5 to 25 tiles")
         return self
 
 
@@ -213,7 +226,67 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "predict_lane": (0, 3, 7),  # lane prediction, introduced in mod 0.3.7
     "set_train_stop": (0, 3, 7),  # #9, introduced in mod 0.3.7
     "place_rail_signal": (0, 3, 7),
+    "distribute_items": (0, 4, 0),  # #58, introduced in mod 0.4.0
 }
+# run_plan step types that are gated like their tool (a plan must not bypass the gate)
+STEP_TOOL = {"pick_up": "pick_up", "distribute": "distribute_items"}
+
+# distribute_items limits; the mod refuses above the same ones (scripts/actions/distribute.lua)
+DISTRIBUTE_MAX_RADIUS = 100
+DISTRIBUTE_MAX_SIDE = 200
+DISTRIBUTE_MAX_TARGETS = 100
+DISTRIBUTE_MAX_AMOUNT = 10000  # count / fill_to, tool and run_plan step alike
+
+
+def distribute_task(item: str | None, entity_name: str | None, entity_type: str | None, count: int | None,
+                    fill_to: int | None, x: float | None, y: float | None, radius: float | None,
+                    x1: float | None, y1: float | None, x2: float | None, y2: float | None) -> dict[str, Any]:
+    """The mod's distribute task from tool or plan-step parameters; ValueError on a bad combination."""
+    if not item:
+        raise ValueError("distribute needs the item to hand out")
+    if (entity_name is None) == (entity_type is None):
+        raise ValueError("give exactly one building filter: entity_name or entity_type")
+    if (count is None) == (fill_to is None):
+        raise ValueError("give exactly one of count or fill_to")
+    for what, v in (("count", count), ("fill_to", fill_to)):
+        if v is not None and not 1 <= v <= DISTRIBUTE_MAX_AMOUNT:
+            raise ValueError(f"{what} is 1 to {DISTRIBUTE_MAX_AMOUNT}")
+    rect = (x1, y1, x2, y2)
+    has_rect = any(v is not None for v in rect)
+    if radius is not None and has_rect:
+        raise ValueError("give the area as radius (around x, y or you) or as the rectangle x1, y1, x2, y2, not both")
+    if (x is None) != (y is None):
+        raise ValueError("give both x and y for the area centre, or neither")
+    area: dict[str, Any]
+    if has_rect:
+        if any(v is None for v in rect):
+            raise ValueError("a rectangle needs all four of x1, y1, x2, y2")
+        if abs(x2 - x1) > DISTRIBUTE_MAX_SIDE or abs(y2 - y1) > DISTRIBUTE_MAX_SIDE:  # type: ignore[operator]
+            raise ValueError(f"the rectangle's sides are at most {DISTRIBUTE_MAX_SIDE} tiles")
+        if x is not None:
+            raise ValueError("x, y is the centre of a radius area; a rectangle doesn't take it")
+        area = {"x1": x1, "y1": y1, "x2": x2, "y2": y2}
+    elif radius is not None:
+        if not 0 < radius <= DISTRIBUTE_MAX_RADIUS:
+            raise ValueError(f"radius is above 0 and at most {DISTRIBUTE_MAX_RADIUS} tiles")
+        area = {"radius": radius}
+        if x is not None:
+            area["center"] = {"x": x, "y": y}
+    else:
+        raise ValueError("give the area: radius (around x, y or you) or the rectangle x1, y1, x2, y2")
+    task: dict[str, Any] = {"type": "distribute", "item": item}
+    if entity_name is not None:
+        task["entity_name"] = entity_name
+    else:
+        task["entity_type"] = entity_type
+    if count is not None:
+        task["count"] = count
+    else:
+        task["fill_to"] = fill_to
+    task["area"] = area
+    return task
+
+
 # set_train_schedule exists since 0.2.x; its `conditions` need mod 0.3.7.
 SCHEDULE_CONDITIONS_MIN_MOD = (0, 3, 7)
 # set_train_schedule keeps the train's interrupts from this mod on (older mods drop them in 2.1)
@@ -258,6 +331,36 @@ def gated_tools(names: list[str] | tuple[str, ...], mod_version: tuple[int, ...]
     if mod_version is None:
         return []
     return sorted(n for n in names if n in TOOL_MIN_MOD and TOOL_MIN_MOD[n] > mod_version)
+
+
+def distribute_plan_text(plan: dict[str, Any], prefix: str = "Plan: ") -> str:
+    """The plan_distribution answer as the reply's first lines; a preview (earlier
+    jobs pending) says so and lists what would stop it right now."""
+    if plan.get("preview"):
+        prefix = prefix.rstrip(": ") + " preview (earlier jobs pending; the job re-plans at start): "
+    targets = as_list(plan.get("targets"))
+    item, label = plan.get("item"), plan.get("label")
+    mode = f"count {plan['count']}" if plan.get("count") is not None else f"fill_to {plan.get('fill_to')}"
+    asked = "requested" if plan.get("count") is not None else "missing up to fill_to"
+    head = (f"{prefix}{item} over {len(targets)} {label} target(s) ({plan.get('matched', len(targets))} matched, "
+            f"{mode}, nearest-next); you hold {plan.get('held')}, {asked} {plan.get('requested')}, planned "
+            f"{plan.get('planned')}")
+    short = int(plan.get("shortfall") or 0)
+    head += f" — {short} short (what you hold is spread evenly)." if short > 0 else "."
+    lines = [head]
+    if targets:
+        lines.append("  Shares in visiting order: " + "; ".join(
+            f"{t.get('name')} ({t.get('x'):.1f}, {t.get('y'):.1f}) {t.get('share')}"
+            + (f" (holds {t['holds']})" if t.get("holds") else "") for t in targets))
+    groups: dict[str, list[str]] = {}
+    for sk in as_list(plan.get("skipped")):
+        groups.setdefault(str(sk.get("reason")), []).append(f"{sk.get('name')} ({sk.get('x'):.1f}, {sk.get('y'):.1f})")
+    if groups:
+        lines.append("  Skipped up front: " + "; ".join(f"{r} ({len(ps)}): {', '.join(ps)}" for r, ps in groups.items()))
+    issues = [str(i) for i in as_list(plan.get("issues"))]
+    if issues:
+        lines.append("  Now: " + "; ".join(issues))
+    return "\n".join(lines)
 
 
 def register(app: MCPServer, game: Game) -> None:
@@ -1505,6 +1608,74 @@ def register(app: MCPServer, game: Game) -> None:
                            wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "insert", "target": {"x": x, "y": y}, "items": items}, wait_s, replace, optional)
 
+    def mod_gate(tool_name: str) -> None:
+        """Refuse a tool (or plan step) the live mod is too old for; unknown version -> allowed
+        (call after game.bridge(): the bind learns the version)."""
+        need = TOOL_MIN_MOD[tool_name]
+        v = getattr(game, "mod_version", None)
+        if v is not None and v < need:
+            raise ToolError(f"{tool_name} needs factorio-mcp mod {fmt_version(need)} on the game server (it runs "
+                            f"{fmt_version(v)}) — ask the coordinator to update the server mod")
+
+    @tool("Put ONE item type into many of your own buildings in an area with one job (needs mod 0.4.0; older "
+          "mods don't have it: the tool is hidden there and a call is refused with the version). Targets: your "
+          "force's buildings on explored ground matching entity_name OR entity_type (one is required), within "
+          f"radius (max {DISTRIBUTE_MAX_RADIUS}) around x,y (default: around you) or in the rectangle x1,y1,x2,y2 "
+          f"(sides max {DISTRIBUTE_MAX_SIDE}); more than {DISTRIBUTE_MAX_TARGETS} targets is refused. Give exactly "
+          "one: count = a total split evenly (the remainder goes to the targets holding the least), or fill_to = "
+          "top every target up to that many, counting what it holds. Items come only from your MAIN inventory "
+          "(never your gun's ammo or armor). Fuel goes into the fuel slot of buildings that burn it, ammo into "
+          "turrets, anything else into the input. Holding less than needed spreads what you hold evenly, and what "
+          "one target doesn't take is re-split over the targets not yet visited. Refused up front (nothing "
+          "queued): no matching target, more than the limit, and, with no earlier jobs pending, none that accepts "
+          "the item or none of it held; with jobs pending the plan is a preview and the job re-plans at start. "
+          "The reply shows the plan (targets in visiting order, shares, shortfall) first; dry_run=true only plans. "
+          "The job walks nearest-next with normal walking and reach, rechecks each target right before inserting, "
+          "and skips it with a reason: wrong fuel category, does not accept, full, occupied (another item), "
+          "already at fill_to, gone, not ours, unreachable (after 2 approach tries), out of items. It ends with "
+          "what went into each target (what the game accepted), the skipped ones by reason with positions, and "
+          "the shortfall (how much you held if too little, and how much was not delivered), marked "
+          "PARTIAL; it fails only when nothing went in.")
+    async def distribute_items(
+        item: Annotated[str, Field(description='item to hand out, e.g. "coal" ("name@quality" for other qualities)')],
+        entity_name: Annotated[str | None, Field(description='target buildings by entity name, e.g. "boiler", "stone-furnace"')] = None,
+        entity_type: Annotated[str | None, Field(description='target buildings by entity type, e.g. "furnace", "ammo-turret"')] = None,
+        count: Annotated[int | None, Field(ge=1, le=DISTRIBUTE_MAX_AMOUNT, description="total to split evenly over the targets")] = None,
+        fill_to: Annotated[int | None, Field(ge=1, le=DISTRIBUTE_MAX_AMOUNT, description="top every target up to this many of the item")] = None,
+        x: float | None = None, y: float | None = None,
+        radius: Annotated[float | None, Field(gt=0, le=DISTRIBUTE_MAX_RADIUS, description="circle around x, y (default: around you)")] = None,
+        x1: AreaX1 = None, y1: float | None = None, x2: float | None = None, y2: float | None = None,
+        dry_run: Annotated[bool, Field(description="only show the plan, queue nothing")] = False,
+        optional: Annotated[bool, Field(description="true: if this fails, the jobs queued after it still run")] = False,
+        wait_s: WaitS = None, replace: Replace = False,
+    ) -> str:
+        task = distribute_task(item, entity_name, entity_type, count, fill_to, x, y, radius, x1, y1, x2, y2)
+        await game.bridge()  # the bind learns the live mod version
+        mod_gate("distribute_items")
+        params = {k: v for k, v in task.items() if k != "type"}
+        if replace:
+            params["replace"] = True  # the queue is dropped first: nothing stays pending
+        # With earlier jobs pending the mod only previews (inventory and
+        # acceptance may change before the job starts; it re-plans then).
+        plan = await game.call("plan_distribution", params)
+        text = distribute_plan_text(plan)
+        if dry_run:
+            return f"{text}\nDry run: nothing queued."
+        if not plan.get("planned") and not plan.get("preview"):
+            out = distribute_plan_text(plan, "Nothing to do: ") + "\nNo job queued."
+            if replace:
+                # a valid request with no work still honours replace (refusals
+                # and dry runs above leave the queue alone)
+                r = await game.call("cancel", {"all": True})
+                game.new_queue()
+                out += f" replace=true cancelled your {r.get('cancelled', 0)} running/queued job(s)."
+            return out
+        try:
+            out = await run_job(task, wait_s, replace, optional)
+        except (ToolError, ModError) as e:
+            raise ToolError(f"{e}\n{distribute_plan_text(plan, 'Plan was: ')}") from e
+        return f"{text}\n{out}"
+
     @tool("Take items out of the entity at x,y into your inventory: specific counts, or all=true (walks within reach). "
           "Belt tiles too: takes what is on that tile's lanes right now (a full tile holds up to 8 items; belts have no "
           "other inventory, so all=true empties the tile).")
@@ -1749,8 +1920,11 @@ def register(app: MCPServer, game: Game) -> None:
                 "anchor": {"x": anchor_x, "y": anchor_y}, "stop_on_error": stop_on_error}
         return await run_job(task, wait_s, replace)
 
-    @tool("Queue a sequence of actions (craft, insert, extract, mine, place, set_recipe, rotate, walk_to, pick_up) as "
-          "chained jobs. If one fails, the rest is cancelled, except that a step marked optional only reports its "
+    @tool("Queue a sequence of actions (craft, insert, extract, mine, place, set_recipe, rotate, walk_to, pick_up, "
+          "distribute = distribute_items) as chained jobs. Step minimums: pick_up needs mod 0.2.18, distribute needs "
+          "mod 0.4.0; against an older mod an unsupported step refuses the whole plan before anything is queued or "
+          "replaced, and with replace=true while the mod version is unknown such a step refuses it too (the old "
+          "queue stays). If one fails, the rest is cancelled, except that a step marked optional only reports its "
           "failure. Place steps for inserters can give drop_to / pickup_from instead of a direction (an inserter's "
           "direction is the side it PICKS UP FROM — facing north it picks from the north tile and drops south, not "
           "where it drops). Waits for the last one up to wait_s and then lists every step's outcome.")
@@ -1775,6 +1949,24 @@ def register(app: MCPServer, game: Game) -> None:
 
     async def queue_plan(steps: list[PlanStep], craft_counts: dict[int, int], wait_s: WaitS, replace: Replace) -> str:
         b = await game.bridge()
+        for s in steps:
+            if s.type in STEP_TOOL:
+                mod_gate(STEP_TOOL[s.type])  # before replace drops the queue or any step runs
+        if replace and getattr(game, "mod_version", None) is None:
+            # unknown version = allowed, except when replace would drop the queue
+            # first: an older mod refusing a later step would lose the old jobs
+            gated = sorted({s.type for s in steps if s.type in STEP_TOOL})
+            if gated:
+                raise ToolError(f"mod version unknown; can't confirm {', '.join(gated)} is supported, refusing to "
+                                "replace your queue — retry without replace or after reconnect")
+        distribute: dict[int, dict[str, Any]] = {}
+        for i, s in enumerate(steps):
+            if s.type == "distribute":
+                try:
+                    distribute[i] = distribute_task(s.item, s.entity_name, s.entity_type, s.count, s.fill_to, s.x, s.y,
+                                                    s.radius, s.x1, s.y1, s.x2, s.y2)
+                except ValueError as e:
+                    raise ValueError(f"step {i + 1}: {e}") from e
         if any(s.clear for s in steps):
             await need_recipe_clear_mod()  # before replace drops the queue or any step runs
         if any(s.type == "set_recipe" and s.direction is not None for s in steps):
@@ -1786,6 +1978,8 @@ def register(app: MCPServer, game: Game) -> None:
         for i, s in enumerate(steps):
             d = s.model_dump(exclude_none=True)
             optional = bool(d.pop("optional", False))
+            if i in distribute:
+                d = distribute[i]
             d.pop("drop_to", None), d.pop("pickup_from", None)
             if s.type == "place" and (s.drop_to or s.pickup_from):
                 if s.x is None or s.y is None:
@@ -1794,7 +1988,7 @@ def register(app: MCPServer, game: Game) -> None:
             if i in craft_counts:
                 d["count"] = craft_counts[i]
             x, y = d.pop("x", None), d.pop("y", None)
-            if x is not None and y is not None:
+            if x is not None and y is not None and i not in distribute:
                 d["position" if s.type == "place" else ("at" if s.type == "wait_until" else "target")] = {"x": x, "y": y}
             r = await b.enqueue(d, replace=replace and i == 0, quiet=i < len(steps) - 1, chain=chain, optional=optional)
             if r.get("cancelled"):
