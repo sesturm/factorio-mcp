@@ -199,11 +199,17 @@ function M.tick(task)
   -- service or repairs from the driver's seat).
   local car = vehicle_fight.in_vehicle(c)
   if car then
-    local r = vehicle_fight.guard_tick(task, c, car, def)
+    local r, why = vehicle_fight.guard_tick(task, c, car, def)
     if r == "no_ammo" then
       say_once(def, "warned_vehicle_ammo", "the " .. car.name .. " is out of ammo — load more (service_vehicle)")
     else
       def.warned_vehicle_ammo = nil
+    end
+    if r == "held" then
+      -- enemies in range, but every shot would hit own entities: say so once
+      say_once(def, "warned_vehicle_held", why)
+    else
+      def.warned_vehicle_held = nil
     end
     if vehicle_fight.health_frac(car) < 0.3 then
       say_once(def, "warned_vehicle_hp", "the " .. car.name .. " is below 30% health — repair it (service_vehicle)")
