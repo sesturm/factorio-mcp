@@ -1928,7 +1928,11 @@ def register(app: MCPServer, game: Game) -> None:
           "target); retreats below flee_below of your health. In a car or tank (drive_to first): with the vehicle's "
           "guns and ammo — spawners and worms are shot from a stand-off point just inside the weapon's range, "
           "outside every known worm's range (+3 tiles) and reached on a line that stays outside them; a worm that "
-          "outranges the weapon is left and named; units are shot where they are; below flee_below of the VEHICLE's "
+          "outranges the weapon is left and named; units are shot where they are (idle ones out of range: it closes in); "
+          "never fires where a shot would hit our own entities (explosive blast radius at the target, or "
+          "anything in a cannon shell's path — auto falls back to the machine gun, else the target is left and "
+          "named); enemy buildings on the map but out of sight are approached and only shot once seen, and an area "
+          "beyond view is reported as out of sight, not cleared; below flee_below of the VEHICLE's "
           "health it drives back to where the fight began. Anchored to the radius.")
     async def fight(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=5, le=60)] = 20,
                     flee_below: Annotated[float | None, Field(ge=0.05, le=0.9, description="default 0.3 on foot, 0.35 in a vehicle")] = None,
