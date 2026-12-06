@@ -7,7 +7,9 @@ from typing import Any
 
 from .bridge import as_list
 
-DIR_NAMES = {0: "north", 2: "northeast", 4: "east", 6: "southeast", 8: "south", 10: "southwest", 12: "west", 14: "northwest"}
+DIR_NAMES = {0: "north", 1: "north-northeast", 2: "northeast", 3: "east-northeast", 4: "east", 5: "east-southeast",
+             6: "southeast", 7: "south-southeast", 8: "south", 9: "south-southwest", 10: "southwest",
+             11: "west-southwest", 12: "west", 13: "west-northwest", 14: "northwest", 15: "north-northwest"}
 
 
 def num(n: float | int) -> str:

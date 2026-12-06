@@ -150,3 +150,10 @@ def test_lone_wagon_inspect_says_it_is_not_coupled():
 def test_inspect_without_train_has_no_train_line():
     out = fmt_inspect(rolling_stock(train=None))
     assert "Train" not in out
+
+
+def test_rolling_stock_on_a_diagonal_heading_gets_a_compass_name():
+    # the facing comes from the orientation and may be any of the 16 headings
+    assert "facing east-northeast" in fmt_inspect(rolling_stock(direction=3))
+    assert "facing north-northwest" in fmt_inspect(rolling_stock(direction=15))
+    assert "facing northeast" in fmt_inspect(rolling_stock(direction=2))

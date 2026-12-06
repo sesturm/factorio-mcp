@@ -301,7 +301,8 @@ function M.scan_area(params)
   -- rails last: an inserter loading a wagon picks into the wagon, not the
   -- straight-rail under it
   local function thing_at(pos)
-    local t = placement.first_off_rails(surface.find_entities_filtered({ position = pos, limit = 8 }), standing)
+    local t = placement.first_off_rails(vision.filter_perceivable(
+      surface.find_entities_filtered({ position = pos, limit = 8 }), surface, c.force), standing)
     return t and t.name or "nothing"
   end
   for _, e in ipairs(entities) do
@@ -539,7 +540,9 @@ end
 -- ground, "unexplored" on fog of war
 local function what_at(surface, force, pos)
   if not vision.is_known(surface, force, pos) then return "unexplored" end
-  local t = placement.first_off_rails(surface.find_entities_filtered({ position = pos, limit = 8 }), standing)
+  -- only what the force may perceive: no foreign wagon out of sight
+  local t = placement.first_off_rails(vision.filter_perceivable(
+    surface.find_entities_filtered({ position = pos, limit = 8 }), surface, force), standing)
   if t then return t.name, t.type end
   return "nothing"
 end

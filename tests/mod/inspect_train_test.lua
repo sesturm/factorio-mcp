@@ -121,6 +121,36 @@ AT = { rail_b }
 lc = spatial.layout_context({ points = { { x = 39, y = -123 } } })
 check(lc.at[1] == "straight-rail", "layout_context still names a bare rail")
 
+-- only what the force may perceive: a foreign wagon out of sight on charted
+-- track is not named (the vision filter drops it, the rail remains)
+local vision = package.loaded["scripts.vision"]
+local foreign = boxed("cargo-wagon", "cargo-wagon", 38.4, -123, 2.4, 0.6, { force = { name = "enemy" }, hidden = true })
+vision.filter_perceivable = function(entities)
+  local out = {}
+  for _, e in ipairs(entities) do if not e.hidden then out[#out + 1] = e end end
+  return out
+end
+AT = { rail_b, foreign }
+lc = spatial.layout_context({ points = { { x = 39, y = -123 } } })
+check(lc.at[1] == "straight-rail", "layout_context does not name a wagon the force cannot see (got "
+  .. tostring(lc.at[1]) .. ")")
+vision.filter_perceivable = function(entities) return entities end
+
+-- ------------------------------------------------------------ deconstruct a wagon at a point
+-- the job is bound to the point: a car that leaves it before the
+-- character gets there is not chased
+local deconstruct = require("scripts.actions.deconstruct")
+local moving = boxed("cargo-wagon", "cargo-wagon", 38.4, -123, 2.4, 0.6, { unit_number = 104 })
+AT = { rail_b, moving }
+local task = { target = { x = 39, y = -123 } }
+deconstruct.start(task)
+check(task._d.queue[1] == moving, "deconstruct at a point on a wagon targets the wagon, not the rail")
+moving.position = { x = 80.4, y = -123 }
+moving.bounding_box = { left_top = { x = 78, y = -123.6 }, right_bottom = { x = 82.8, y = -122.4 } }
+local res = deconstruct.tick(task)
+check(type(res) == "table" and res.status == "failed" and tostring(res.detail):find("moved"),
+  "deconstruct stops when the picked car has left the point (got " .. tostring(res and res.detail) .. ")")
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)
