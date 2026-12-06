@@ -20,7 +20,7 @@ def test_publish_runs_the_verifier_from_the_workflow_commit():
     publish = job("publish-zip")
     assert "ref: ${{ github.sha }}" in publish
     assert "python3 -I verifier/scripts/release_asset.py verify-payload" in publish
-    assert "python3 -I verifier/scripts/release_asset.py delete-assets" in publish
+    assert "python3 -I verifier/scripts/release_asset.py prepare-upload" in publish
     assert "tagged/scripts" not in publish
 
 
@@ -43,3 +43,15 @@ def test_build_uses_the_workflow_checker_and_the_tag_tree():
     assert "checker/scripts/release_asset.py verify" in build
     assert "ref: refs/tags/${{ needs.plan-zip.outputs.tag }}" in build
     assert "GH_TOKEN" not in build
+
+
+def test_no_asset_ids_travel_between_jobs():
+    # The publisher re-reads the release; a plan made before the build cannot be stale.
+    assert "delete" not in job("plan-zip").split("outputs:")[1].split("steps:")[0]
+    assert "outputs.delete" not in WORKFLOW
+
+
+def test_release_runs_never_overlap():
+    top = WORKFLOW.split("\njobs:\n")[0]
+    assert "group: release-${{ github.repository }}" in top
+    assert "cancel-in-progress: false" in top

@@ -192,7 +192,8 @@ def test_plan_replaces_a_starter_asset(monkeypatch, tmp_path, fake_api):
     answers["/repos/owner/repo/releases/tags/v0.4.0"] = (200, {"assets": [asset(state="starter", size=0, id=42)]})
     rc, outputs = run_plan(monkeypatch, tmp_path, api)
     assert rc == 0
-    assert outputs == {"upload": "true", "tag": "v0.4.0", "version": "0.4.0", "asset": ASSET, "delete": "42"}
+    # The plan only says that there is work; asset ids are re-read by the publisher.
+    assert outputs == {"upload": "true", "tag": "v0.4.0", "version": "0.4.0", "asset": ASSET}
 
 
 def test_plan_repairs_an_explicit_older_release(monkeypatch, tmp_path, fake_api):
@@ -291,46 +292,89 @@ def test_payload_cli(tmp_path):
     assert ra.main(["verify-payload", str(bad), str(root), "0.4.0"]) == 1
 
 
-# --- replay-safe cleanup -----------------------------------------------------
+# --- just-in-time publish decision -------------------------------------------
+
+RELEASE = "/repos/owner/repo/releases/tags/v0.4.0"
 
 
-def run_delete(monkeypatch, api, ids):
+def run_prepare(monkeypatch, tmp_path, api, tag="v0.4.0", asset_name=ASSET):
+    out = tmp_path / "prep.txt"
+    out.write_text("")
     monkeypatch.setenv("GITHUB_API_URL", api)
     monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
     monkeypatch.setenv("GH_TOKEN", "read-token")
-    return ra.main(["delete-assets", *ids])
+    monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+    rc = ra.main(["prepare-upload", tag, asset_name])
+    outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    return rc, outputs
 
 
-def test_delete_removes_each_asset(monkeypatch, fake_api):
+def deletes(answers):
+    return [path for method, path in answers.get("log", []) if method == "DELETE"]
+
+
+def test_prepare_deletes_an_incomplete_asset_it_reads_now(monkeypatch, tmp_path, fake_api):
     api, answers = fake_api
+    answers[RELEASE] = (200, {"assets": [asset(state="starter", size=0, id=42), asset(name="x.zip", id=1)]})
     answers[("DELETE", "/repos/owner/repo/releases/assets/42")] = (204, None)
-    answers[("DELETE", "/repos/owner/repo/releases/assets/43")] = (204, None)
-    assert run_delete(monkeypatch, api, ["42", "43"]) == 0
-    assert answers["log"] == [("DELETE", "/repos/owner/repo/releases/assets/42"),
-                              ("DELETE", "/repos/owner/repo/releases/assets/43")]
+    rc, outputs = run_prepare(monkeypatch, tmp_path, api)
+    assert rc == 0 and outputs == {"upload": "true"}
+    assert deletes(answers) == ["/repos/owner/repo/releases/assets/42"]
 
 
-def test_delete_of_an_asset_that_is_already_gone_succeeds(monkeypatch, fake_api):
-    # "Re-run failed jobs" reuses the old plan; the asset may have been deleted by the first try.
-    api, _ = fake_api  # no answer configured: 404
-    assert run_delete(monkeypatch, api, ["42"]) == 0
-
-
-def test_delete_fails_on_other_errors(monkeypatch, fake_api):
+def test_prepare_keeps_a_zip_that_completed_during_the_build(monkeypatch, tmp_path, fake_api):
+    # The plan saw no complete zip; by publishing time another upload finished it.
     api, answers = fake_api
+    answers[RELEASE] = (200, {"assets": [asset(id=42)]})
+    rc, outputs = run_prepare(monkeypatch, tmp_path, api)
+    assert rc == 0 and outputs == {"upload": "false"}
+    assert deletes(answers) == []
+
+
+def test_prepare_uploads_when_nothing_is_attached(monkeypatch, tmp_path, fake_api):
+    api, answers = fake_api
+    answers[RELEASE] = (200, {"assets": []})
+    rc, outputs = run_prepare(monkeypatch, tmp_path, api)
+    assert rc == 0 and outputs == {"upload": "true"}
+    assert deletes(answers) == []
+
+
+def test_prepare_treats_an_asset_already_gone_as_deleted(monkeypatch, tmp_path, fake_api):
+    api, answers = fake_api
+    answers[RELEASE] = (200, {"assets": [asset(state="starter", size=0, id=42)]})
+    # no DELETE answer configured: 404
+    rc, outputs = run_prepare(monkeypatch, tmp_path, api)
+    assert rc == 0 and outputs == {"upload": "true"}
+
+
+def test_prepare_fails_on_other_delete_errors(monkeypatch, tmp_path, fake_api):
+    api, answers = fake_api
+    answers[RELEASE] = (200, {"assets": [asset(state="starter", size=0, id=42)]})
     answers[("DELETE", "/repos/owner/repo/releases/assets/42")] = (403, {"message": "Forbidden"})
-    assert run_delete(monkeypatch, api, ["42"]) == 1
+    rc, outputs = run_prepare(monkeypatch, tmp_path, api)
+    assert rc == 1 and outputs == {}
 
 
-def test_delete_rejects_malformed_ids(monkeypatch, fake_api):
+def test_prepare_fails_when_the_release_is_gone(monkeypatch, tmp_path, fake_api):
+    api, _ = fake_api
+    rc, outputs = run_prepare(monkeypatch, tmp_path, api)
+    assert rc == 1 and outputs == {}
+
+
+@pytest.mark.parametrize("tag, name", [("v0.4", ASSET), ("v0.4.0", "evil.zip"), ("v0.4.0", "factorio-mcp_0.3.9.zip")])
+def test_prepare_rejects_malformed_arguments(monkeypatch, tmp_path, fake_api, tag, name):
     api, answers = fake_api
-    assert run_delete(monkeypatch, api, ["4x"]) == 1
-    assert "log" not in answers
+    rc, _ = run_prepare(monkeypatch, tmp_path, api, tag=tag, asset_name=name)
+    assert rc == 1 and "log" not in answers
 
 
-def test_delete_without_ids_does_nothing(monkeypatch, fake_api):
+def test_delete_assets_rejects_malformed_ids(monkeypatch, fake_api):
     api, answers = fake_api
-    assert run_delete(monkeypatch, api, []) == 0
+    monkeypatch.setenv("GITHUB_API_URL", api)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setenv("GH_TOKEN", "read-token")
+    with pytest.raises(ra.PlanError):
+        ra.delete_assets(["4x"])
     assert "log" not in answers
 
 

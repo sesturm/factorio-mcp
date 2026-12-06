@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Decisions for the mod zip on GitHub releases (.github/workflows/release.yml).
 
-    release_asset.py plan MANIFEST     which release, and does its zip need (re)uploading?
+    release_asset.py plan MANIFEST     which release, and is there work for its zip?
     release_asset.py verify ZIP VERSION    is ZIP factorio-mcp_VERSION.zip with that manifest?
     release_asset.py verify-payload ZIP MOD_DIR VERSION
                                            does ZIP hold exactly MOD_DIR's files, byte for byte,
                                            under factorio-mcp_VERSION/?
-    release_asset.py delete-assets [ID ...]    delete release assets (GH_TOKEN needs
-                                           contents: write); one already gone (404) is fine
+    release_asset.py prepare-upload TAG ASSET
+                                           right before the upload: re-read the release,
+                                           delete incomplete ASSETs, upload only if no
+                                           complete one exists (GH_TOKEN needs contents: write)
 
 `plan` reads INPUT_TAG (optional, "vX.Y.Z" from a manual run; empty = the version in
 MANIFEST), looks the release up with GH_TOKEN (read access is enough) and writes the
-step outputs upload, tag, version, asset and delete (ids of broken same-named assets)
-to GITHUB_OUTPUT. A same-named asset counts as present only when GitHub reports it
-complete (state "uploaded") and non-empty; anything else is deleted and uploaded again.
+step outputs upload, tag, version and asset to GITHUB_OUTPUT, so that the build can be
+skipped when there is nothing to do. It passes no asset ids on: `prepare-upload` reads
+the assets again at publishing time and writes upload=true|false. A same-named asset
+counts as present only when GitHub reports it complete (state "uploaded") and non-empty;
+anything else is deleted (an asset already gone, HTTP 404, counts as deleted).
 
 Standard library only. Exit code 1 with a message on any doubt.
 """
@@ -183,15 +187,26 @@ def _plan(manifest: str) -> None:
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         out.write(f"upload={'true' if plan.upload else 'false'}\n")
         out.write(f"tag={tag}\nversion={version}\nasset={asset}\n")
-        out.write(f"delete={' '.join(str(i) for i in plan.delete)}\n")
+
+
+def _prepare_upload(tag: str, asset: str) -> None:
+    """Just in time, with the write token: decide on the assets as they are now."""
+    _, version, expected, _ = target(tag, "")
+    if asset != expected:
+        raise PlanError(f"asset {asset!r} does not belong to {tag} (expected {expected})")
+    plan = decide(_get_release(tag), asset, explicit=True)
+    delete_assets([str(i) for i in plan.delete])
+    print(f"Release {tag}: {plan.reason}.")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"upload={'true' if plan.upload else 'false'}\n")
 
 
 def main(argv: list[str]) -> int:
     try:
         if len(argv) == 2 and argv[0] == "plan":
             _plan(argv[1])
-        elif argv and argv[0] == "delete-assets":
-            delete_assets(argv[1:])
+        elif len(argv) == 3 and argv[0] == "prepare-upload":
+            _prepare_upload(argv[1], argv[2])
         elif len(argv) == 4 and argv[0] == "verify-payload":
             verify_payload(argv[1], argv[2], argv[3])
             print(f"{argv[1]}: exactly the files of {argv[2]}, byte for byte")

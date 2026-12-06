@@ -83,8 +83,10 @@ three jobs take over (logic in `scripts/release_asset.py`, tested in `tests/test
      nothing to do; in a repair run this is an error;
    - the release has `factorio-mcp_<version>.zip` with state `uploaded` and a size above 0:
      nothing to do;
-   - otherwise the zip is built; same-named assets that are incomplete (for example state
-     `starter`, left by a failed upload) are marked for deletion. Any other API answer fails the job.
+   - otherwise (no zip, or only an incomplete one, for example state `starter` left by a failed
+     upload) the zip is built. Any other API answer fails the job.
+
+   The plan only decides whether there is work at all; it passes no asset ids to later jobs.
 2. `build-zip` (read-only, no token in any step) checks out the tag and builds with that tag's own
    `factorio-mcp package-mod` (which names the zip after the tag's manifest). It checks the zip
    name and the manifest inside the zip with `scripts/release_asset.py` from the workflow's own
@@ -95,17 +97,21 @@ three jobs take over (logic in `scripts/release_asset.py`, tested in `tests/test
    mod directory at the release tag into `tagged/`, as data. `release_asset.py verify-payload` then
    requires the zip to hold exactly the files of that tagged mod directory under
    `factorio-mcp_<version>/`, byte for byte (no extra entry, no missing file, no changed byte).
-   Only then it deletes the incomplete assets (`release_asset.py delete-assets`) and uploads. It
-   never overwrites a complete asset. The App token stays in the yeet job. The checker is
-   standard library only.
+   Only then, just in time, `release_asset.py prepare-upload` reads the release's assets again:
+   a same-named asset that is not complete (state other than `uploaded`, or size 0) is deleted
+   (one already gone, HTTP 404, counts as deleted; any other error fails the job), and if a
+   complete zip exists by now (for example uploaded during the build) it is kept and nothing is
+   uploaded. Otherwise the zip is uploaded. A complete asset is never deleted or overwritten. The
+   App token stays in the yeet job. The checker is standard library only.
 
 Because the build uses the tag's own `package-mod` and both checks use the workflow's script,
 releases tagged before this workflow (for example `v0.3.8`) can be repaired too.
 
-**Re-runs.** "Re-run all jobs" plans again from the current state of the release. "Re-run failed
-jobs" reuses the old plan, including the list of incomplete assets to delete; that is safe because
-deleting an asset that is already gone (HTTP 404) counts as done. Any other delete error fails the
-job before the upload.
+**Re-runs and overlap.** Any re-run ("Re-run all jobs" or "Re-run failed jobs") is safe: the
+publisher decides on the assets as they are at that moment, not on the plan. The workflow allows
+one release run at a time in the repository (`concurrency: release-<repository>`, no
+cancelling of a running release), so two runs never delete or upload the same asset at once; of
+several waiting runs GitHub keeps only the newest.
 
 The zip jobs run even when the yeet job failed (only a cancelled run skips them). Every push to
 `main` therefore repairs the release of the **current manifest version**. Once `main` has moved on

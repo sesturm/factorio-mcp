@@ -21,8 +21,11 @@ on:
 permissions:
   contents: read
 
+# One release run at a time in the whole repository (any ref, push or manual), so two
+# runs never delete or upload the same asset at once. A running release is never cancelled;
+# of several waiting runs GitHub keeps only the newest, which works from the current state.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -75,7 +78,6 @@ jobs:
       tag: ${{ steps.plan.outputs.tag }}
       version: ${{ steps.plan.outputs.version }}
       asset: ${{ steps.plan.outputs.asset }}
-      delete: ${{ steps.plan.outputs.delete }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -195,16 +197,21 @@ jobs:
           fi
           python3 -I verifier/scripts/release_asset.py verify-payload "dist/${ASSET}" tagged/mod/factorio-mcp "$VERSION"
 
-      # Deleting an asset that is already gone counts as done, so "Re-run failed jobs",
-      # which reuses the old plan, is safe.
-      - name: Replace incomplete assets and upload
+      # Just in time: re-read the release now, delete same-named assets that are not
+      # complete, and upload only if no complete zip exists by now (one that appeared during
+      # the build is kept). Nothing from the plan is reused, so any re-run is safe.
+      - name: Replace incomplete assets
+        id: prepare
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan-zip.outputs.tag }}
           ASSET: ${{ needs.plan-zip.outputs.asset }}
-          DELETE: ${{ needs.plan-zip.outputs.delete }}
-        run: |
-          set -euo pipefail
-          # shellcheck disable=SC2086 # DELETE is a space-separated id list
-          python3 -I verifier/scripts/release_asset.py delete-assets $DELETE
-          gh release upload "$TAG" "dist/${ASSET}" --repo "$GITHUB_REPOSITORY"
+        run: python3 -I verifier/scripts/release_asset.py prepare-upload "$TAG" "$ASSET"
+
+      - name: Upload the mod zip
+        if: steps.prepare.outputs.upload == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan-zip.outputs.tag }}
+          ASSET: ${{ needs.plan-zip.outputs.asset }}
+        run: gh release upload "$TAG" "dist/${ASSET}" --repo "$GITHUB_REPOSITORY"
