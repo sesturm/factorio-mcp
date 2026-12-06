@@ -176,6 +176,8 @@ Any player can type these in chat. They're a viewing aid for people; agents neve
 
 ## Tests
 
+CI (GitHub Actions, `.github/workflows/ci.yml`) runs on every push to `main` and every pull request: pytest on Python 3.11–3.14 with a lockfile check, the offline mod tests, the calculator tests, and packages the mod zip as a build artifact.
+
 ```bash
 for t in tests/mod/*.lua; do lua $t; done        # mod unit tests (stubbed game API)
 uv run --with lupa python scripts/run_mod_tests.py   # the same, without a system lua binary
