@@ -1262,10 +1262,11 @@ def register(app: MCPServer, game: Game) -> None:
     async def follow_player(player: str | None = None, distance: Annotated[float, Field(ge=1, le=10)] = 3) -> str:
         return await run_job({"type": "follow_player", "player": player, "distance": distance}, 0, True)
 
-    @tool("Mine by hand (vanilla mining time and reach): either the minable thing at x,y, or `count` mining operations "
+    @tool("Mine by hand (vanilla mining time and reach): either the thing at x,y, or `count` mining operations "
           'of a resource name ("iron-ore", "coal", "stone", "tree", "rock", ...) found on explored ground within 200 tiles. '
           "One operation = 1 ore from a patch, or one whole tree/rock: count=2 with \"rock\" mines two rocks "
-          "(a big rock gives about 20–25 stone).")
+          "(a big rock gives about 20–25 stone). At x,y one of your buildings covering the point wins (it is taken "
+          "down into your inventory like deconstruct, power guard included); otherwise the ore, tree or rock there.")
     async def mine(x: float | None = None, y: float | None = None, resource: str | None = None,
                    count: Annotated[int | None, Field(ge=1, le=200)] = None,
                    wait_s: WaitS = None, replace: Replace = False) -> str:

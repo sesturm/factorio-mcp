@@ -1,5 +1,8 @@
 -- mine: two forms (see docs/PROTOCOL.md).
---   {target={x,y}}            one mining op on the nearest minable within 2 tiles
+--   {target={x,y}}            one of our buildings covering the point is taken
+--                             down like deconstruct does (same pick, hand-mining
+--                             time, power guard); otherwise one mining op on the
+--                             ore, tree or rock at or nearest the point (2 tiles)
 --   {resource=name, count=n}  composite: auto-find within 80 tiles (explored chunks only), walk, mine,
 --                             hop to the next entity when one is exhausted
 -- The engine mines (selected entity + mining_state, like a player), so the
@@ -7,6 +10,7 @@
 -- Success is measured by inventory delta.
 local companion = require("scripts.companion")
 local approach = require("scripts.actions.approach")
+local deconstruct = require("scripts.actions.deconstruct")
 local vision = require("scripts.vision")
 local stats = require("scripts.stats")
 
@@ -157,42 +161,41 @@ local function start_single(task, c)
   end
 
   vision.require_known(c.surface, c.force, target, "what is there")
+  -- A point inside one of our buildings means that building, as for a player
+  -- (and for deconstruct): the nearest-minable pick took the rock beside an
+  -- assembler, or failed naming the belt next to it (#27). deconstruct picks
+  -- the building itself, so both tools agree on what a point means.
+  local ours = c.surface.find_entities_filtered({ position = target, radius = TARGET_SEARCH_RADIUS, force = c.force })
+  local building, _, covered = approach.pick_entity(ours, target, function(e) return deconstruct.is_demolishable(e, c) end)
+  if building and covered then
+    task._mode = "building"
+    local ok, err = pcall(deconstruct.start, task)
+    if not ok then
+      -- the power guard's way out is deconstruct's, mine has no such flag
+      error((tostring(err):gsub("pass allow_power_cut=true", "use deconstruct with allow_power_cut=true")), 0)
+    end
+    local e = task._d.queue[1]
+    task._building = { name = e.name, x = e.position.x, y = e.position.y }
+    return
+  end
+
   local candidates = c.surface.find_entities_filtered({
     position = target,
     radius = TARGET_SEARCH_RADIUS,
     type = MINABLE_TYPES,
   })
-  local best, best_d
-  for _, e in ipairs(candidates) do
-    if e.valid and e.prototype.mineable_properties.minable then
-      local d = dist_sq(e.position, target)
-      if not best or d < best_d then
-        best, best_d = e, d
-      end
-    end
-  end
+  -- the ore tile, tree or rock covering the point, else the nearest one
+  local best = approach.pick_entity(candidates, target, function(e)
+    return e.prototype.mineable_properties.minable
+  end)
   if not best then
-    -- name the building AT the point (one covering it), else the nearest one —
-    -- not just the first the engine lists (that named a neighbouring belt)
-    local building = nil
-    for _, e in ipairs(c.surface.find_entities_filtered({ position = target, force = c.force })) do
-      if e.valid and e ~= c and e.type ~= "character" then building = e; break end
-    end
-    if not building then
-      local bd
-      for _, e in ipairs(c.surface.find_entities_filtered({ position = target, radius = TARGET_SEARCH_RADIUS, force = c.force })) do
-        if e.valid and e ~= c and e.type ~= "character" then
-          local d = dist_sq(e.position, target)
-          if not building or d < bd then building, bd = e, d end
-        end
-      end
-    end
-    if building and building.valid and building ~= c then
-      error(string.format("the %s at (%.1f, %.1f) is a building — use deconstruct to take it down",
-        building.name, building.position.x, building.position.y))
+    if building then
+      error(string.format("nothing minable at (%.1f, %.1f) — the nearest building is the %s at (%.1f, %.1f); "
+        .. "pass a point inside it to take it down", target.x, target.y, building.name,
+        building.position.x, building.position.y))
     end
     error(string.format(
-      "nothing minable within %.0f tiles of (%.1f, %.1f) — I can only mine ore, trees and rocks",
+      "nothing minable within %.0f tiles of (%.1f, %.1f) — I can only mine ore, trees, rocks and our own buildings",
       TARGET_SEARCH_RADIUS, target.x, target.y))
   end
 
@@ -386,7 +389,7 @@ function M.start(task)
   local c = companion.require_companion()
   if type(task.target) == "table" then
     task._mode = "single"
-    start_single(task, c)
+    start_single(task, c) -- may switch to "building"
   elseif type(task.resource) == "string" then
     task._mode = "composite"
     start_composite(task, c)
@@ -402,6 +405,18 @@ function M.tick(task)
   end
   if task._mode == "composite" then
     return tick_composite(task, c)
+  end
+  if task._mode == "building" then
+    local r = deconstruct.tick(task)
+    if r and r.status == "failed" then
+      -- the power guard's way out is deconstruct's, mine has no such flag
+      r.detail = (r.detail:gsub("pass allow_power_cut=true", "use deconstruct with allow_power_cut=true"))
+    elseif r and r.status == "done" then
+      local b = task._building
+      r.detail = string.format("mined the %s at (%.1f, %.1f) — a building, so it went into my inventory (+%d items)",
+        b.name, b.x, b.y, task._d.items)
+    end
+    return r
   end
   return tick_single(task, c)
 end
