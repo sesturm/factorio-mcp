@@ -44,6 +44,7 @@ local RANGE_MARGIN = 2    -- stand-off distance = weapon range - this
 local ARRIVE = 1.5        -- stand-off point reached (must stay < RANGE_MARGIN)
 local KITE_ARRIVE = 3
 local SCAN_TICKS = 30
+local UNIT_WAIT_TICKS = 600 -- a unit we can neither reach nor shoot is waited for this long, then left
 local DEFAULT_FLEE_BELOW = 0.5
 local KITE_RADIUS = 14    -- units closer than this: back off while shooting
 local KITE_STEP = 20
@@ -641,6 +642,8 @@ local function pick(task, c, car, f, guns)
   f.hz = nil
   local pos = car.position
   -- 1) units a loaded gun can safely hit from here: shoot where they are
+  -- (the same range limit as the shot itself, so no unit falls between
+  -- "in range" here and "out of range" there)
   local units = {}
   for _, e in ipairs(enemies) do
     if e.type == "unit" and not f.skipped[key_of(e)] then units[#units + 1] = e end
@@ -650,8 +653,11 @@ local function pick(task, c, car, f, guns)
   local unsafe = {} -- in range, but the shot from here is not safe: why
   for _, e in ipairs(units) do
     local g, hz = nil, nil
-    if ug then g, hz = safe_gun(c, car, guns, f.want, e, ug.name, f, 1) end
-    if g and g.index == ug.index then return e, nil, g end
+    if ug then g, hz = safe_gun(c, car, guns, f.want, e, ug.name, f, 0) end
+    if g and g.index == ug.index then
+      if f.waits then f.waits[key_of(e)] = nil end -- came into range: a later wait starts afresh
+      return e, nil, g
+    end
     if hz then unsafe[key_of(e)] = hz end
   end
   -- 2) buildings, nearest first, from a safe stand-off point
@@ -690,8 +696,20 @@ local function pick(task, c, car, f, guns)
   -- named: own entities in every line of fire, the points on unexplored
   -- ground out of reach, or an unsafe shot from here with no worm-safe
   -- point elsewhere (holding fire for good would block the job queue).
-  -- Else (out of range, worms all around) wait for them where we are.
+  -- Else (out of range with worms all around, or no loaded gun for them)
+  -- wait for them where we are, at most UNIT_WAIT_TICKS each, then leave
+  -- them named: never a target without a goal and without an end.
   local waiting = nil
+  f.waits = f.waits or {}
+  local function wait_for(e)
+    local k = key_of(e)
+    f.waits[k] = f.waits[k] or game.tick
+    if game.tick - f.waits[k] >= UNIT_WAIT_TICKS then
+      skip(f, e, "waited")
+    else
+      waiting = waiting or e
+    end
+  end
   for _, e in ipairs(units) do
     if ug then
       local p, why, note = plan_unit(c, car, f, ug, e, worms)
@@ -702,10 +720,10 @@ local function pick(task, c, car, f, guns)
       elseif hz then
         skip(f, e, "own", hz)
       else
-        waiting = waiting or e
+        wait_for(e)
       end
     else
-      waiting = waiting or e
+      wait_for(e)
     end
   end
   return waiting, nil
@@ -718,10 +736,11 @@ local SKIP_TEXT = {
   unreachable = "no way to their stand-off point",
   unexplored = "stand-off point on unexplored ground out of reach — explore toward it first",
   range = "not in range from the stand-off point",
+  waited = "out of range, no worm-safe way closer or no loaded gun for them — waited 10 s",
 }
 
 local function skipped_text(f)
-  local groups, order = {}, { "own", "worms", "sight", "unexplored", "unreachable", "range" }
+  local groups, order = {}, { "own", "worms", "sight", "unexplored", "unreachable", "range", "waited" }
   for _, s in pairs(f.skipped) do
     local w = SKIP_TEXT[s.why] and s.why or "worms"
     groups[w] = groups[w] or { n = 0, parts = {} }

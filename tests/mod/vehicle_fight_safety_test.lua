@@ -625,6 +625,41 @@ do -- defend_area: a stale cached hold does not decide the scan
   check(r == nil and def.vtarget == w and aimed_at(w.position), "defend: scans on fresh verdicts, not a stale hold")
 end
 
+do -- a unit in the outer band (range - 1 .. range), the shot unsafe, no worm-safe point: left and named, no endless wait
+  clear_world()
+  cannon_tank(2200, 0)
+  local u = enemy("small-biter", "unit", 2229.5, 0)
+  own("gun-turret", 2230.5, 2, 2, 2)
+  enemy("behemoth-worm-turret", "turret", 2229.5, -1, 45)
+  local task = { radius = 20, target = { x = 2229.5, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 14000
+  fight.start(task)
+  local r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "small-biter") and has(r.detail, "gun-turret"),
+    "units: outer range band, unsafe shot -> left and named ('" .. tostring(r and r.detail) .. "')")
+  u.valid = false
+end
+
+do -- a unit out of range with worms all around: waited for a bounded time, then left and named
+  clear_world()
+  cannon_tank(2309, 0) -- 31 tiles: in view, out of cannon range
+  local u = enemy("small-biter", "unit", 2340, 0)
+  enemy("behemoth-worm-turret", "turret", 2340, -1, 45)
+  local task = { radius = 20, target = { x = 2340, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 15000
+  fight.start(task)
+  local r = fight.tick(task)
+  check(r == nil and task._vfight.target == u and not task._vfight.goal, "units: out of range, worms all around -> waits")
+  game.tick = 15000 + 300
+  r = fight.tick(task)
+  check(r == nil, "units: still waiting after 5 s")
+  game.tick = 15000 + 630
+  r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "small-biter") and has(r.detail, "waited"),
+    "units: the wait ends with a report ('" .. tostring(r and r.detail) .. "')")
+  u.valid = false
+end
+
 do -- defend_area, parked, cannon only: skip the enemy beside an own turret, shoot the clear one
   clear_world()
   local tank = cannon_tank(1400, 0)
