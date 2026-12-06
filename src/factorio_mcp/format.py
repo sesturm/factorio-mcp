@@ -3,6 +3,7 @@ TypeScript formatters). Compact, token-friendly, no advice."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .bridge import as_list
@@ -469,3 +470,87 @@ def tech_tree(r: dict[str, Any]) -> str:
             tags.append(f"{num(t['unit_time_s'])}s/unit at one lab (speed 1)")
         lines.append("  " + t["name"] + f" ({t.get('label')})" + (": " + "; ".join(tags) if tags else ""))
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ alerts
+# The mod attaches an ALERTS digest to every scoped response whose warning
+# counts moved since the character's previous response. A long wait polls the
+# game many times, so one tool call could collect dozens of digests — in a busy
+# base the reply outgrew the client's token limit. summarize_alerts folds them
+# into one line: the final counts and the net change since the call started.
+
+_ALERT_ITEM = re.compile(r"^(?P<cat>[a-z][a-z0-9-]*) (?P<n>\d+) \((?P<d>[+-]\d+)(?: since your last call)?\)$")
+_ALERT_MORE = re.compile(r"^\+(?P<k>\d+) more$")
+_ALERT_TRAILER = re.compile(r"^(?P<cat>[a-z][a-z0-9-]*) (?P<n>\d+)$")
+ALERT_MAX_ITEMS = 5
+
+
+def summarize_alerts(lines: list[str]) -> list[str]:
+    """One ALERTS line for the digests one tool call collected. A single
+    digest passes through unchanged; several become 'final count (net change)'
+    per category, largest movers first. A digest in an unknown format makes it
+    fall back to the last line rather than guess.
+
+    Digests are not a complete history: the mod advances every category's
+    baseline on each response but only itemizes changes at or above a
+    threshold, and cuts the list after a few items ('+N more'). So the net is
+    taken from boundary counts — final count minus the count before the
+    category's first reported change — not from summing the reported deltas.
+    Where the reported deltas don't add up to that (a change was hidden), the
+    net is marked '≈'. Counts are the last reported ones: a change below the
+    threshold before the first or after the last digest leaves no trace, so a
+    net of zero is never presented as an exact return to the start."""
+    if len(lines) <= 1:
+        return list(lines)
+    start: dict[str, int] = {}
+    deltas: dict[str, int] = {}
+    final: dict[str, int] = {}
+    order: list[str] = []
+    trailer: str | None = None
+    cut = False
+    for line in lines:
+        if not line.startswith("ALERTS: "):
+            return [lines[-1]]
+        trailer_here = None
+        for part in line[len("ALERTS: "):].split(", "):
+            m = _ALERT_ITEM.match(part)
+            if m:
+                cat, n, d = m["cat"], int(m["n"]), int(m["d"])
+                if cat not in start:
+                    order.append(cat)
+                    start[cat] = n - d
+                deltas[cat] = deltas.get(cat, 0) + d
+                final[cat] = n
+                continue
+            if _ALERT_MORE.match(part):
+                cut = True
+                continue
+            if _ALERT_TRAILER.match(part):
+                trailer_here = part
+                continue
+            return [lines[-1]]
+        trailer = trailer_here  # the back-pressure count as of the latest digest
+    net = {c: final[c] - start[c] for c in order}
+    approx = {c for c in order if deltas[c] != net[c]}
+    moved = sorted((c for c in order if net[c] != 0), key=lambda c: (-abs(net[c]), c))
+    parts = []
+    for i, cat in enumerate(moved):
+        if i == ALERT_MAX_ITEMS:
+            parts.append(f"+{len(moved) - ALERT_MAX_ITEMS} more")
+            break
+        mark = "≈" if cat in approx else ""
+        parts.append(f"{cat} {final[cat]} ({mark}{net[cat]:+d})")
+    if not parts:
+        # Never claim an exact return: a change below the report threshold
+        # before the first or after the last digest leaves no trace here, and
+        # only the counts are compared, not the deltas.
+        parts.append("each reported warning's last count matches its count before its first report"
+                     + (" (some intermediate changes were not itemized)" if approx else "")
+                     + "; changes below the report threshold are not shown")
+    if cut:
+        parts.append("some reports were cut ('+N more'); other warnings may have changed")
+    if approx and moved:
+        parts.append("≈ = some intermediate changes were not itemized")
+    if trailer:
+        parts.append(trailer)
+    return [f"ALERTS ({len(lines)} reports during this call; last reported count and net change over the reported window): " + ", ".join(parts)]
