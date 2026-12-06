@@ -708,6 +708,16 @@ def pending_report(r: dict[str, Any]) -> str:
         if done:
             parts.append(f"{n.get('tool')} request carried out by the game ({', '.join(done)}); check the result "
                          "before repeating")
+        for x in as_list(n.get("partial")):
+            if isinstance(x, dict):
+                trees = int(x.get("trees") or 0)
+                ex = [str(e) for e in as_list(x.get("examples"))]
+                parts.append(
+                    f"{n.get('tool')} request partially carried out by the game: {x.get('method')} "
+                    f"{x.get('what') or 'did'} {int(x.get('count') or 0)}"
+                    + (f" (and marked {trees} tree(s))" if trees else "")
+                    + f", {int(x.get('missed') or 0)} left out"
+                    + (f" (e.g. {'; '.join(ex)})" if ex else "") + "; check before repeating")
         for x in as_list(n.get("refused")):
             if isinstance(x, dict):
                 parts.append(f"the game refused {x.get('method')}: {x.get('reason')}")

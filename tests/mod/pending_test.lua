@@ -310,6 +310,57 @@ do -- results that say the game refused or did nothing are recorded as such
   take("agent", {})
 end
 
+do -- a re-sent enqueue (same request_id, answered as duplicate) counts once, also past MAX_JOBS
+  for i = 1, 51 do
+    call("enqueue", { task = { type = "walk_to", hold = true }, request_id = "cap" .. i,
+      pending = { id = "cap", tool = "run_plan" } })
+  end
+  local n = note("cap")
+  check(#n.jobs == pending.MAX_JOBS and n.jobs_total == 51, "51 jobs: 50 numbers kept, 51 counted")
+  call("enqueue", { task = { type = "walk_to", hold = true }, request_id = "cap51",
+    pending = { id = "cap", tool = "run_plan" } })
+  check(n.jobs_total == 51, "the duplicate reply of job 51 is not counted again")
+  call("enqueue", { task = { type = "walk_to", hold = true }, request_id = "cap2",
+    pending = { id = "cap", tool = "run_plan" } })
+  check(n.jobs_total == 51 and #n.jobs == 50, "nor one of the first 50")
+  call("cancel", { pending = { id = "cap-clean", tool = "job_cancel" } })
+  take("agent", {})
+end
+
+do -- ghost placements: marked trees are an effect, blocked/failed parts make it partial
+  rpc.register("place_blueprint_ghosts", function(p)
+    return { placed = p.placed, already = 0, blocked = p.blocked or {}, trees_marked = p.trees or 0 }
+  end)
+  rpc.register("route_rail", function(p) return { placed = p.placed, failed = p.failed or {}, trees_marked = 0 } end)
+  rpc.register("order_deconstruction", function(p)
+    return { marked = p.marked, refused = p.refused or {}, missed = {}, kept = {}, unexplored = p.unexplored or 0 }
+  end)
+  call("place_blueprint_ghosts", { placed = 0, trees = 2, pending = { id = "gt", tool = "build_blueprint" } })
+  check(#note("gt").nothing == 0 and note("gt").done[1] == "place_blueprint_ghosts",
+    "0 placed but 2 trees marked = carried out (not 'nothing')")
+  local blocked = {}
+  for i = 1, 8 do blocked[i] = "belt at (" .. i .. ", 0)" end
+  call("place_blueprint_ghosts", { placed = 3, blocked = blocked, pending = { id = "gp", tool = "build_blueprint" } })
+  local p = note("gp").partial and note("gp").partial[1]
+  check(p and p.method == "place_blueprint_ghosts" and p.count == 3 and p.missed == 8 and #p.examples == 5
+    and p.examples[1] == "belt at (1, 0)", "3 placed, 8 blocked = partial with the count and 5 examples")
+  check(#note("gp").done == 0 and #note("gp").nothing == 0, "a partial result is neither done nor nothing")
+  call("place_blueprint_ghosts", { placed = 0, blocked = { "x" }, pending = { id = "gb", tool = "build_blueprint" } })
+  check(note("gb").nothing[1] == "place_blueprint_ghosts", "everything blocked = nothing")
+  call("route_rail", { placed = 4, failed = { "rail at (1, 1)" }, pending = { id = "rf", tool = "route_rail" } })
+  local q = note("rf").partial and note("rf").partial[1]
+  check(q and q.count == 4 and q.missed == 1 and q.examples[1] == "rail at (1, 1)", "route_rail failed = partial")
+  call("order_deconstruction", { marked = 2, refused = { "chest at (1, 1)" }, unexplored = 3,
+    pending = { id = "op", tool = "deconstruct" } })
+  local o = note("op").partial and note("op").partial[1]
+  check(o and o.count == 2 and o.missed == 4 and o.what == "marked", "marked 2, 1 refused + 3 unexplored = partial")
+  local r = pending.take("agent", {}, tasks.state)
+  local seen = false
+  for _, n in ipairs(r.notes) do if n.id == "gp" then seen = n.partial ~= nil and #n.partial == 1 end end
+  check(seen, "the report carries partial")
+  take("agent", {})
+end
+
 do -- a malformed note payload is ignored, the action still runs
   local r = call("say", { pending = { tool = "say" } })
   check(r:find('"said":true', 1, true) and #notes() == 0, "a note without id is ignored; the action runs")

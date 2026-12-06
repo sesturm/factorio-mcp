@@ -3,12 +3,13 @@
 -- rpc.dispatch writes it in that same request (so an action never runs
 -- without its note) and records what the request did: the job number an
 -- enqueue created, how many jobs a replace or cancel took down, a direct
--- action the game carried out, or the error it refused with. The MCP server
--- acknowledges the note right before it hands the reply to the agent
--- (ack_pending removes it); a call that was interrupted keeps its note. The
--- next call for the character reads all open notes (take_pending, read
--- only) and puts them at the top of its reply; its own ack then clears the
--- notes it showed, so a report whose reply is lost in turn is shown again. Bounded: MAX_NOTES per character,
+-- action the game carried out (or only part of it), or the error it refused
+-- with. The MCP server acknowledges the note right before it hands the reply
+-- to the agent (ack_pending removes it); a call that was interrupted keeps
+-- its note. The next call for the character reads all open notes
+-- (take_pending, read only) and puts them at the top of its reply; its own
+-- ack then clears the notes it showed, so a report is shown again only when
+-- its reply is lost before that ack. Bounded: MAX_NOTES per character,
 -- oldest dropped and counted. See docs/PROTOCOL.md.
 local M = {}
 
@@ -22,6 +23,8 @@ M.MAX_DONE = 10
 M.MAX_ERRORS = 5
 M.ERROR_MAX = 300
 M.DETAIL_MAX = 300
+M.MAX_EXAMPLES = 5 -- of what a partial placement left out
+M.EXAMPLE_MAX = 100
 
 -- At most n bytes, never splitting a UTF-8 character (the reply is JSON).
 local function cut(s, n)
@@ -68,7 +71,7 @@ function M.before(name, p)
   local n = find(name, p.id)
   if n then return n end
   n = { id = p.id, tool = cut(p.tool or "?", M.TOOL_MAX), args = cut(p.args, M.ARGS_MAX), tick = game.tick,
-    jobs = {}, jobs_total = 0, cancelled = 0, done = {}, nothing = {}, refused = {}, errors = {} }
+    jobs = {}, jobs_total = 0, cancelled = 0, done = {}, nothing = {}, refused = {}, partial = {}, errors = {} }
   local c = store(name)
   c.notes[#c.notes + 1] = n
   while #c.notes > M.MAX_NOTES do
@@ -86,16 +89,37 @@ local function add_once(list, v, max)
   return true
 end
 
+-- How much of a placing/marking request the game carried out: the count it
+-- did ("placed"/"marked", ghosts count marked trees too) and what it left
+-- out (a list of descriptions, plus counted-only misses). nil for methods
+-- whose result has no such parts.
+local function effect(method, r)
+  local function list(v) return type(v) == "table" and v or {} end
+  if method == "place_blueprint_ghosts" or method == "route_rail" then
+    local misses = method == "route_rail" and list(r.failed) or list(r.blocked)
+    return (tonumber(r.placed) or 0), (tonumber(r.trees_marked) or 0), "placed", misses, #misses
+  elseif method == "order_deconstruction" then
+    local misses = {}
+    for _, k in ipairs({ "kept", "refused", "missed" }) do
+      for _, s in ipairs(list(r[k])) do misses[#misses + 1] = s end
+    end
+    return (tonumber(r.marked) or 0), 0, "marked", misses, #misses + (tonumber(r.unexplored) or 0)
+  elseif method == "cancel_deconstruction" then
+    return (tonumber(r.cancelled) or 0), 0, "unmarked", {}, 0
+  end
+end
+
 -- After the handler returned: what this request did.
 function M.after(name, p, method, result)
   if not valid(p) then return end
   local n = find(name, p.id)
   if not n then return end
   result = type(result) == "table" and result or {}
-  n.nothing, n.refused = n.nothing or {}, n.refused or {}
+  n.nothing, n.refused, n.partial = n.nothing or {}, n.refused or {}, n.partial or {}
   if method == "enqueue" then
     local id = tonumber(result.task_id)
-    if id then
+    -- a duplicate is the answer to a re-sent request: its job is counted already
+    if id and not result.duplicate then
       local seen = false
       for _, j in ipairs(n.jobs) do
         if j == id then seen = true end
@@ -106,17 +130,30 @@ function M.after(name, p, method, result)
       end
     end
     n.cancelled = n.cancelled + (tonumber(result.replaced) or 0)
+    return
   elseif method == "cancel" then
     n.cancelled = n.cancelled + (tonumber(result.cancelled) or 0)
+    return
   elseif type(result.refused) == "string" then
     -- the handler answered with a refusal (route_rail ghosts): nothing built.
     -- (order_deconstruction's refused is a list of entities, not this)
     if #n.refused < M.MAX_ERRORS then
       n.refused[#n.refused + 1] = { method = method, reason = cut(result.refused, M.ERROR_MAX) }
     end
-  elseif result.placed == 0 or result.marked == 0
-      or (method == "cancel_deconstruction" and result.cancelled == 0) then
-    add_once(n.nothing, method, M.MAX_DONE) -- the result says nothing was placed/marked/unmarked
+    return
+  end
+  local count, trees, what, misses, missed = effect(method, result)
+  if count == nil then
+    add_once(n.done, method, M.MAX_DONE)
+  elseif count + trees == 0 then
+    add_once(n.nothing, method, M.MAX_DONE) -- nothing placed/marked/unmarked
+  elseif missed > 0 then
+    if #n.partial < M.MAX_ERRORS then
+      local ex = {}
+      for i = 1, math.min(#misses, M.MAX_EXAMPLES) do ex[i] = cut(misses[i], M.EXAMPLE_MAX) end
+      n.partial[#n.partial + 1] = { method = method, what = what, count = count, trees = trees, missed = missed,
+        examples = ex }
+    end
   else
     add_once(n.done, method, M.MAX_DONE)
   end
@@ -173,7 +210,7 @@ function M.take(name, exclude, state_fn)
       end
       out[#out + 1] = { id = n.id, tool = n.tool, args = n.args, age_s = math.floor((game.tick - n.tick) / 60),
         jobs = jobs, more_ids = more, jobs_total = n.jobs_total, cancelled = n.cancelled, done = n.done,
-        nothing = n.nothing or {}, refused = n.refused or {}, errors = n.errors }
+        nothing = n.nothing or {}, refused = n.refused or {}, partial = n.partial or {}, errors = n.errors }
     end
   end
   return { notes = out, dropped = c.dropped }

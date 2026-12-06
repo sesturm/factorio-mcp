@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -37,6 +38,8 @@ NO_RETRY = {"ack_pending"}
 # Waits between attempts after a connection failure: covers a server restart (~15 s).
 RETRY_DELAYS_S = (0.5, 2.0, 5.0, 10.0)
 TERMINAL = {"done", "failed", "cancelled"}
+# The first mod version that keeps reply-pending notes (#62).
+NOTES_MIN_MOD: tuple[int, ...] = (0, 4, 0)
 
 
 # Interrupted calls (#62, mod 0.4.0+): every RPC method of the mod is in
@@ -82,8 +85,9 @@ class PendingCall:
     tool: str
     args: str
     sent: bool = False  # an action request carried it (the mod may hold the note)
-    unanswered: int = 0  # action requests whose reply never came back
+    unanswered: int = 0  # action requests without a decoded reply (none, empty or unreadable)
     direct_ok: int = 0  # action requests other than enqueue the game answered with ok
+    action_errors: int = 0  # action requests the game answered with an error (the handler may have done part)
     job_ids: list[int] = field(default_factory=list)  # jobs its enqueues created
 
     def payload(self) -> dict[str, str]:
@@ -138,6 +142,12 @@ class Bridge:
         # attaches to scoped responses. Collected here, drained by the tools
         # layer so every tool result ends with them; empty against older mods.
         self.pending_alerts: list[str] = []
+        # Interrupted calls (#62): whether the game bound last keeps notes
+        # (set by every bind from its ping, so a restart with another mod
+        # version is followed), and which bind that was (a dropped count read
+        # under one binding is acked only by the same one).
+        self.notes_supported = False
+        self.bind_generation = 0
 
     def drain_alerts(self) -> list[str]:
         """Takes the ALERTS lines collected since the last drain."""
@@ -170,7 +180,7 @@ class Bridge:
             body["companion"] = self.character
             body["session"] = self.session
         call = CURRENT_CALL.get() if method not in UNSCOPED else None
-        if call is not None and not carries_note(method, body):
+        if call is not None and not (self.notes_supported and carries_note(method, body)):
             call = None
         if call is not None:
             body["pending"] = call.payload()
@@ -179,8 +189,6 @@ class Bridge:
         payload = escape_lua_string(json.dumps(body, separators=(",", ":")))
         cmd = f'/silent-command remote.call("factorio_mcp","rpc","{method}","{payload}")'
         raw = await self._exec(method, cmd)
-        if call is not None:
-            call.unanswered -= 1  # an answer came back (ok or an error the caller sees)
         if not raw:
             raise ModError(
                 "empty response from the game — is the factorio-mcp mod installed and enabled on the server?"
@@ -192,6 +200,8 @@ class Bridge:
                 chunk = await self.call("get_chunk", {"id": env["id"], "part": part})
                 assembled += chunk["data"]
             env = parse_envelope(assembled)
+        if call is not None:
+            call.unanswered -= 1  # a whole, readable answer came back (ok or an error the caller sees)
         if method not in UNSCOPED and env.get("alerts"):
             self.pending_alerts.append(str(env["alerts"]))
         if call is not None and env.get("ok"):
@@ -204,8 +214,10 @@ class Bridge:
             err = str(env.get("error") or "unknown mod error")
             # The binding check runs before the handler, so nothing happened:
             # bind again and repeat the call once.
-            if (not _rebound and self.rebind is not None and method not in UNSCOPED
-                    and "does not hold character" in err):
+            held = "does not hold character" in err
+            if call is not None and not held:
+                call.action_errors += 1
+            if (not _rebound and self.rebind is not None and method not in UNSCOPED and held):
                 await self.rebind()
                 return await self.call(method, params, _rebound=True)
             raise ModError(err)
@@ -241,6 +253,8 @@ class Bridge:
         body = await self.call(
             "bind", {"name": self.character, "session": self.session, "takeover": takeover}
         )
+        self.notes_supported = mod_at_least(ping.get("mod_version"), NOTES_MIN_MOD)
+        self.bind_generation += 1
         return {"ping": ping, "body": body}
 
     # ----------------------------------------------------------------- jobs
@@ -287,6 +301,12 @@ class Bridge:
 
     async def read_events(self, since_id: int | None = None) -> dict[str, Any]:
         return await self.call("get_events", {} if since_id is None else {"since_id": since_id})
+
+
+def mod_at_least(version: Any, need: tuple[int, ...]) -> bool:
+    """'0.4.0' >= (0, 4, 0); anything unparsable counts as older."""
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", version) if isinstance(version, str) else None
+    return m is not None and tuple(int(x) for x in m.groups()) >= need
 
 
 def as_list(v: Any) -> list[Any]:

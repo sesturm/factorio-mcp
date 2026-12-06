@@ -192,6 +192,8 @@ class ModRcon:
         self.arrived: dict[str, asyncio.Event] = {}
         self.broken: set[str] = set()  # methods whose reply never comes (connection drops)
         self.hold_once: dict[str, asyncio.Event] = {}  # the first such call's reply waits for the event
+        self.hold_at: dict[str, tuple[int, asyncio.Event]] = {}  # the n-th call's reply (1-based) waits
+        self.empty: set[str] = set()  # the game ran it but the reply is empty
 
     def seen(self, method) -> asyncio.Event:
         return self.arrived.setdefault(method, asyncio.Event())
@@ -205,9 +207,13 @@ class ModRcon:
         reply = self.mod.handle(method, params)
         self.seen(method).set()
         gate = self.gates.get(method) or self.hold_once.pop(method, None)
+        nth = self.hold_at.get(method)
+        if gate is None and nth is not None and self.methods().count(method) == nth[0]:
+            self.seen(f"{method}#{nth[0]}").set()
+            gate = nth[1]
         if gate is not None:
             await gate.wait()
-        return json.dumps(reply)
+        return "" if method in self.empty else json.dumps(reply)
 
     def close(self):
         pass
@@ -543,13 +549,15 @@ async def test_notes_are_per_character():
 async def test_run_plan_gathers_every_step_on_one_note():
     mod = FakeMod()
     reg, game, rcon = session(mod)
-    rcon.gates["enqueue"] = asyncio.Event()
+    rcon.hold_at["enqueue"] = (2, asyncio.Event())  # the first step goes through, the second reply hangs
     steps = [T.PlanStep(type="walk_to", x=1, y=1), T.PlanStep(type="walk_to", x=2, y=2)]
     t = asyncio.create_task(reg["run_plan"](steps=steps))
-    await cancel_when(t, rcon.seen("enqueue"))
-    del rcon.gates["enqueue"]
+    await cancel_when(t, rcon.seen("enqueue#2"))
+    first, second = rcon.params_of("enqueue")
+    assert first["pending"]["id"] == second["pending"]["id"]
     head = (await reg["check_inventory"]()).split("\n\n")[0]
-    assert "run_plan(steps=[2 items])" in head and "job #1" in head
+    assert "run_plan(steps=[2 items])" in head and "job #1 (walk_to)" in head and "job #2 (walk_to)" in head
+    assert head.count("\n- ") == 1  # one note for the whole plan
 
 
 async def test_distribute_items_notes_its_enqueue_not_its_plan():
@@ -808,3 +816,221 @@ def test_report_wording_for_errors_refusals_and_nothing_done():
     assert "build_blueprint request carried out by the game (place_blueprint_ghosts)" in text
     assert "the game refused route_rail: blocked" in text
     assert "the game did nothing for order_deconstruction" in text
+
+
+# ----------------------------------------------------- review round 1 (#70)
+
+async def test_an_empty_reply_to_an_action_keeps_the_note():
+    """The game ran the action but the reply was empty: that is no answer,
+    so the error reply does not tell everything and the note stays."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    rcon.empty.add("say")
+    with pytest.raises(ToolError, match="empty response"):
+        await reg["say"](text="hi")
+    rcon.empty.clear()
+    head = (await reg["check_inventory"]()).split("\n\n")[0]
+    assert "say(text='hi')" in head and "carried out by the game (say)" in head
+
+
+async def test_a_decoded_error_reply_counts_as_answered():
+    """The tally itself: an ok:false envelope is an answer (unanswered back
+    to 0) but an action error; an empty reply stays unanswered."""
+    mod = FakeMod()
+    mod.fail["say"] = "chat is off"
+    game = Game(Config(character="coal"))
+    game._bridge.rcon = ModRcon(mod)
+    b = await game.bridge()
+    call = B.PendingCall("c1", "say", "")
+    token = B.CURRENT_CALL.set(call)
+    try:
+        with pytest.raises(B.ModError):
+            await b.call("say", {"text": "x"})
+        assert call.unanswered == 0 and call.action_errors == 1
+        mod.fail.clear()
+        game._bridge.rcon.empty.add("say")
+        with pytest.raises(B.ModError, match="empty response"):
+            await b.call("say", {"text": "y"})
+        assert call.unanswered == 1
+    finally:
+        B.CURRENT_CALL.reset(token)
+
+
+async def test_an_error_from_an_action_keeps_the_note():
+    """An action the game answered with an error may have done part of its
+    work (the handler raised midway): the note stays for the next call."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    mod.fail["say"] = "chat is off"
+    with pytest.raises(ToolError, match="chat is off"):
+        await reg["say"](text="hi")
+    mod.fail.clear()
+    head = (await reg["check_inventory"]()).split("\n\n")[0]
+    assert "say(text='hi')" in head and "say raised an error" in head
+
+
+async def test_a_rebind_refusal_is_not_an_action_error():
+    """'does not hold character' comes from the binding check before the
+    handler: nothing ran, the call is repeated after the rebind."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    mod.refuse_once.add("say")
+    await reg["say"](text="hi")
+    assert mod.notes["coal"] == []
+
+
+async def test_a_newer_mod_after_a_restart_gets_the_note():
+    """Bound against 0.3.8; the server restarts with 0.4.0 while a call
+    runs: the request re-sent after the rebind carries the note."""
+    mod = FakeMod(mod_version="0.3.8")
+    reg, game, rcon = session(mod)
+    await reg["say"](text="before")
+    assert all("pending" not in p for _, p in rcon.calls)
+    mod.mod_version = "0.4.0"
+    mod.refuse_once.add("enqueue")  # the restarted game no longer knows the session
+    await reg["walk_to"](x=1, y=2)
+    enq = rcon.params_of("enqueue")
+    assert "pending" not in enq[0] and enq[1]["pending"]["tool"] == "walk_to"
+    assert game.mod_version == (0, 4, 0)
+    assert mod.notes["coal"] == []  # and acked
+
+
+async def test_an_older_mod_after_a_restart_gets_no_note_and_no_ack():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    mod.mod_version = "0.3.8"
+    mod.refuse_once.add("enqueue")
+    await reg["walk_to"](x=1, y=2)
+    assert "pending" not in rcon.params_of("enqueue")[-1]
+    assert "ack_pending" not in rcon.methods()
+
+
+async def test_the_dropped_owner_is_taken_before_the_read():
+    """The owner acks the dropped count and ends while another call's read is
+    on its way (answered before that ack): the other call must not show the
+    same drops again."""
+    mod = FakeMod()
+    mod.jobs[9] = {"status": "running", "type": "walk_to", "detail": ""}
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    for i in range(22):
+        add_note(mod, f"n{i}")
+    hold_work = asyncio.Event()
+    rcon.hold_once["get_task"] = hold_work
+    owner = asyncio.create_task(reg["job_status"](job_id=9))
+    await asyncio.wait_for(rcon.seen("get_task").wait(), 5)  # owner has read the 2 drops
+    hold_read = asyncio.Event()
+    rcon.hold_once["take_pending"] = hold_read
+    rcon.arrived.pop("take_pending")
+    other = asyncio.create_task(reg["check_inventory"]())
+    await asyncio.wait_for(rcon.seen("take_pending").wait(), 5)  # the mod answered: still 2 dropped
+    hold_work.set()
+    out1 = await asyncio.wait_for(owner, 5)  # acks the 2, ends
+    hold_read.set()
+    out2 = await asyncio.wait_for(other, 5)
+    assert "2 older interrupted call(s) were dropped" in out1
+    assert "dropped" not in out2, out2
+
+
+async def test_the_dropped_count_is_acked_only_by_the_binding_that_read_it():
+    mod = FakeMod()
+    mod.jobs[9] = {"status": "running", "type": "walk_to", "detail": ""}
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    for i in range(22):
+        add_note(mod, f"n{i}")
+    mod.refuse_once.add("get_task")  # the binding is lost between the read and the ack
+    out = await reg["job_status"](job_id=9)
+    assert "2 older interrupted call(s) were dropped" in out
+    assert rcon.params_of("ack_pending")[-1]["dropped"] == 0
+    assert mod.dropped["coal"] == 2  # shown again by a later call: at least once
+
+
+async def test_a_slow_ack_does_not_desync_the_connection(monkeypatch):
+    """The ack's reply arrives in two parts, the second after the server
+    stopped waiting: the exchange must still finish on the connection, or
+    the next command reads the rest of the ack as its own reply."""
+    monkeypatch.setattr(P, "ACK_TIMEOUT_S", 0.2)
+    mod = FakeMod()
+
+    class SlowAck(FakeFactorio):
+        async def _client(self, reader, writer):
+            import struct
+            self.writers.add(writer)
+            try:
+                while True:
+                    (size,) = struct.unpack("<i", await reader.readexactly(4))
+                    data = await reader.readexactly(size)
+                    req_id, kind = struct.unpack("<ii", data[:8])
+                    body = data[8:-2].decode()
+                    if kind == 3:
+                        writer.write(self._packet(req_id, 2, b""))
+                        await writer.drain()
+                        continue
+                    self.commands.append(body)
+                    pkt = self._packet(req_id, 0, self._respond(body).encode())
+                    if '"ack_pending"' in body:
+                        writer.write(pkt[:4])  # the length, then a pause
+                        await writer.drain()
+                        await asyncio.sleep(0.5)
+                        writer.write(pkt[4:])
+                    else:
+                        writer.write(pkt)
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                pass
+
+    fake = SlowAck(mod.handle, noise=False)
+    port = await fake.start()
+    game = Game(Config(port=port, password="pw", character="coal"))
+    app = FakeApp()
+    T.register(app, game)
+    try:
+        out = await asyncio.wait_for(app.registry["walk_to"](x=1, y=2), 2)
+        assert out.startswith("Job #1 (walk_to) queued.")
+        before = len(fake.commands)
+        out2 = await asyncio.wait_for(app.registry["check_inventory"](), 5)
+        assert "coal" in out2 and "Interrupted" not in out2
+        after = [c.split('"rpc","', 1)[1].split('"', 1)[0] for c in fake.commands[before:]]
+        assert after.count("take_pending") == 1, after  # no garbled reply, no re-send
+        assert mod.notes["coal"] == []  # the slow ack still went through
+    finally:
+        await game.close()
+        await fake.stop()
+
+
+async def test_a_local_argument_error_comes_back_without_a_connection(monkeypatch):
+    """The preflight bind fails (no game): the tool body still runs, so a
+    local validation error is the reply, with the unread-notes hint."""
+    monkeypatch.setattr(B, "RETRY_DELAYS_S", ())
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    rcon.broken.update({"ping", "bind"})
+    with pytest.raises(ToolError) as ei:
+        await reg["run_plan"](steps=[T.PlanStep(type="craft", item_count=3)])
+    assert "couldn't read interrupted-call notes" in str(ei.value)
+    assert "step 1: a craft step needs a recipe" in str(ei.value)
+
+
+async def test_a_valid_call_while_unreachable_says_why(monkeypatch):
+    monkeypatch.setattr(B, "RETRY_DELAYS_S", ())
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    rcon.broken.update({"ping", "bind"})
+    with pytest.raises(ToolError, match="cannot use the game"):
+        await reg["check_inventory"]()
+    assert "ack_pending" not in rcon.methods()
+
+
+def test_report_wording_for_partial_placements():
+    from factorio_mcp import format as F
+    text = F.pending_report({"notes": [
+        {"id": "a", "tool": "build_blueprint", "args": "", "age_s": 1, "partial": [
+            {"method": "place_blueprint_ghosts", "what": "placed", "count": 3, "trees": 2, "missed": 8,
+             "examples": ["belt at (1, 0)", "belt at (2, 0)"]}]},
+    ], "dropped": 0})
+    assert ("build_blueprint request partially carried out by the game: place_blueprint_ghosts placed 3 "
+            "(and marked 2 tree(s)), 8 left out (e.g. belt at (1, 0); belt at (2, 0)); check before repeating") in text
