@@ -20,20 +20,26 @@ long-lived personal token is stored.
      - Nothing else. Workflows permission is not needed, because yeet only changes
        `mod/factorio-mcp/info.json` and `CHANGELOG.md`. Issues permission is not needed, because
        yeet's labels (`autorelease: pending`, `autorelease: tagged`, `yeet`) are set through the
-       pull request permission.
+       pull request permission. If a run nevertheless fails on a label call, add Issues: Read and
+       write.
    - Organization and account permissions: none.
    - Where can this App be installed: **Only on this account**.
 2. **Generate a private key** on the App page (Private keys → Generate). A `.pem` file downloads.
 3. **Install the App** (App page → Install App) on your account with **Only select repositories**
    → this repository only.
 4. **Store the credentials** in this repository (Settings → Secrets and variables → Actions):
-   - Variables tab: `YEET_APP_ID` = the App's **Client ID** (App page, "About"; it starts with `Iv`).
+   - Variables tab: `YEET_APP_ID` = the App's **Client ID** (App page, "About"; it starts with `Iv`),
+     not the numeric App ID. The name follows the yeet docs and is kept because the variable is
+     already configured; the workflow passes it as `client-id`.
    - Secrets tab: `YEET_APP_PRIVATE_KEY` = the whole content of the `.pem` file. Then delete the
      local `.pem` file.
-5. **Repository settings** (Settings → General → Pull Requests):
-   - Allow squash merging, with the default commit message **"Pull request title"** (or "Pull
-     request title and description", which also puts `Closes #N` into the commit, so the changelog
-     line names the issue). yeet reads only the commits on `main`.
+5. **Repository settings** (Settings → General → Pull Requests; already set for this repository):
+   - **Squash merging only** (merge commits and rebase merging off), default squash commit message
+     **"Pull request title and description"**. yeet reads only the commits on `main`, never pull
+     request descriptions, so the description must reach the commit: that is how `Closes #N`,
+     `BREAKING CHANGE:` footers, `Release-As:` footers and `release-note` fences get to yeet.
+   - Settings → General → Releases: **immutable releases must stay off**. The mod zip is attached
+     after yeet has published the release, which an immutable release would refuse.
    - Settings → Actions → General → Workflow permissions: keep **"Read repository contents and
      packages permissions"**. Each job asks for more only where needed.
    - If branch protection or rulesets cover `main`, `yeet/release-*` branches or `v*` tags: the
@@ -75,12 +81,14 @@ release `v<version>`:
 - no such release (the release pull request is still open, or the version was never released):
   nothing to do;
 - release exists and already has `factorio-mcp_<version>.zip`: nothing to do;
-- release exists without the zip: check out the tag, check that its manifest has the same version,
-  build with `factorio-mcp package-mod`, check the zip name and the manifest inside the zip, upload.
-  Any mismatch fails the job.
+- release exists without the zip: check out the tag, build with `factorio-mcp package-mod` (which
+  names the zip after the tag's manifest), check the zip name and the manifest inside the zip,
+  upload. Any mismatch fails the job. The write token is set only on the lookup and upload steps;
+  the build step, which runs repository code, has none.
 
-A failed upload is therefore repaired by the next push to `main` or a manual run (Actions →
-Release → Run workflow). The job uses the default token with `contents: write` only; the App
+The job runs even when the yeet job failed (only a cancelled run skips it), so a failed upload is
+repaired by the next push to `main` or a manual run (Actions → Release → Run workflow on `main`;
+both jobs are skipped on other branches). The job uses the default token with `contents: write` only; the App
 token stays in the yeet job.
 
 ### Upgrading yeet

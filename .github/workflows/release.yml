@@ -20,6 +20,8 @@ concurrency:
 jobs:
   release:
     name: yeet release
+    # workflow_dispatch can pick any branch; releases come only from main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -51,15 +53,17 @@ jobs:
   # GitHub instead: if a release exists for the manifest version on this commit and has no
   # mod zip yet, build the zip from the release tag and attach it. Any later run (or a
   # manual workflow_dispatch) repairs a failed upload; a release that has the zip is left alone.
+  # It also runs when the yeet job failed (needs only orders the jobs), so that a later run
+  # can attach a missing zip even while yeet itself has a problem.
+  # The write token is given only to the steps that talk to the API, never to the build.
   mod-zip:
     name: Attach mod zip to the release
     needs: release
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -69,6 +73,8 @@ jobs:
 
       - name: Find the release for the manifest version
         id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import json; print(json.load(open("mod/factorio-mcp/info.json"))["version"])')
@@ -110,6 +116,8 @@ jobs:
         with:
           python-version: "3.12"
 
+      # No token here: this step runs the repository's own code. package-mod names the zip
+      # after the manifest at the tag, so the name check below also checks the tag's version.
       - name: Build and check the mod zip
         if: steps.find.outputs.upload == 'true'
         env:
@@ -117,11 +125,6 @@ jobs:
           ASSET: ${{ steps.find.outputs.asset }}
         run: |
           set -euo pipefail
-          tagged=$(python3 -c 'import json; print(json.load(open("mod/factorio-mcp/info.json"))["version"])')
-          if [ "$tagged" != "$VERSION" ]; then
-            echo "::error::Manifest at the release tag says ${tagged}, expected ${VERSION}."
-            exit 1
-          fi
           rm -rf dist
           uv run --locked factorio-mcp package-mod --out dist
           built=$(cd dist && ls factorio-mcp_*.zip)
@@ -142,6 +145,7 @@ jobs:
       - name: Upload the mod zip
         if: steps.find.outputs.upload == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.find.outputs.tag }}
           ASSET: ${{ steps.find.outputs.asset }}
         run: gh release upload "$TAG" "dist/${ASSET}" --repo "$GITHUB_REPOSITORY"

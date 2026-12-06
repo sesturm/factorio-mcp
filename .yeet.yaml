@@ -23,9 +23,19 @@ version_files:
 changelog:
   file: CHANGELOG.md
   references:
-    # Squash commits carry the pull request as "(#N)" in the subject; "Closes #N"
-    # footers are appended to the changelog line. yeet keeps the "#" in {value},
-    # which cannot form an issue URL, so they stay as text: GitHub links them in
+    # Link "#N" (the "(#N)" GitHub appends to squash subjects) to the issue or pull
+    # request; GitHub redirects /issues/N to /pull/N for pull requests. yeet puts the
+    # whole match into {value} and Go regexps have no lookbehind, so: the first
+    # pattern reserves (empty url = plain text) every digit run that does not follow
+    # "#", e.g. "0.4.0" or "64 tiles"; the second links the digit runs that are left,
+    # which all follow "#". Result: "(#[57](.../issues/57))".
+    patterns:
+      - pattern: '(?:^|[^#\d])\d+'
+        url: ""
+      - pattern: '\d+'
+        url: "https://github.com/sesturm/factorio-mcp/issues/{value}"
+    # "Closes #N" footers are appended to the changelog line as plain text: their
+    # {value} keeps the "#", which cannot form an issue URL. GitHub links them in
     # the release notes, which are the changelog entry.
     footers:
       Closes: ""

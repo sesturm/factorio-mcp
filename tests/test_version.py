@@ -23,3 +23,30 @@ def test_mcp_server_reports_the_mod_manifest_version():
     manifest_version = json.loads(MANIFEST.read_text(encoding="utf-8"))["version"]
     app = build_app(Config(eager_bind=False))
     assert app._lowlevel_server.version == manifest_version
+
+
+def test_server_version_without_installed_package_falls_back_to_manifest(monkeypatch):
+    # Running from a source tree without installed metadata must not crash the server.
+    from importlib.metadata import PackageNotFoundError
+
+    from factorio_mcp import server
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(server, "_dist_version", missing)
+    manifest_version = json.loads(MANIFEST.read_text(encoding="utf-8"))["version"]
+    assert server.package_version() == manifest_version
+
+
+def test_server_version_unknown_when_nothing_is_readable(monkeypatch, tmp_path):
+    from importlib.metadata import PackageNotFoundError
+
+    from factorio_mcp import server
+
+    def missing(name):
+        raise PackageNotFoundError(name)
+
+    monkeypatch.setattr(server, "_dist_version", missing)
+    monkeypatch.setattr(server, "MOD_MANIFEST", tmp_path / "absent.json")
+    assert server.package_version() == "unknown"

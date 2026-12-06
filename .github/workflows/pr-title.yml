@@ -21,9 +21,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Checkout
+      # The checker comes from the base commit, so a pull request cannot change the check
+      # that judges its own title.
+      - name: Checkout the checker from the base commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+          sparse-checkout: scripts/check_pr_title.py
+          sparse-checkout-cone-mode: false
+
+      # Bootstrap only: the pull request that introduces the checker has none on its base.
+      # Then, and only then, its own copy is used; every later pull request uses the base one.
+      - name: Checkout the checker from the pull request (base has none)
+        if: hashFiles('base/scripts/check_pr_title.py') == ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: pr
           persist-credentials: false
           sparse-checkout: scripts/check_pr_title.py
           sparse-checkout-cone-mode: false
@@ -31,4 +46,10 @@ jobs:
       - name: Check title
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: python3 scripts/check_pr_title.py
+        run: |
+          if [ -f base/scripts/check_pr_title.py ]; then
+            python3 base/scripts/check_pr_title.py
+          else
+            echo "::notice::The base commit has no scripts/check_pr_title.py; using the pull request's copy."
+            python3 pr/scripts/check_pr_title.py
+          fi

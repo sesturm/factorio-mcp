@@ -17,6 +17,7 @@ import os
 import re
 import sys
 
+# Single source of the allowed types; README, PR template and CodeRabbit point here.
 TYPES = ("feat", "fix", "perf", "docs", "test", "ci", "chore", "refactor", "build", "revert")
 FORMAT = "type(scope)!: description"
 _TITLE = re.compile(

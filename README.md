@@ -204,14 +204,14 @@ FACTORIO_LIVE=1 FACTORIO_RCON_HOST=… FACTORIO_RCON_PASSWORD=… uv run pytest 
 
 Every release is a GitHub release with the tag `vX.Y.Z`, notes grouped by type, and the mod zip `factorio-mcp_X.Y.Z.zip` built by CI. Download the zip from the [releases page](https://github.com/sesturm/factorio-mcp/releases) for the server and every player; [`CHANGELOG.md`](CHANGELOG.md) collects the same notes.
 
-**How versions are chosen.** Pull request titles are [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) (`type(scope)!: description`; types `feat`, `fix`, `perf`, `docs`, `test`, `ci`, `chore`, `refactor`, `build`, `revert`), checked by CI, and become the squash commit on `main`. On every push to `main`, [yeet](https://github.com/monkescience/yeet) (`.github/workflows/release.yml`, `.yeet.yaml`) computes the next version from the commits since the last tag and keeps one release pull request `chore: release vX.Y.Z` up to date with the manifest bump and the changelog entry. Before 1.0:
+**How versions are chosen.** Pull request titles are [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) (`type(scope)!: description`; the allowed types are `TYPES` in [`scripts/check_pr_title.py`](scripts/check_pr_title.py)), checked by CI, and become the squash commit on `main`. On every push to `main`, [yeet](https://github.com/monkescience/yeet) (`.github/workflows/release.yml`, `.yeet.yaml`) computes the next version from the commits since the last tag and keeps one release pull request `chore: release vX.Y.Z` up to date with the manifest bump and the changelog entry. Before 1.0:
 
 | Commits since the last release | Next version |
 |---|---|
 | any `feat` | minor, e.g. 0.3.8 → 0.4.0 |
 | a breaking change (`!` or a `BREAKING CHANGE:` footer) | minor |
 | only `fix` / `perf` | patch, e.g. 0.4.0 → 0.4.1 |
-| only `docs`, `test`, `ci`, `chore`, `refactor`, `build` | no release |
+| only other types (`docs`, `ci`, `chore`, …) | no release |
 
 A maintainer merges the release pull request after CI is green, every review comment is answered and the changes were tried on a copy of a save ([CODING_STANDARDS.md](CODING_STANDARDS.md) rules 14 and 16). The next workflow run creates the tag and the GitHub release and attaches the mod zip. Deployment to a server stays manual.
 

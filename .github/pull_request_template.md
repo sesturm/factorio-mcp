@@ -1,7 +1,7 @@
 <!--
 Title: a Conventional Commit, type(scope)!: description (checked by CI; it becomes the squash
-commit that the release tool reads). Types: feat, fix, perf, docs, test, ci, chore, refactor,
-build, revert. Scope and "!" (breaking change) are optional. Examples:
+commit that the release tool reads). Allowed types: TYPES in scripts/check_pr_title.py.
+Scope and "!" (breaking change) are optional. Examples:
   feat(drive): stop before buildings in the way
   fix: count partial crafts as partial
   docs: explain the release flow

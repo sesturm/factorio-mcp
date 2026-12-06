@@ -64,8 +64,9 @@ destroys a building, cuts power to half the base, or blocks a character's job qu
 ## D. Process
 
 13. **One concern per PR**, linked to its issue with `Closes #N`. Two features mean two PRs. The
-    PR title is a Conventional Commit (`type(scope)!: description`, checked by CI), because it
-    becomes the squash commit that the release tool reads.
+    PR title is a Conventional Commit (`type(scope)!: description`, types in
+    `scripts/check_pr_title.py`, checked by CI), because it becomes the squash commit that the
+    release tool reads.
 14. **The version changes only in the yeet release pull request; no other pull request touches the
     mod manifest version** (`mod/factorio-mcp/info.json`). That PR is titled `chore: release vX.Y.Z`.
     Feature PRs gate new code with `TOOL_MIN_MOD` set to the coming release (the version the open

@@ -25,7 +25,7 @@ reviews:
         Do not ask for a mod version bump in mod/factorio-mcp/info.json: the manifest changes
         only in the yeet release PR "chore: release vX.Y.Z" (standards rule 14); feature PRs
         set TOOL_MIN_MOD to the coming release. The PR title must be a Conventional Commit
-        (standards rule 13).
+        with a type from TYPES in scripts/check_pr_title.py (standards rule 13; CI checks it).
     - path: "mod/factorio-mcp/scripts/**/*.lua"
       instructions: |
         This code drives characters in a live multiplayer game. Focus on rules 1-6:
