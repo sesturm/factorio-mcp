@@ -497,8 +497,9 @@ def summarize_alerts(lines: list[str]) -> list[str]:
     taken from boundary counts — final count minus the count before the
     category's first reported change — not from summing the reported deltas.
     Where the reported deltas don't add up to that (a change was hidden), the
-    net is marked '≈', and 'back where they were' is only claimed when nothing
-    was hidden."""
+    net is marked '≈'. Counts are the last reported ones: a change below the
+    threshold before the first or after the last digest leaves no trace, so a
+    net of zero is never presented as an exact return to the start."""
     if len(lines) <= 1:
         return list(lines)
     start: dict[str, int] = {}
@@ -540,14 +541,13 @@ def summarize_alerts(lines: list[str]) -> list[str]:
         mark = "≈" if cat in approx else ""
         parts.append(f"{cat} {final[cat]} ({mark}{net[cat]:+d}{' since your last call' if i == 0 else ''})")
     if not parts:
-        if cut or approx:
-            parts.append("reported counts are back where they started, but some changes were not itemized")
-        else:
-            parts.append("back where they were at your last call")
+        # Never claim an exact return: a change below the report threshold
+        # before the first or after the last digest leaves no trace here.
+        parts.append("the reported changes net to zero (changes below the report threshold are not shown)")
     elif cut:
         parts.append("smaller changes not itemized")
-    if approx and parts and not parts[0].startswith("reported counts"):
+    if approx and moved:
         parts.append("≈ = some intermediate changes were below the report threshold")
     if trailer:
         parts.append(trailer)
-    return [f"ALERTS ({len(lines)} changes during this call, net): " + ", ".join(parts)]
+    return [f"ALERTS ({len(lines)} reports during this call, net of what was reported; last reported counts): " + ", ".join(parts)]

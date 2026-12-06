@@ -250,7 +250,7 @@ def test_summary_folds_final_counts_and_net_change():
     out = summarize_alerts(lines)
     assert len(out) == 1
     line = out[0]
-    assert line.startswith("ALERTS (4 changes during this call, net): ")
+    assert line.startswith("ALERTS (4 reports during this call, net of what was reported; last reported counts): ")
     # no-power came and went (net 0): left out; largest mover first
     assert "no-power" not in line
     assert "full-output 7 (+7 since your last call)" in line
@@ -262,20 +262,20 @@ def test_summary_orders_by_size_and_caps_items():
     lines = [f"ALERTS: c{i}-x {i} (+{i} since your last call)" for i in range(1, 9)]
     lines.append("ALERTS: c1-x 3 (+2 since your last call)")
     line = summarize_alerts(lines)[0]
-    assert line.startswith("ALERTS (9 changes during this call, net): c8-x 8 (+8 since your last call), c7-x 7 (+7), ")
+    assert line.startswith("ALERTS (9 reports during this call, net of what was reported; last reported counts): c8-x 8 (+8 since your last call), c7-x 7 (+7), ")
     assert line.count("(+") == 5 and line.endswith("+3 more")
     assert "c1-x" not in line  # net +3 is below the five largest movers
 
 
 def test_summary_all_back_to_start():
     lines = ["ALERTS: no-power 4 (+4 since your last call)", "ALERTS: no-power 0 (-4 since your last call)"]
-    assert summarize_alerts(lines) == ["ALERTS (2 changes during this call, net): back where they were at your last call"]
+    assert summarize_alerts(lines) == ["ALERTS (2 reports during this call, net of what was reported; last reported counts): the reported changes net to zero (changes below the report threshold are not shown)"]
 
 
 def test_summary_notes_cut_digests():
     lines = ["ALERTS: a-b 1 (+1 since your last call), +2 more", "ALERTS: a-b 2 (+1 since your last call)"]
     assert summarize_alerts(lines) == [
-        "ALERTS (2 changes during this call, net): a-b 2 (+2 since your last call), smaller changes not itemized"]
+        "ALERTS (2 reports during this call, net of what was reported; last reported counts): a-b 2 (+2 since your last call), smaller changes not itemized"]
 
 
 def test_summary_hidden_middle_change_keeps_true_net():
@@ -303,8 +303,16 @@ def test_summary_threshold_hidden_step_not_called_a_return():
 def test_summary_cancelled_but_cut_is_not_claimed_exact():
     lines = ["ALERTS: a-b 4 (+4 since your last call), +3 more", "ALERTS: a-b 0 (-4 since your last call)"]
     line = summarize_alerts(lines)[0]
-    assert "back where they were at your last call" not in line
-    assert "not itemized" in line
+    assert "net to zero" in line and "back where" not in line
+
+
+def test_summary_boundary_change_never_claimed_as_return():
+    # threshold 5: 0 -> 5 -> 0 -> 3; the last +3 produces no digest
+    lines = ["ALERTS: no-power 5 (+5 since your last call)", "ALERTS: no-power 0 (-5 since your last call)"]
+    line = summarize_alerts(lines)[0]
+    assert "back where" not in line
+    assert "below the report threshold are not shown" in line
+    assert "last reported counts" in line
 
 
 def test_summary_unknown_format_falls_back_to_last_line():
@@ -336,5 +344,5 @@ async def test_long_job_wait_gets_one_alerts_line():
     bridge.wait_job = no_sleep_wait
     out = await registered(bridge).registry["job_wait"](job_id=7, timeout_s=600)
     assert out.count("ALERTS") == 1, out
-    assert f"ALERTS ({polls} changes during this call, net): full-output {polls} (+{polls} since your last call)" in out
+    assert f"ALERTS ({polls} reports during this call, net of what was reported; last reported counts): full-output {polls} (+{polls} since your last call)" in out
     assert "no-power" not in out  # flapped +1/-1 and ended where it started
