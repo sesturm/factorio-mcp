@@ -5,10 +5,13 @@
 --                          character itself: no walking, needs the force's
 --                          character logistic requests)
 --   set_inserter_filter    an inserter's item filters and their mode
+--   set_train_stop         a train stop's name, train limit and priority
+--                          (0.3.7; found by position or by its current name)
 local companion = require("scripts.companion")
 local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
 local provenance = require("scripts.provenance")
+local vision = require("scripts.vision")
 
 local M = {}
 
@@ -249,6 +252,222 @@ function M.set_inserter_filter.tick(task)
     or string.format("%s %s", mode, table.concat(task.items, ", "))
   provenance.record(e, "filter: " .. text, task)
   return { status = "done", detail = string.format("%s at (%.1f, %.1f): %s", e.name, e.position.x, e.position.y, text) }
+end
+
+-- -------------------------------------------------------- set_train_stop
+
+M.set_train_stop = {}
+
+local MAX_STOP_NAME = 199
+local NO_LIMIT = 4294967295 -- what the game reports for "no train limit"
+
+local function known_stops(c)
+  return vision.filter_known(c.surface.find_entities_filtered({ type = "train-stop", force = c.force }), c.surface, c.force)
+end
+
+function M.set_train_stop.start(task)
+  local c = companion.require_companion()
+  if task.target ~= nil then validate_target(task, "set_train_stop") end
+  if task.name ~= nil then
+    if type(task.name) ~= "string" then error("name must be a string") end
+    task.name = task.name:match("^%s*(.-)%s*$")
+    if task.name == "" then error("name must not be empty") end
+    if #task.name > MAX_STOP_NAME then error("name is longer than " .. MAX_STOP_NAME .. " characters") end
+  end
+  if task.trains_limit ~= nil and task.trains_limit ~= "off" then
+    local n = tonumber(task.trains_limit)
+    if not n or n < 0 or n ~= math.floor(n) then
+      error('trains_limit must be a whole number >= 0, or "off" to remove the limit')
+    end
+    task.trains_limit = n
+  end
+  if task.priority ~= nil then
+    local n = tonumber(task.priority)
+    if not n or n < 0 or n > 255 or n ~= math.floor(n) then error("priority must be a whole number 0–255 (default 50)") end
+    task.priority = n
+  end
+  if task.name == nil and task.trains_limit == nil and task.priority == nil then
+    error("set_train_stop needs a name, trains_limit and/or priority to set")
+  end
+  if task.target == nil then
+    if type(task.stop) ~= "string" or task.stop == "" then
+      error("set_train_stop needs the stop's position (x, y) or its current name (stop)")
+    end
+    local found = {}
+    for _, s in ipairs(known_stops(c)) do
+      if s.valid and s.backer_name == task.stop then found[#found + 1] = s end
+    end
+    if #found == 0 then
+      error('no train stop called "' .. task.stop .. '" on explored ground — check list_trains (case matters)')
+    end
+    if #found > 1 then
+      local at = {}
+      for i, s in ipairs(found) do
+        if i > 5 then break end
+        at[#at + 1] = string.format("(%g, %g)", s.position.x, s.position.y)
+      end
+      error(string.format('%d train stops are called "%s" (%s) — give x, y of the one to change', #found, task.stop,
+        table.concat(at, ", ")))
+    end
+    task.target = { x = found[1].position.x, y = found[1].position.y }
+  end
+end
+
+-- Our trains (this surface, our force) whose schedule names `station`: in a
+-- record, or in an interrupt's destinations or conditions (LuaTrain.schedule
+-- leaves interrupts out; they live in the LuaSchedule). With rename_to the
+-- matching names are rewritten, everything else (interrupts included) is
+-- kept. Trains of a group share one schedule, so all hits are collected
+-- before anything is renamed.
+-- Returns the hit ids and, when renaming, the ids the game refused.
+local function renames_in(list, station, rename_to)
+  local hit = false
+  for _, rec in ipairs(list or {}) do
+    if rec.station == station then
+      hit = true
+      if rename_to then rec.station = rename_to end
+    end
+  end
+  return hit
+end
+
+local function interrupts_of(t)
+  local ok, ls = pcall(function() return t.get_schedule and t.get_schedule() end)
+  if not ok or not ls then return nil, nil end
+  local ok2, list = pcall(function() return ls.get_interrupts() end)
+  if not ok2 then return nil, nil end
+  return ls, list
+end
+
+local function schedule_names(t, station, rename_to)
+  local hit = false
+  local sched = t.schedule
+  if renames_in(sched and sched.records, station, rename_to) then hit = true end
+  local ls, ints = interrupts_of(t)
+  local ihit = false
+  for _, int in ipairs(ints or {}) do
+    if renames_in(int.targets, station, rename_to) then ihit = true end
+    if renames_in(int.conditions, station, rename_to) then ihit = true end
+  end
+  if rename_to then
+    -- writing LuaTrain.schedule drops the interrupts (measured in 2.1): put them back
+    if hit then t.schedule = sched end
+    if ihit or (hit and ints and #ints > 0) then (t.get_schedule() or ls).set_interrupts(ints) end
+  end
+  return hit or ihit
+end
+
+local function trains_heading_for(surface, force, station, rename_to)
+  local hits = {}
+  for _, t in ipairs(game.train_manager.get_trains({ surface = surface, force = force })) do
+    local ok, hit = pcall(schedule_names, t, station, nil)
+    if ok and hit then hits[#hits + 1] = t end
+  end
+  local ids, failed = {}, {}
+  for _, t in ipairs(hits) do
+    ids[#ids + 1] = t.id
+    if rename_to then
+      local ok = pcall(schedule_names, t, station, rename_to)
+      if not ok then failed[#failed + 1] = t.id end
+    end
+  end
+  table.sort(ids)
+  table.sort(failed)
+  return ids, failed
+end
+
+local function id_list(ids)
+  local out = {}
+  for i, id in ipairs(ids) do
+    if i > 8 then out[#out + 1] = "…" break end
+    out[#out + 1] = "#" .. id
+  end
+  return table.concat(out, ", ")
+end
+
+function M.set_train_stop.tick(task)
+  local c = companion.get()
+  if not c then return gone() end
+  local reached = approach.ensure(task, c, task.target, c.reach_distance)
+  if type(reached) == "table" then return reached end
+  if reached ~= "ok" then return nil end
+  local stop = c.surface.find_entities_filtered({ position = task.target, radius = 1.5, type = "train-stop", limit = 1 })[1]
+  if not stop then
+    return { status = "failed", detail = string.format("no train stop at (%.1f, %.1f)", task.target.x, task.target.y) }
+  end
+  if stop.force ~= c.force then return { status = "failed", detail = "that train stop isn't ours" } end
+  local parts, notes = {}, {}
+  local old = stop.backer_name
+  local result = { x = stop.position.x, y = stop.position.y, old_name = old }
+  if task.name ~= nil and task.name ~= old then
+    local ok = pcall(function() stop.backer_name = task.name end)
+    if not ok or stop.backer_name ~= task.name then
+      return { status = "failed", detail = "the game refused the name" }
+    end
+    parts[#parts + 1] = string.format('renamed "%s" -> "%s"', old, task.name)
+    local others = 0
+    for _, s in ipairs(known_stops(c)) do
+      if s.valid and s ~= stop and s.backer_name == old then others = others + 1 end
+    end
+    local ids, failed = trains_heading_for(c.surface, c.force, old, task.update_schedules and task.name or nil)
+    if #ids > 0 and task.update_schedules then
+      local done = {}
+      local bad = {}
+      for _, id in ipairs(failed) do bad[id] = true end
+      for _, id in ipairs(ids) do if not bad[id] then done[#done + 1] = id end end
+      if #done > 0 then
+        notes[#notes + 1] = string.format('schedules of %d train(s) now name "%s" (%s)', #done, task.name, id_list(done))
+      end
+      if #failed > 0 then
+        notes[#notes + 1] = string.format('%d train(s) could not be updated (%s): their schedules still name "%s" — '
+          .. "set them with set_train_schedule", #failed, id_list(failed), old)
+        result.schedules_failed = failed
+      end
+      result.schedules_updated = done
+    elseif #ids > 0 then
+      notes[#notes + 1] = string.format('%d train(s) still head for "%s" (%s)%s — renaming a stop does not change '
+        .. "schedules; set them again, or rename with update_schedules=true", #ids, old, id_list(ids),
+        others == 0 and ", and no stop of that name is left" or string.format(" (%d other stop(s) keep that name)", others))
+      result.trains_on_old_name = ids
+    end
+    local same = 0
+    for _, s in ipairs(known_stops(c)) do
+      if s.valid and s ~= stop and s.backer_name == task.name then same = same + 1 end
+    end
+    if same > 0 then
+      notes[#notes + 1] = string.format('%d other stop(s) already carry the name "%s": trains pick any of them '
+        .. "(the train limit spreads them)", same, task.name)
+    end
+  elseif task.name ~= nil then
+    parts[#parts + 1] = string.format('name already "%s"', old)
+  end
+  -- a later refusal must not hide what already changed
+  local function committed()
+    if #parts == 0 or stop.backer_name == old then return "" end
+    return "; " .. ("already " .. table.concat(parts, "; ")) .. (#notes > 0 and (". " .. table.concat(notes, ". ")) or "")
+  end
+  if task.trains_limit ~= nil then
+    local ok = pcall(function()
+      if task.trains_limit == "off" then stop.trains_limit = nil else stop.trains_limit = task.trains_limit end
+    end)
+    if not ok then return { status = "failed", detail = "the game refused the train limit" .. committed() } end
+  end
+  if task.priority ~= nil then
+    local ok = pcall(function() stop.train_stop_priority = task.priority end)
+    if not ok then return { status = "failed", detail = "the game refused the priority" .. committed() } end
+  end
+  local limit, prio = nil, nil
+  pcall(function() limit = stop.trains_limit end)
+  pcall(function() prio = stop.train_stop_priority end)
+  if limit ~= nil and limit >= NO_LIMIT then limit = nil end
+  parts[#parts + 1] = limit and ("train limit " .. limit) or "no train limit"
+  if prio ~= nil then parts[#parts + 1] = "priority " .. prio end
+  result.name, result.trains_limit, result.priority = stop.backer_name, limit, prio
+  provenance.record(stop, "train stop: " .. table.concat(parts, ", "), task)
+  result.status = "done"
+  result.detail = string.format('train stop "%s" at (%g, %g): %s', stop.backer_name, stop.position.x, stop.position.y,
+    table.concat(parts, "; ")) .. (#notes > 0 and (". " .. table.concat(notes, ". ")) or "")
+  return result
 end
 
 return M

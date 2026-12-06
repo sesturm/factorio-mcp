@@ -206,4 +206,21 @@ function M.stop_for(rail, travel)
   return { name = "train-stop", x = rail.x + 2 * rx, y = rail.y + 2 * ry, direction = travel, kind = "stop" }
 end
 
+-- Rail signal beside the straight rail `rail` ({x, y, direction 0 or 4}) for
+-- trains travelling `travel` (0/4/8/12 along the rail): on the right-hand
+-- side, 1.5 tiles from the centre line, facing the oncoming trains
+-- (travel + 8), at the tile centre nearest `along` (the coordinate along the
+-- track). Measured in game: on an east-west rail a signal on the north side
+-- faces east and holds westbound trains. nil if travel crosses the rail.
+function M.signal_for(rail, travel, along)
+  local axis = (math.floor(tonumber(rail.direction) or 0) % 8 == 0) and 0 or 4
+  if travel ~= axis and travel ~= (axis + 8) % 16 then return nil end
+  local u = M.UNIT[travel]
+  local rx, ry = -u[2], u[1] -- right of the travel direction (y grows south)
+  local a = math.floor(tonumber(along) or ((axis == 0) and rail.y or rail.x)) + 0.5
+  local x, y
+  if axis == 0 then x, y = rail.x + 1.5 * rx, a else x, y = a, rail.y + 1.5 * ry end
+  return { x = x, y = y, direction = (travel + 8) % 16, side = M.DIR_NAME[(travel + 4) % 16] }
+end
+
 return M

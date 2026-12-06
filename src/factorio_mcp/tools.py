@@ -125,9 +125,45 @@ VehicleWeapon = Annotated[Literal["auto", "cannon", "machine-gun", "flamethrower
     description="in a vehicle: which of its guns to use (auto = cannon for spawners/worms, machine gun for units)")]
 
 
+WaitType = Literal["full", "not_full", "empty", "not_empty", "time", "inactivity", "item_count", "fluid_count",
+                   "passenger_present", "passenger_not_present", "fuel_full"]
+
+
+class WaitCondition(BaseModel):
+    type: WaitType = Field(description="full/not_full/empty/not_empty: cargo; time: seconds since arrival; inactivity: "
+                                       "seconds without cargo moving; item_count/fluid_count: cargo amount of item; "
+                                       "passenger_present/passenger_not_present; fuel_full")
+    seconds: float | None = Field(None, gt=0, le=36000, description="time, inactivity: seconds")
+    item: str | None = Field(None, description="item_count: item name; fluid_count: fluid name")
+    compare: Literal[">", "<", "=", ">=", "<=", "!="] | None = Field(None, description="item/fluid_count (default >=)")
+    count: int | None = Field(None, ge=0, le=10_000_000, description="item/fluid_count: amount to compare with")
+    join: Literal["or", "and"] | None = Field(None, description="how it joins the condition before it (default or); "
+                                                                 "AND binds tighter: A or B and C = A or (B and C)")
+
+    @model_validator(mode="after")
+    def _needs(self) -> "WaitCondition":
+        if self.type in ("time", "inactivity") and self.seconds is None:
+            raise ValueError(f"{self.type} needs seconds")
+        if self.type in ("item_count", "fluid_count"):
+            if not self.item:
+                raise ValueError(f"{self.type} needs an item")
+            if self.count is None:
+                raise ValueError(f"{self.type} needs a count")
+        return self
+
+
 class TrainStop(BaseModel):
     station: str = Field(description="exact train stop name (case matters)")
-    wait: Literal["full", "empty"] | float | None = Field(None, description='"full", "empty" or seconds (default 5)')
+    wait: Literal["full", "empty"] | float | None = Field(None, description='shorthand: "full", "empty" or seconds '
+                                                                             "(default 5)")
+    conditions: list[WaitCondition] | None = Field(None, min_length=1, max_length=10, description=(
+        "instead of wait: wait conditions in order, e.g. [{type: empty}, {type: inactivity, seconds: 10, join: or}]"))
+
+    @model_validator(mode="after")
+    def _one_way(self) -> "TrainStop":
+        if self.wait is not None and self.conditions is not None:
+            raise ValueError("give either wait or conditions, not both")
+        return self
 
 
 def _tool_errors(fn):
@@ -175,7 +211,11 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "set_logistic_request": (0, 3, 5),
     "set_inserter_filter": (0, 3, 5),
     "predict_lane": (0, 3, 7),  # lane prediction, introduced in mod 0.3.7
+    "set_train_stop": (0, 3, 7),  # #9, introduced in mod 0.3.7
+    "place_rail_signal": (0, 3, 7),
 }
+# set_train_schedule exists since 0.2.x; its `conditions` need mod 0.3.7.
+SCHEDULE_CONDITIONS_MIN_MOD = (0, 3, 7)
 
 # Options of older tools that need a newer mod (the tool itself stays listed).
 RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
@@ -1238,10 +1278,38 @@ def register(app: MCPServer, game: Game) -> None:
         r = await game.call("exit_vehicle", {})
         return f"Out of the {r['exited']} at ({r['position']['x']:.1f}, {r['position']['y']:.1f})."
 
-    @tool("Set a train's schedule (existing stop names with wait conditions) and switch it to automatic.")
+    @tool("Set a train's schedule (existing stop names, in order) and switch it to automatic. Each stop waits by "
+          "the shorthand wait (\"full\", \"empty\" or seconds; default 5 s) or by conditions: a list of "
+          "{type, seconds?, item?, compare?, count?, join?} — full, not_full, empty, not_empty (cargo), time and "
+          "inactivity (seconds), item_count/fluid_count (item, compare, count), passenger_present, "
+          "passenger_not_present, fuel_full; join (\"or\" default, or \"and\") ties a condition to the one before, "
+          "AND binds tighter than OR (as in the game). Example: loader [{type: full}], unloader [{type: empty}, "
+          "{type: inactivity, seconds: 10, join: or}]. The reply lists every stop's conditions as the game took them.")
     async def set_train_schedule(train_id: int, stops: Annotated[list[TrainStop], Field(min_length=1, max_length=10)]) -> str:
-        r = await game.call("set_train_schedule", {"train_id": train_id, "stops": [s.model_dump() for s in stops]})
-        return f"Train #{r['train_id']} set to automatic with {r['stops']} stop(s)." + ("" if r.get("fueled") else " Its locomotives have no fuel.")
+        uses_conditions = any(s.conditions for s in stops)
+        if uses_conditions:
+            # An older mod would apply 5 s waits instead: learn the live version
+            # (binding reports it) before anything is sent, and refuse while unknown.
+            await game.bridge()
+            v = getattr(game, "mod_version", None)
+            if v is None:
+                raise ToolError(f"wait conditions need mod {fmt_version(SCHEDULE_CONDITIONS_MIN_MOD)}+ and the live "
+                                "game server's factorio-mcp version is unknown — use the wait shorthand "
+                                "(\"full\", \"empty\" or seconds), or update the server mod")
+            if v < SCHEDULE_CONDITIONS_MIN_MOD:
+                raise ToolError(f"wait conditions need mod {fmt_version(SCHEDULE_CONDITIONS_MIN_MOD)}+; the live game "
+                                f"server runs factorio-mcp {fmt_version(v)} — use the wait shorthand "
+                                "(\"full\", \"empty\" or seconds) until the server mod is updated")
+        r = await game.call("set_train_schedule", {"train_id": train_id,
+                                                   "stops": [s.model_dump(exclude_none=True) for s in stops]})
+        if uses_conditions and "schedule" not in r:
+            raise ToolError(f"Train #{r.get('train_id', train_id)}: the game server's mod is older than "
+                            f"{fmt_version(SCHEDULE_CONDITIONS_MIN_MOD)} and ignored the conditions (every stop now "
+                            "waits 5 s). Set the schedule again with the wait shorthand, or update the server mod.")
+        out = f"Train #{r['train_id']} set to automatic with {r['stops']} stop(s)."
+        for i, line in enumerate(as_list(r.get("schedule")), start=1):
+            out += f"\n  {i}. {line}"
+        return out + ("" if r.get("fueled") else "\nIts locomotives have no fuel.")
 
     @tool("Create a new body for your character at the spawn point (after death), with the scenario's respawn kit.")
     async def respawn() -> str:
@@ -1906,6 +1974,89 @@ def register(app: MCPServer, game: Game) -> None:
         if mode:
             task["mode"] = mode
         return await run_job(task, wait_s, replace)
+
+    @tool("Set a train stop's name, train limit and/or priority (walks within reach, like its GUI). Find it by "
+          "x, y or by its current name (stop; must be unique). trains_limit: how many trains may head there at "
+          "once (\"off\" removes the limit); priority 0–255 (default 50; trains prefer higher among stops of the "
+          "same name). Renaming does not change schedules naming the old name — the reply lists those trains of "
+          "your force (interrupts included); update_schedules=true renames the station in them too.")
+    async def set_train_stop(
+        x: float | None = None, y: float | None = None,
+        stop: Annotated[str | None, Field(description="the stop's current name, instead of x, y")] = None,
+        name: Annotated[str | None, Field(min_length=1, max_length=199, description="new name")] = None,
+        trains_limit: Annotated[int | Literal["off"] | None, Field(description='whole number >= 0, or "off"')] = None,
+        priority: Annotated[int | None, Field(ge=0, le=255)] = None,
+        update_schedules: bool = False,
+        wait_s: WaitS = None, replace: Replace = False,
+    ) -> str:
+        if name is None and trains_limit is None and priority is None:
+            raise ValueError("give a name, trains_limit and/or priority to set")
+        if isinstance(trains_limit, int) and trains_limit < 0:
+            raise ValueError('trains_limit must be >= 0, or "off" to remove the limit')
+        t = xy(x, y, "train stop")
+        if t and stop:
+            raise ValueError("give the stop's x, y or stop (its current name), not both")
+        if not t and not stop:
+            raise ValueError("give the stop's x, y or stop (its current name)")
+        task: dict[str, Any] = {"type": "set_train_stop"}
+        if t:
+            task["target"] = t
+        else:
+            task["stop"] = stop
+        if name is not None:
+            task["name"] = name
+        if trains_limit is not None:
+            task["trains_limit"] = trains_limit
+        if priority is not None:
+            task["priority"] = priority
+        if update_schedules:
+            task["update_schedules"] = True
+        return await run_job(task, wait_s, replace)
+
+    @tool("Place a rail signal (chain=true: chain signal) beside a straight north-south or east-west rail, for "
+          "trains travelling `travel` past it. Give a point on the track (x, y); the signal goes on the right-hand "
+          "side of that travel direction, facing the oncoming trains, exactly where the game takes it — a signal "
+          "only holds trains going its way, so two-way track needs one per direction. Checks the spot first "
+          "(dry_run=true only reports it). Builds as a job: walking, reach, the signal from your inventory "
+          "(auto-crafted if missing), trees felled.")
+    async def place_rail_signal(
+        x: Coord, y: Coord,
+        travel: Annotated[Literal["north", "east", "south", "west"], Field(
+            description="direction the trains drive when they pass the signal")],
+        chain: bool = False,
+        dry_run: bool = False,
+        wait_s: WaitS = None, replace: Replace = False,
+    ) -> str:
+        travel_dir = {"north": 0, "east": 4, "south": 8, "west": 12}[travel]
+        r = await game.call("plan_rail_signal", {"x": x, "y": y, "travel": travel_dir, "chain": chain})
+        names = {0: "north", 4: "east", 8: "south", 12: "west"}
+        rail = r.get("rail") or {}
+        lines = [f"{r['entity']} at ({r['x']:g}, {r['y']:g}) on the {r.get('side')} side of the rail at "
+                 f"({rail.get('x'):g}, {rail.get('y'):g}), facing {names.get(r.get('direction'), r.get('direction'))}: "
+                 f"holds trains travelling {r.get('travel')}."]
+        opp = r.get("opposite")
+        if opp:
+            lines.append(f"Opposite direction: a {opp['entity']} at ({opp['x']:g}, {opp['y']:g}) on the other side.")
+        status = r.get("status")
+        if status == "built":
+            lines.append("That signal is already there; nothing to do.")
+            return "\n".join(lines)
+        if status == "blocked":
+            raise ToolError("\n".join(lines) + f"\nNot placing: {r.get('reason') or 'the spot is blocked'}.")
+        have = int(r.get("have") or 0)
+        if have < 1:
+            lines.append(f"{r['item']}: not carried" + ("; will be hand-crafted." if r.get("craftable") else "."))
+        if status == "fell":
+            lines.append("A tree or rock is in the way; it is felled first.")
+        if dry_run:
+            lines.append("Dry run: nothing was built.")
+            return "\n".join(lines)
+        if have < 1 and not r.get("craftable"):
+            raise ToolError("\n".join(lines) + f"\nNot placing: you neither carry nor can craft a {r['item']}.")
+        task = {"type": "build_plan", "stop_on_error": True, "auto_craft": True, "steps": [
+            {"item": r["item"], "entity": r["entity"], "position": {"x": r["x"], "y": r["y"]},
+             "direction": r["direction"]}]}
+        return "\n".join(lines) + "\n" + await run_job(task, wait_s, replace)
 
     @tool("Persistent job: keep burner machines around a point fuelled from your inventory until cancelled. "
           "Replaces your current jobs.")
