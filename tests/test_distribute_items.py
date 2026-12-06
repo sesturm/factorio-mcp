@@ -15,7 +15,7 @@ from test_research_tools import FakeApp, FakeRcon, env
 from test_set_recipe import BindingGame, QueueGame, queued
 
 
-def reg(rcon, mod_version=(0, 3, 9)):
+def reg(rcon, mod_version=(0, 4, 0)):
     app = FakeApp()
     game = QueueGame(Bridge(rcon, "agent"), inbox=False)
     game.mod_version = mod_version
@@ -103,22 +103,22 @@ def test_limits_match_the_mod():
 
 # ---------------------------------------------------------------- version gate
 
-def test_gated_to_mod_039():
-    assert T.TOOL_MIN_MOD["distribute_items"] == (0, 3, 9)
+def test_gated_to_mod_040():
+    assert T.TOOL_MIN_MOD["distribute_items"] == (0, 4, 0)
 
 
 async def test_call_tool_gate_blocks_older_mod():
     from factorio_mcp.server import StrictMCPServer
 
     app = StrictMCPServer(name="t", version="0", game=FakeVersionGame((0, 3, 8)))
-    with pytest.raises(ToolError, match=r"distribute_items needs mod 0\.3\.9\+"):
+    with pytest.raises(ToolError, match=r"distribute_items needs mod 0\.4\.0\+"):
         await app.call_tool("distribute_items", {})
 
 
 async def test_tool_checks_the_version_after_bind():
     rcon = FakeRcon(plan_reply(), queued())
     registry, _ = reg_binding(rcon, (0, 3, 8))
-    with pytest.raises(ToolError, match=r"needs factorio-mcp mod 0\.3\.9"):
+    with pytest.raises(ToolError, match=r"needs factorio-mcp mod 0\.4\.0"):
         await registry["distribute_items"](**BASE, count=5)
     assert rcon.commands == []
 
@@ -128,7 +128,7 @@ async def test_run_plan_step_is_gated_before_anything_is_queued():
     registry, game = reg_binding(rcon, (0, 3, 8))
     steps = [T.PlanStep(type="craft", recipe="wood", count=1),
              T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=20, count=5)]
-    with pytest.raises(ToolError, match=r"needs factorio-mcp mod 0\.3\.9"):
+    with pytest.raises(ToolError, match=r"needs factorio-mcp mod 0\.4\.0"):
         await registry["run_plan"](steps=steps, wait_s=0, replace=True)
     assert rcon.commands == [] and game.new_queues == 0
 
@@ -145,7 +145,7 @@ async def test_description_names_the_minimum_mod():
 
     app.tool = tool
     T.register(app, QueueGame(Bridge(FakeRcon(), "agent"), inbox=False))
-    assert "0.3.9" in descs["distribute_items"]
+    assert "0.4.0" in descs["distribute_items"]
 
 
 # ------------------------------------------------------------ plan and queue
@@ -349,7 +349,7 @@ async def test_run_plan_description_names_step_minimums():
     app.tool = tool
     T.register(app, QueueGame(Bridge(FakeRcon(), "agent"), inbox=False))
     d = descs["run_plan"]
-    assert "pick_up needs mod 0.2.18" in d and "distribute needs mod 0.3.9" in d
+    assert "pick_up needs mod 0.2.18" in d and "distribute needs mod 0.4.0" in d
     assert "refuses the whole plan before anything is queued or replaced" in d
 
 

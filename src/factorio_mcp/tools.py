@@ -226,7 +226,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "predict_lane": (0, 3, 7),  # lane prediction, introduced in mod 0.3.7
     "set_train_stop": (0, 3, 7),  # #9, introduced in mod 0.3.7
     "place_rail_signal": (0, 3, 7),
-    "distribute_items": (0, 3, 9),  # #58, introduced in mod 0.3.9
+    "distribute_items": (0, 4, 0),  # #58, introduced in mod 0.4.0
 }
 # run_plan step types that are gated like their tool (a plan must not bypass the gate)
 STEP_TOOL = {"pick_up": "pick_up", "distribute": "distribute_items"}
@@ -1617,7 +1617,7 @@ def register(app: MCPServer, game: Game) -> None:
             raise ToolError(f"{tool_name} needs factorio-mcp mod {fmt_version(need)} on the game server (it runs "
                             f"{fmt_version(v)}) — ask the coordinator to update the server mod")
 
-    @tool("Put ONE item type into many of your own buildings in an area with one job (needs mod 0.3.9; older "
+    @tool("Put ONE item type into many of your own buildings in an area with one job (needs mod 0.4.0; older "
           "mods don't have it: the tool is hidden there and a call is refused with the version). Targets: your "
           "force's buildings on explored ground matching entity_name OR entity_type (one is required), within "
           f"radius (max {DISTRIBUTE_MAX_RADIUS}) around x,y (default: around you) or in the rectangle x1,y1,x2,y2 "
@@ -1922,7 +1922,7 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Queue a sequence of actions (craft, insert, extract, mine, place, set_recipe, rotate, walk_to, pick_up, "
           "distribute = distribute_items) as chained jobs. Step minimums: pick_up needs mod 0.2.18, distribute needs "
-          "mod 0.3.9; against an older mod an unsupported step refuses the whole plan before anything is queued or "
+          "mod 0.4.0; against an older mod an unsupported step refuses the whole plan before anything is queued or "
           "replaced. If one fails, the rest is cancelled, except that a step marked optional only reports its "
           "failure. Place steps for inserters can give drop_to / pickup_from instead of a direction (an inserter's "
           "direction is the side it PICKS UP FROM — facing north it picks from the north tile and drops south, not "
