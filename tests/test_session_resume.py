@@ -174,3 +174,124 @@ def test_rebinding_keeps_the_session():
         assert len(g._bridge.binds) == 2 and g._bridge.binds[0] == g._bridge.binds[1]
     finally:
         asyncio.run(g.close())
+
+
+# ------------------------------------------------------------ review follow-ups
+
+def test_names_differing_only_in_unsafe_characters_get_their_own_files():
+    """The mod tells "ore 1" and "ore_1" apart: so do the session files."""
+    assert sess.token_path("127.0.0.1:27015/ore 1") != sess.token_path("127.0.0.1:27015/ore_1")
+    a = sess.claim("127.0.0.1:27015/ore 1")
+    b = sess.claim("127.0.0.1:27015/ore_1")
+    try:
+        assert a.path is not None and b.path is not None and a.path != b.path
+    finally:
+        a.release()
+        b.release()
+
+
+class FailingFile:
+    """Wraps the token file: fsync (or flush and close) fail like a full disk."""
+
+    def __init__(self, fh, fail_close):
+        self._fh = fh
+        self._fail_close = fail_close
+
+    def __getattr__(self, name):
+        return getattr(self._fh, name)
+
+    def flush(self):
+        if self._fail_close:
+            raise OSError("disk full")
+        self._fh.flush()
+
+    def close(self):
+        self._fh.close()
+        if self._fail_close:
+            raise OSError("disk full")
+
+
+def test_a_failed_fsync_returns_a_token_other_than_the_written_one(monkeypatch):
+    """The written token is left behind unlocked: a later process may resume
+    it, so this process must not bind with it."""
+    def no_fsync(fd):
+        raise OSError("fsync failed")
+
+    monkeypatch.setattr(sess.os, "fsync", no_fsync)
+    c = sess.claim(KEY)
+    assert c.path is None and len(c.token) == 32
+    assert c.token != sess.token_path(KEY).read_text().strip()
+
+
+def test_a_failing_close_still_returns_a_token(monkeypatch):
+    real = sess.os.fdopen
+    monkeypatch.setattr(sess.os, "fdopen", lambda *a, **k: FailingFile(real(*a, **k), fail_close=True))
+    c = sess.claim(KEY)  # must not raise: storage trouble only costs the resume
+    assert c.path is None and len(c.token) == 32
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX permissions")
+def test_a_token_file_others_can_read_is_not_resumed(state_dir):
+    c = sess.claim(KEY)
+    path, token = c.path, c.token
+    c.release()
+    os.chmod(path, 0o644)
+    d = sess.claim(KEY)
+    try:
+        assert not d.resumed and d.token != token
+        assert (os.stat(path).st_mode & 0o077) == 0
+    finally:
+        d.release()
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="no O_NOFOLLOW")
+def test_a_symlinked_token_file_is_not_used(state_dir):
+    target = state_dir / "elsewhere"
+    target.write_text("a" * 32 + "\n")
+    path = sess.token_path(KEY)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+    c = sess.claim(KEY)
+    assert c.path is None and not c.resumed and c.token != "a" * 32
+    assert target.read_text() == "a" * 32 + "\n"
+
+
+class RefusingBind(BindRecorder):
+    """The first bind fails (wrong RCON password, unreachable server, ...)."""
+
+    fail = True
+
+    async def connect_and_bind(self, takeover=False):
+        if self.fail:
+            raise ConnectionError("rcon refused the password")
+        return await super().connect_and_bind(takeover)
+
+
+def test_a_process_that_never_bound_does_not_keep_the_token():
+    g = Game(Config(character="coal"))
+    g._bridge = RefusingBind(g._bridge.session)
+    with pytest.raises(ConnectionError):
+        asyncio.run(g.bridge())
+    other = sess.claim(g._queue_key())  # a correctly configured successor
+    try:
+        assert other.path is not None  # it owns the file: the failed process let go
+    finally:
+        other.release()
+    asyncio.run(g.close())
+
+
+def test_a_failed_rebind_keeps_the_token():
+    g = Game(Config(character="coal"))
+    g._bridge = RefusingBind(g._bridge.session)
+    g._bridge.fail = False
+    asyncio.run(g.bridge())
+    g.lost_binding()
+    g._bridge.fail = True
+    with pytest.raises(ConnectionError):
+        asyncio.run(g.bridge())
+    other = sess.claim(g._queue_key())
+    try:
+        assert other.path is None  # the mod knows our token: we keep it
+    finally:
+        other.release()
+        asyncio.run(g.close())

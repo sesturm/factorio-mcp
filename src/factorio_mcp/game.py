@@ -64,6 +64,7 @@ class Game:
         self._mod_version: tuple[int, ...] | None = None
         self._probe_at: float | None = None  # last version-probe attempt (monotonic)
         self._session: SessionClaim | None = None  # claimed at the first bind (session.py)
+        self._session_bound = False  # a bind with that session succeeded
         self._bridge.rebind = self._rebind
 
     # The job queue: every job this character is given joins one chain, so a
@@ -223,10 +224,15 @@ class Game:
                 try:
                     self._bound = await self._bridge.connect_and_bind(takeover=self.cfg.takeover)
                 except ModError as e:
+                    self._unclaim_unbound_session()
                     raise ModError(
                         f"cannot use the game at {self.cfg.host}:{self.cfg.port} as character "
                         f"'{self.cfg.character}': {e}"
                     ) from e
+                except BaseException:
+                    self._unclaim_unbound_session()
+                    raise
+                self._session_bound = True
                 body = self._bound["body"]
                 self._mod_version = parse_version(self._bound["ping"].get("mod_version"))
                 await self._check_restart(int(self._bound["ping"].get("tick") or 0))
@@ -250,6 +256,15 @@ class Game:
         self._bridge.session = self._session.token
         if self._session.resumed:
             log.info("resuming the previous session of %s", self.cfg.character)
+
+    def _unclaim_unbound_session(self) -> None:
+        """A process that never bound (wrong RCON password, unreachable
+        server, refused by the mod) must not keep the character's token from
+        a correctly configured successor: let it go, claim again next time.
+        Once bound, the mod knows our token and we keep it."""
+        if self._session is not None and not self._session_bound:
+            self._session.release()
+            self._session = None
 
     def lost_binding(self) -> None:
         self._bound = None
