@@ -285,12 +285,13 @@ local function split_even(list, n, f)
   for i = 1, rem do by_least[i][f] = by_least[i][f] + 1 end
 end
 
--- fill_to with too little: equal portions capped by each one's need, what is
--- left over goes round again; the last pieces to the least-filled.
+-- fill_to with too little: equal portions capped by each one's allocation
+-- cap (`cap`: what it can take now; its reported need `want` is kept apart),
+-- what is left over goes round again; the last pieces to the least-filled.
 local function split_capped(list, n)
   for _, t in ipairs(list) do t.share = 0 end
   local open = {}
-  for _, t in ipairs(list) do if t.want > 0 then open[#open + 1] = t end end
+  for _, t in ipairs(list) do if t.cap > 0 then open[#open + 1] = t end end
   local left = n
   while left > 0 and #open > 0 do
     local per = math.floor(left / #open)
@@ -301,10 +302,10 @@ local function split_capped(list, n)
     else
       local still = {}
       for _, t in ipairs(open) do
-        local give = math.min(per, t.want - t.share)
+        local give = math.min(per, t.cap - t.share)
         t.share = t.share + give
         left = left - give
-        if t.share < t.want then still[#still + 1] = t end
+        if t.share < t.cap then still[#still + 1] = t end
       end
       open = still
     end
@@ -423,6 +424,7 @@ local function make_plan(c, p, soft)
     requested = 0
     for _, t in ipairs(targets) do
       t.want = v.fill_to - t.holds
+      t.cap = t.want
       requested = requested + t.want
     end
     if requested <= held then
@@ -517,8 +519,15 @@ local function resplit(d, c)
     split_even(rest, left, "share")
   else
     for _, t in ipairs(rest) do
-      local inv, _, h = recheck(d, t, c)
-      t.want = inv and math.max(d.fill_to - h, 0) or 0
+      local inv, reason, h = recheck(d, t, c)
+      if inv then
+        t.cap = math.max(d.fill_to - h, 0)
+        t.want = t.cap
+      elseif reason == "already at fill_to" then
+        t.cap, t.want = 0, 0 -- a live count at fill_to clears its need
+      else
+        t.cap = 0 -- refused right now: no share, but its unmet need stays reported
+      end
     end
     split_capped(rest, left)
   end
@@ -600,6 +609,9 @@ function M.tick(task)
     local t = d.targets[d.idx]
     local inv, reason = recheck(d, t, c)
     if reason == "already at fill_to" then t.want = 0 end
+    -- short fill_to: a share re-split to 0 earlier (full then) is refreshed
+    -- from live deficits before it could be refused
+    if inv and d.scarce and t.share <= 0 then resplit(d, c) end
     if inv and t.share <= 0 and d.count and t.want <= 0 then
       -- count < targets: this one never had a share; no walk, no skip
       t.no_share = true

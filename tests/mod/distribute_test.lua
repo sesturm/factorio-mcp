@@ -814,5 +814,36 @@ do
     "limits: count 10001 refused")
 end
 
+-- 18. CodeRabbit round 2 (#63): short fill_to re-split, both cases together
+do
+  -- a target refused at re-split keeps its unmet need in the report
+  local a, b = boiler(10, 0, 9), boiler(20, 0, 0)
+  reset({ a, b }, { coal = 5 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = 10 }, function()
+    b._invs[defines.inventory.fuel].items.wood = 50 -- wood took B's slot after the plan
+  end)
+  check(holds(a, "coal") == 10 and holds(b, "coal") == 0 and char_items.coal == 4, "re-split need: A topped up, B refused")
+  check(has(r.detail, "PARTIAL") and has(r.detail, "Short by 10") and has(r.detail, "occupied (wood) (1)"),
+    "re-split need: B's unmet 10 stays in the totals (" .. tostring(r.detail) .. ")")
+
+  -- a share re-split to 0 is refreshed at the visit when a live deficit shows
+  local c2, d2 = boiler(10, 0, 0), boiler(20, 0, 9)
+  reset({ c2, d2 }, { coal = 5 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(), fill_to = 10 }
+  distribute.start(task)
+  d2._invs[defines.inventory.fuel].items.coal = 10 -- an inserter fills B before A gets its 4
+  local r2, burned = nil, false
+  for _ = 1, 50 do
+    if not burned and holds(c2, "coal") == 4 then
+      d2._invs[defines.inventory.fuel].items.coal = 9 -- B burns one
+      burned = true
+    end
+    r2 = distribute.tick(task)
+    if r2 then break end
+  end
+  check(holds(c2, "coal") == 4 and holds(d2, "coal") == 10 and char_items.coal == 0,
+    "zero share refreshed: B gets the last coal instead of 'out of items' (" .. tostring(r2 and r2.detail) .. ")")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)
