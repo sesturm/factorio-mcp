@@ -27,7 +27,7 @@ RETRY_SAFE = {
     "get_state", "check_inventory", "inspect", "analyze_factory", "scan_area", "can_place",
     "find_buildable_area", "describe_prototype", "production_stats", "list_trains", "list_blueprints",
     "read_blueprint", "import_blueprint", "export_blueprint", "route_belt", "route_pipe", "get_task",
-    "list_tasks", "layout_context", "map_overview",
+    "list_tasks", "layout_context", "map_overview", "plan_rail_signal",
 }
 # Waits between attempts after a connection failure: covers a server restart (~15 s).
 RETRY_DELAYS_S = (0.5, 2.0, 5.0, 10.0)

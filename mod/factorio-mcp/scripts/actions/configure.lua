@@ -5,10 +5,13 @@
 --                          character itself: no walking, needs the force's
 --                          character logistic requests)
 --   set_inserter_filter    an inserter's item filters and their mode
+--   set_train_stop         a train stop's name, train limit and priority
+--                          (0.3.7; found by position or by its current name)
 local companion = require("scripts.companion")
 local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
 local provenance = require("scripts.provenance")
+local vision = require("scripts.vision")
 
 local M = {}
 
@@ -249,6 +252,166 @@ function M.set_inserter_filter.tick(task)
     or string.format("%s %s", mode, table.concat(task.items, ", "))
   provenance.record(e, "filter: " .. text, task)
   return { status = "done", detail = string.format("%s at (%.1f, %.1f): %s", e.name, e.position.x, e.position.y, text) }
+end
+
+-- -------------------------------------------------------- set_train_stop
+
+M.set_train_stop = {}
+
+local MAX_STOP_NAME = 199
+local NO_LIMIT = 4294967295 -- what the game reports for "no train limit"
+
+local function known_stops(c)
+  return vision.filter_known(c.surface.find_entities_filtered({ type = "train-stop", force = c.force }), c.surface, c.force)
+end
+
+function M.set_train_stop.start(task)
+  local c = companion.require_companion()
+  if task.target ~= nil then validate_target(task, "set_train_stop") end
+  if task.name ~= nil then
+    if type(task.name) ~= "string" then error("name must be a string") end
+    task.name = task.name:match("^%s*(.-)%s*$")
+    if task.name == "" then error("name must not be empty") end
+    if #task.name > MAX_STOP_NAME then error("name is longer than " .. MAX_STOP_NAME .. " characters") end
+  end
+  if task.trains_limit ~= nil and task.trains_limit ~= "off" then
+    local n = tonumber(task.trains_limit)
+    if not n or n < 0 or n ~= math.floor(n) then
+      error('trains_limit must be a whole number >= 0, or "off" to remove the limit')
+    end
+    task.trains_limit = n
+  end
+  if task.priority ~= nil then
+    local n = tonumber(task.priority)
+    if not n or n < 0 or n > 255 or n ~= math.floor(n) then error("priority must be a whole number 0–255 (default 50)") end
+    task.priority = n
+  end
+  if task.name == nil and task.trains_limit == nil and task.priority == nil then
+    error("set_train_stop needs a name, trains_limit and/or priority to set")
+  end
+  if task.target == nil then
+    if type(task.stop) ~= "string" or task.stop == "" then
+      error("set_train_stop needs the stop's position (x, y) or its current name (stop)")
+    end
+    local found = {}
+    for _, s in ipairs(known_stops(c)) do
+      if s.valid and s.backer_name == task.stop then found[#found + 1] = s end
+    end
+    if #found == 0 then
+      error('no train stop called "' .. task.stop .. '" on explored ground — check list_trains (case matters)')
+    end
+    if #found > 1 then
+      local at = {}
+      for i, s in ipairs(found) do
+        if i > 5 then break end
+        at[#at + 1] = string.format("(%g, %g)", s.position.x, s.position.y)
+      end
+      error(string.format('%d train stops are called "%s" (%s) — give x, y of the one to change', #found, task.stop,
+        table.concat(at, ", ")))
+    end
+    task.target = { x = found[1].position.x, y = found[1].position.y }
+  end
+end
+
+-- trains (on this surface) whose schedule names `station`; optionally renamed
+local function trains_heading_for(surface, station, rename_to)
+  local ids = {}
+  for _, t in ipairs(game.train_manager.get_trains({ surface = surface })) do
+    pcall(function()
+      local sched = t.schedule
+      local hit = false
+      for _, rec in ipairs((sched and sched.records) or {}) do
+        if rec.station == station then
+          hit = true
+          if rename_to then rec.station = rename_to end
+        end
+      end
+      if hit then
+        if rename_to then t.schedule = sched end
+        ids[#ids + 1] = t.id
+      end
+    end)
+  end
+  table.sort(ids)
+  return ids
+end
+
+local function id_list(ids)
+  local out = {}
+  for i, id in ipairs(ids) do
+    if i > 8 then out[#out + 1] = "…" break end
+    out[#out + 1] = "#" .. id
+  end
+  return table.concat(out, ", ")
+end
+
+function M.set_train_stop.tick(task)
+  local c = companion.get()
+  if not c then return gone() end
+  local reached = approach.ensure(task, c, task.target, c.reach_distance)
+  if type(reached) == "table" then return reached end
+  if reached ~= "ok" then return nil end
+  local stop = c.surface.find_entities_filtered({ position = task.target, radius = 1.5, type = "train-stop", limit = 1 })[1]
+  if not stop then
+    return { status = "failed", detail = string.format("no train stop at (%.1f, %.1f)", task.target.x, task.target.y) }
+  end
+  if stop.force ~= c.force then return { status = "failed", detail = "that train stop isn't ours" } end
+  local parts, notes = {}, {}
+  local old = stop.backer_name
+  local result = { x = stop.position.x, y = stop.position.y, old_name = old }
+  if task.name ~= nil and task.name ~= old then
+    local ok = pcall(function() stop.backer_name = task.name end)
+    if not ok or stop.backer_name ~= task.name then
+      return { status = "failed", detail = "the game refused the name" }
+    end
+    parts[#parts + 1] = string.format('renamed "%s" -> "%s"', old, task.name)
+    local others = 0
+    for _, s in ipairs(known_stops(c)) do
+      if s.valid and s ~= stop and s.backer_name == old then others = others + 1 end
+    end
+    local ids = trains_heading_for(c.surface, old, task.update_schedules and task.name or nil)
+    if #ids > 0 and task.update_schedules then
+      notes[#notes + 1] = string.format('schedules of %d train(s) now name "%s" (%s)', #ids, task.name, id_list(ids))
+      result.schedules_updated = ids
+    elseif #ids > 0 then
+      notes[#notes + 1] = string.format('%d train(s) still head for "%s" (%s)%s — renaming a stop does not change '
+        .. "schedules; set them again, or rename with update_schedules=true", #ids, old, id_list(ids),
+        others == 0 and ", and no stop of that name is left" or string.format(" (%d other stop(s) keep that name)", others))
+      result.trains_on_old_name = ids
+    end
+    local same = 0
+    for _, s in ipairs(known_stops(c)) do
+      if s.valid and s ~= stop and s.backer_name == task.name then same = same + 1 end
+    end
+    if same > 0 then
+      notes[#notes + 1] = string.format('%d other stop(s) already carry the name "%s": trains pick any of them '
+        .. "(the train limit spreads them)", same, task.name)
+    end
+  elseif task.name ~= nil then
+    parts[#parts + 1] = string.format('name already "%s"', old)
+  end
+  if task.trains_limit ~= nil then
+    local ok = pcall(function()
+      if task.trains_limit == "off" then stop.trains_limit = nil else stop.trains_limit = task.trains_limit end
+    end)
+    if not ok then return { status = "failed", detail = "the game refused the train limit" } end
+  end
+  if task.priority ~= nil then
+    local ok = pcall(function() stop.train_stop_priority = task.priority end)
+    if not ok then return { status = "failed", detail = "the game refused the priority" } end
+  end
+  local limit, prio = nil, nil
+  pcall(function() limit = stop.trains_limit end)
+  pcall(function() prio = stop.train_stop_priority end)
+  if limit ~= nil and limit >= NO_LIMIT then limit = nil end
+  parts[#parts + 1] = limit and ("train limit " .. limit) or "no train limit"
+  if prio ~= nil then parts[#parts + 1] = "priority " .. prio end
+  result.name, result.trains_limit, result.priority = stop.backer_name, limit, prio
+  provenance.record(stop, "train stop: " .. table.concat(parts, ", "), task)
+  result.status = "done"
+  result.detail = string.format('train stop "%s" at (%g, %g): %s', stop.backer_name, stop.position.x, stop.position.y,
+    table.concat(parts, "; ")) .. (#notes > 0 and (". " .. table.concat(notes, ". ")) or "")
+  return result
 end
 
 return M

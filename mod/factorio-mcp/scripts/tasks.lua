@@ -53,6 +53,7 @@ local runners = {
   set_chest_limit = configure.set_chest_limit,
   set_logistic_request = configure.set_logistic_request,
   set_inserter_filter = configure.set_inserter_filter,
+  set_train_stop = configure.set_train_stop,
 }
 
 -- One lane (queue + active) per companion; tasks in different lanes run in
