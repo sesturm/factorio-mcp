@@ -44,7 +44,8 @@
 -- stretch, straight for room, or turning away to get out of a tight spot):
 -- the one that leaves it facing closest to the next stretch after it and one
 -- more move; ties go to turning toward it in the other gear, so it
--- alternates back and forward. A missed waypoint (no progress, stopped short
+-- usually alternates back and forward, but two moves in one gear are taken
+-- when that clearly turns it further (e.g. the other gear has no room). A missed waypoint (no progress, stopped short
 -- of it) shunts toward it first; when that can't help, the drive goes on as
 -- it would have without shunting. Every move and crawl is guarded in its own
 -- direction right before it starts and on every tick: wedge, the strip
@@ -1473,8 +1474,9 @@ end
 -- toward the next stretch, straight for room, or turning away to get out of
 -- a tight spot), the one that leaves the vehicle facing closest to it after
 -- this move and the best turning move after it; ties go to turning toward
--- it, in the other gear than the last move (so a manoeuvre alternates back
--- and forward). Returns {gear, turn, ticks} or nil and the building in the
+-- it, in the other gear than the last move (so a manoeuvre usually
+-- alternates back and forward; the same gear again wins only on a better
+-- score, e.g. when the other gear has no room). Returns {gear, turn, ticks} or nil and the building in the
 -- way of the most promising move.
 local function plan_move(c, car, s, target)
   local hl, hw = half_size(car)
