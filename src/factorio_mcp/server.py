@@ -6,6 +6,7 @@ import asyncio
 import logging
 import sys
 from contextlib import asynccontextmanager
+from importlib.metadata import version as _dist_version
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -142,7 +143,7 @@ def build_app(cfg: Config) -> MCPServer:
 
     app = StrictMCPServer(
         name="factorio-mcp",
-        version="0.1.0",
+        version=_dist_version("factorio-mcp"),  # the mod manifest version (pyproject.toml)
         instructions=instructions_for(cfg),
         lifespan=lifespan,
         game=game,
