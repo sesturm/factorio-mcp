@@ -63,7 +63,11 @@ local function reset()
   }
   c.get_item_count = function(name) return c.counts[name] or 0 end
   c.get_craftable_count = function() return c.craftable end
-  c.begin_crafting = function() return c.started_return end
+  c.begin_crafting = function(spec)
+    c.last_begin = spec
+    if c.on_begin then c.on_begin(spec) end
+    return c.started_return
+  end
   c.get_main_inventory = function()
     return {
       count_empty_stacks = function() return c.empty_stacks end,
@@ -114,8 +118,8 @@ c.crafting_queue = {
 task = { recipe = "stone-wall", count = 100 }
 craft.start(task)
 check(has(task._craft.note, "the queue holds 283 crafts now"), "craft: queue depth after begin is reported")
-check(has(task._craft.note, "auto-queued intermediates: copper-cable, electronic-circuit, inserter"),
-  "craft: intermediates are named (string and table recipe forms)")
+check(has(task._craft.note, "auto-queued intermediates: 23x copper-cable, 40x electronic-circuit, 120x inserter"),
+  "craft: intermediates are named with their craft counts (string and table recipe forms)")
 
 -- 3. near-full inventory warning at start
 reset()
@@ -221,5 +225,92 @@ c.counts["stone-brick"] = 10
 task = { recipe = "stone-wall", count = 100 }
 local ok, err = pcall(craft.start, task)
 check(not ok and has(tostring(err), "not from chests"), "craft: a zero-start error mentions the pocket rule")
+
+-- 11. item_count asks for a piece count: crafts round UP to whole recipe runs
+reset()
+c.started_return = 3
+task = { recipe = "small-electric-pole", item_count = 5 }
+craft.start(task)
+check(task.count == 3 and c.last_begin.count == 3, "craft: item_count=5 at 2 per craft starts 3 crafts")
+c.counts["small-electric-pole"] = 6
+r = advance(task)
+check(r and r.status == "done" and has(r.detail, "crafted 3x small-electric-pole -> 6 small-electric-pole (2 per craft; 5 requested"),
+  "craft: the done line states crafts and items made")
+check(has(r.detail, "5 requested, 1 extra from rounding up to whole crafts)"), "craft: the items request and the surplus are stated")
+
+-- 12. item_count wins over a count sent alongside it (the server sends both, for older mods)
+reset()
+c.started_return = 4
+task = { recipe = "small-electric-pole", item_count = 8, count = 999 }
+craft.start(task)
+check(task.count == 4 and c.last_begin.count == 4, "craft: item_count= decides the craft count")
+
+-- 13. the ingredients begin_crafting took (intermediates' raw inputs included) are reported
+reset()
+c.counts["copper-plate"] = 10
+c.counts["wood"] = 10
+c.started_return = 3
+c.on_begin = function(spec)
+  c.counts["copper-plate"] = c.counts["copper-plate"] - spec.count
+  c.counts["wood"] = c.counts["wood"] - spec.count
+end
+task = { recipe = "small-electric-pole", count = 3 }
+craft.start(task)
+check(has(task._craft.note, "took from your inventory: 3 copper-plate, 3 wood"), "craft: the start note lists ingredients taken")
+c.counts["small-electric-pole"] = 6
+r = advance(task)
+check(has(r.detail, "took from your inventory: 3 copper-plate, 3 wood"), "craft: the done line lists ingredients taken")
+
+-- 14. a partial start with item_count states crafts AND pieces
+reset()
+c.counts["copper-plate"] = 1
+c.counts["wood"] = 5
+c.craftable = 1
+c.started_return = 1
+task = { recipe = "small-electric-pole", item_count = 5 }
+craft.start(task)
+check(has(task._craft.note, "only started 1 of 3 crafts (2 of 5 requested small-electric-pole)"),
+  "craft: a partial item_count start names crafts and pieces")
+check(has(task._craft.note, "2x copper-plate"), "craft: the shortfall is for the rounded-up crafts")
+
+-- 15. item_count on a recipe without a clear main product is refused
+reset()
+c.force.recipes["two-things"] = {
+  enabled = true, category = "crafting", name = "two-things",
+  ingredients = {},
+  products = { { type = "item", name = "a", amount = 1 }, { type = "item", name = "b", amount = 1 } },
+}
+ok, err = pcall(craft.start, { recipe = "two-things", item_count = 3 })
+check(not ok and has(tostring(err), "use count"), "craft: item_count= without a main product asks for count")
+
+-- 16. an item_count past the per-job cap is refused BEFORE begin_crafting
+-- (a count is still capped as before); exactly MAX_COUNT crafts stays valid
+reset()
+c.started_return = 1000
+ok, err = pcall(craft.start, { recipe = "stone-wall", item_count = 1500 })
+check(not ok and has(tostring(err), "1000 crafts") and c.last_begin == nil,
+  "craft: item_count over the cap is refused before anything is consumed")
+reset()
+c.started_return = 1000
+task = { recipe = "stone-wall", item_count = 1000 }
+craft.start(task)
+check(task.count == 1000 and c.last_begin.count == 1000, "craft: item_count of exactly 1000 crafts is accepted")
+reset()
+c.started_return = 2001
+ok, err = pcall(craft.start, { recipe = "small-electric-pole", item_count = 2001 })
+check(not ok and c.last_begin == nil, "craft: 2001 poles = 1001 crafts is refused")
+
+-- 17. a ranged product without amount counts amount_max per craft, the same
+-- rule describe_prototype reports (so server and mod agree on the crafts)
+reset()
+c.force.recipes["ranged"] = {
+  enabled = true, category = "crafting", name = "ranged",
+  ingredients = {},
+  products = { { type = "item", name = "ranged", amount_min = 1, amount_max = 3 } },
+}
+c.started_return = 2
+task = { recipe = "ranged", item_count = 5, count = 2 }
+craft.start(task)
+check(task.count == 2 and c.last_begin.count == 2, "craft: amount_min=1/amount_max=3, item_count=5 -> 2 crafts")
 
 os.exit(failures == 0 and 0 or 1)

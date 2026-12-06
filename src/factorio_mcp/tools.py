@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import math
 import time
 from collections import Counter
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from . import checks
 from . import format as fmt
@@ -86,6 +87,8 @@ class PlanStep(BaseModel):
     recipe: str | None = Field(None, description="craft: the recipe to craft; place / set_recipe: the recipe to set on the machine")
     count: int | None = Field(None, ge=1, le=10000, description="craft: recipe executions (a belt craft makes 2); "
                               "mine: mining operations; wait_until: the item count to wait for")
+    item_count: int | None = Field(None, ge=1, le=100000, description="craft: pieces of the recipe's product wanted "
+                                   "instead of count, rounded up to whole crafts")
     seconds: float | None = Field(None, ge=0, le=3600, description="wait_until: wait this long")
     research: str | None = Field(None, description="wait_until: wait until this technology is researched")
     timeout_s: float | None = Field(None, ge=1, le=3600, description="wait_until: fail after this long (default 300)")
@@ -104,6 +107,12 @@ class PlanStep(BaseModel):
     fast_replace: bool | None = Field(None, description="place: swap one of your buildings standing there; the same item refreshes it (else the step fails)")
     radius: float | None = Field(None, ge=0.5, le=25, description="pick_up: sweep radius around the target in tiles (default 5)")
     clear: bool | None = Field(None, description="set_recipe: remove the machine's recipe instead of setting one")
+
+    @model_validator(mode="after")
+    def _one_craft_amount(self) -> "PlanStep":
+        if self.item_count is not None and self.count is not None:
+            raise ValueError("craft: give either count (recipe runs) or item_count (pieces), not both")
+        return self
 
 
 class LogisticRequest(BaseModel):
@@ -144,6 +153,8 @@ NO_INBOX = {"read_chat", "wait_for_events", "status"}
 # task type" — the pick_up skew: a 0.2.18-aware client advertised it against
 # the still-live 0.2.17 mod. Checked against Game.mod_version (set at bind,
 # or probed characterless when tools are listed before a bind).
+CRAFT_MAX = 1000  # crafts per craft job (the mod caps there too)
+
 TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "pick_up": (0, 2, 18),  # introduced in mod 0.2.18
     "list_technologies": (0, 2, 21),  # introduced in mod 0.2.21
@@ -1278,13 +1289,66 @@ def register(app: MCPServer, game: Game) -> None:
         return await run_job({"type": "place", "item": item, "position": {"x": x, "y": y}, "direction": direction,
                               "underground_type": underground_type, "fast_replace": fast_replace}, wait_s, replace)
 
+    async def craft_plan(recipe: str, count: int | None, item_count: int | None) -> tuple[int, str]:
+        """Recipe runs for a count or a piece request, and the reply line that
+        states crafts, expected items and the ingredient bill."""
+        r = await game.call("describe_prototype", {"names": [recipe]})
+        rp = (r.get(recipe) or {}).get("recipe")
+        if not rp:
+            raise ValueError(f"no recipe called '{recipe}' — check the name with describe_prototype")
+        products = {k: v for k, v in (rp.get("products") or {}).items() if v}
+        main = recipe if recipe in products else (next(iter(products)) if len(products) == 1 else None)
+        if item_count is not None:
+            if main is None:
+                raise ValueError(f"{recipe} has no single main product to count items of — use count (recipe runs) instead")
+            crafts = math.ceil(item_count / products[main])
+        else:
+            crafts = count or 1
+        if crafts > CRAFT_MAX:
+            raise ValueError(f"{item_count} {main} needs {crafts} crafts; a craft job takes at most {CRAFT_MAX} crafts "
+                             f"— split it into several jobs")
+        made = []
+        for name, per in products.items():
+            bit = f"{fmt.num(per * crafts)} {name}"
+            notes = [f"{fmt.num(per)} per craft"] if per != 1 else []
+            if item_count is not None and name == main:
+                notes.append(f"{item_count} requested")
+                extra = per * crafts - item_count
+                if extra > 0:
+                    notes[-1] += f", {fmt.num(extra)} extra from rounding up to whole crafts"
+            made.append(bit + (f" ({'; '.join(notes)})" if notes else ""))
+        line = f"{crafts} craft{'' if crafts == 1 else 's'} of {recipe} -> {', '.join(made)}"
+        ings = rp.get("ingredients") or {}
+        if ings:
+            line += ("; ingredients for these crafts: " + ", ".join(f"{fmt.num(n * crafts)} {k}" for k, n in ings.items())
+                     + " from what you carry (a missing intermediate is hand-crafted from its own ingredients; the "
+                     "done report lists what was actually taken)")
+        if item_count is None and any(per != 1 for per in products.values()):
+            line += ". Note: count = recipe runs, not pieces; item_count asks for pieces"
+        return crafts, line + "."
+
     @tool("Hand-craft with your character's crafting queue (real crafting time; missing intermediates are queued too "
-          "and reported). count is the number of recipe executions: one transport-belt craft makes 2 belts, one "
-          "copper-cable craft makes 2 cables. Ingredients come from what you carry, not from chests; completion "
-          "reports items made vs items in pocket, and the job fails with instructions if results can't fit.")
-    async def craft_items(recipe: str, count: Annotated[int, Field(ge=1, le=1000)] = 1,
+          "and reported). Give EITHER count = recipe executions (default 1; one transport-belt craft makes 2 belts, "
+          "one copper-cable craft makes 2 cables) OR item_count = pieces of the product wanted (rounded up to whole "
+          "crafts: item_count=5 belts runs 3 crafts, 6 belts). The reply states crafts, expected items and the "
+          "ingredient bill. Ingredients come from what you carry, not from chests; completion reports crafts, items "
+          "made vs items in pocket, ingredients taken and any partial start, and the job fails with instructions if "
+          "results can't fit.")
+    async def craft_items(recipe: str,
+                          count: Annotated[int | None, Field(ge=1, le=CRAFT_MAX, description="recipe executions (default 1)")] = None,
+                          item_count: Annotated[int | None, Field(ge=1, le=100000, description="pieces of the product wanted, instead of count")] = None,
                           wait_s: WaitS = None, replace: Replace = False) -> str:
-        return await run_job({"type": "craft", "recipe": recipe, "count": count}, wait_s, replace)
+        if count is not None and item_count is not None:
+            raise ValueError("give either count (recipe runs) or item_count (pieces), not both")
+        crafts, line = await craft_plan(recipe, count, item_count)
+        task: dict[str, Any] = {"type": "craft", "recipe": recipe, "count": crafts}
+        if item_count is not None:
+            task["item_count"] = item_count  # count goes along: a mod before 0.3.7 ignores item_count
+        try:
+            out = await run_job(task, wait_s, replace)
+        except (ToolError, ModError) as e:
+            raise ToolError(f"{e}\nPlan was: {line}") from e
+        return f"Plan: {line}\n{out}"
 
     @tool("Free your inventory: move everything EXCEPT the kept items into the container at x,y (walks within reach; "
           "one insert job). Use before demolishing or picking up a lot. Equipped gun/ammo/armor are not touched.")
@@ -1535,6 +1599,24 @@ def register(app: MCPServer, game: Game) -> None:
           "where it drops). Waits for the last one up to wait_s and then lists every step's outcome.")
     async def run_plan(steps: Annotated[list[PlanStep], Field(min_length=1, max_length=25)],
                        wait_s: WaitS = None, replace: Replace = False) -> str:
+        # piece counts -> recipe runs, all resolved before anything is queued
+        craft_counts: dict[int, int] = {}
+        craft_lines: list[str] = []
+        for i, s in enumerate(steps):
+            if s.type == "craft" and s.item_count is not None:
+                if not s.recipe:
+                    raise ValueError(f"step {i + 1}: a craft step needs a recipe")
+                craft_counts[i], line = await craft_plan(s.recipe, None, s.item_count)
+                craft_lines.append(f"Step {i + 1} plan: {line}")
+        try:
+            out = await queue_plan(steps, craft_counts, wait_s, replace)
+        except (ToolError, ModError) as e:
+            if not craft_lines:
+                raise
+            raise ToolError(f"{e}\n" + "\n".join(ln.replace(" plan: ", " plan was: ", 1) for ln in craft_lines)) from e
+        return "\n".join(craft_lines + [out])
+
+    async def queue_plan(steps: list[PlanStep], craft_counts: dict[int, int], wait_s: WaitS, replace: Replace) -> str:
         b = await game.bridge()
         if any(s.clear for s in steps):
             await need_recipe_clear_mod()  # before replace drops the queue or any step runs
@@ -1550,6 +1632,8 @@ def register(app: MCPServer, game: Game) -> None:
                 if s.x is None or s.y is None:
                     raise ValueError(f"step {i + 1}: give x and y with drop_to / pickup_from")
                 d["direction"] = resolve_direction(s.x, s.y, s.direction, s.drop_to, s.pickup_from)
+            if i in craft_counts:
+                d["count"] = craft_counts[i]
             x, y = d.pop("x", None), d.pop("y", None)
             if x is not None and y is not None:
                 d["position" if s.type == "place" else ("at" if s.type == "wait_until" else "target")] = {"x": x, "y": y}

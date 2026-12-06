@@ -4,7 +4,9 @@
 -- EXECUTIONS: one craft of a multi-output recipe (transport-belt,
 -- copper-cable) yields its recipe result per craft, and the done report
 -- states items MADE separately from items in POCKET, because the character
--- can use items while the queue runs.
+-- can use items while the queue runs. item_count = N (0.3.7) asks for a piece
+-- count of the recipe's main product instead: the craft count is rounded UP
+-- to whole recipe runs and the report names the surplus.
 local companion = require("scripts.companion")
 local compat = require("scripts.compat")
 local events = require("scripts.events")
@@ -37,16 +39,34 @@ local function missing_ingredients(c, recipe, count)
   return table.concat(parts, ", ")
 end
 
+-- The item a piece count refers to: the product named like the recipe, else
+-- the only item product. nil for recipes without a clear main product.
+local function main_product(product_names, recipe_name)
+  for _, n in ipairs(product_names) do
+    if n == recipe_name then return n end
+  end
+  if #product_names == 1 then return product_names[1] end
+  return nil
+end
+
+-- "3 copper-plate, 3 wood" for what left the inventory between two snapshots.
+local function taken_text(before, after)
+  local parts = {}
+  for k, v in pairs(before) do
+    local d = v - (after[k] or 0)
+    if d > 0 then parts[#parts + 1] = { k = k, d = d } end
+  end
+  table.sort(parts, function(a, b) return a.k < b.k end)
+  local out = {}
+  for i, p in ipairs(parts) do out[i] = string.format("%d %s", p.d, p.k) end
+  return table.concat(out, ", ")
+end
+
 function M.start(task)
   local c = companion.require_companion()
   if type(task.recipe) ~= "string" then
     error("craft requires recipe = <recipe name>")
   end
-  local count = math.floor(tonumber(task.count) or 1)
-  if count < 1 then count = 1 end
-  local capped = count > MAX_COUNT
-  if capped then count = MAX_COUNT end
-  task.count = count
 
   local r = c.force.recipes[task.recipe]
   if not r then
@@ -59,11 +79,41 @@ function M.start(task)
   local product_names, product_amounts, before, inv_before = {}, {}, {}, nil
   for _, p in ipairs(r.products or {}) do
     if p.type == "item" then
-      product_names[#product_names + 1] = p.name
-      product_amounts[p.name] = p.amount or 1
-      before[p.name] = c.get_item_count(p.name)
+      -- per-craft yield: the same rule describe_prototype reports (amount,
+      -- else amount_max, summed over repeated entries), so the server's
+      -- craft count for item_count and this one agree
+      if not product_amounts[p.name] then
+        product_names[#product_names + 1] = p.name
+        before[p.name] = c.get_item_count(p.name)
+      end
+      product_amounts[p.name] = (product_amounts[p.name] or 0) + (p.amount or p.amount_max or 1)
     end
   end
+
+  -- item_count = a piece count: round up to whole crafts of the main product
+  local want_items, main = nil, nil
+  if task.item_count ~= nil then
+    want_items = math.floor(tonumber(task.item_count) or 0)
+    if want_items < 1 then error("craft: item_count must be at least 1") end
+    main = main_product(product_names, task.recipe)
+    if not main then
+      error("craft: " .. task.recipe .. " has no single main product to count items of — use count (recipe runs) instead")
+    end
+    local per = product_amounts[main]
+    if not per or per <= 0 then per = 1 end
+    task.count = math.ceil(want_items / per)
+    if task.count > MAX_COUNT then
+      error(string.format("craft: %d %s needs %d crafts; a craft job takes at most %d crafts — split it into "
+        .. "several jobs", want_items, main, task.count, MAX_COUNT))
+    end
+  end
+
+  local count = math.floor(tonumber(task.count) or 1)
+  if count < 1 then count = 1 end
+  local capped = count > MAX_COUNT
+  if capped then count = MAX_COUNT end
+  task.count = count
+
   pcall(function() inv_before = items.inventory_map(c.get_main_inventory()) end)
 
   -- How many the engine could craft right now through the whole ingredient
@@ -88,11 +138,20 @@ function M.start(task)
     error("can't craft " .. task.recipe .. " — this recipe can't be crafted by hand (category " .. table.concat(compat.recipe_categories(r), "/") .. ")")
   end
 
+  -- What begin_crafting took from the inventory: the requested crafts' and
+  -- the auto-queued intermediates' ingredients, all spent up front.
+  local taken = ""
+  pcall(function() taken = taken_text(inv_before or {}, items.inventory_map(c.get_main_inventory())) end)
+
   local note = capped and string.format(" (capped at %d per job)", MAX_COUNT) or ""
   if started < count then
-    note = string.format(" (only started %d of %d — the ingredient chain, intermediates included, had materials "
-      .. "for %d; directly short: %s. Crafts draw from what you carry, not from chests)",
-      started, count, chainable or started, missing ~= "" and missing or "not enough materials")
+    local pieces = ""
+    if want_items then
+      pieces = string.format(" (%d of %d requested %s)", started * product_amounts[main], want_items, main)
+    end
+    note = string.format(" (only started %d of %d crafts%s — the ingredient chain, intermediates included, had "
+      .. "materials for %d; directly short: %s. Crafts draw from what you carry, not from chests)",
+      started, count, pieces, chainable or started, missing ~= "" and missing or "not enough materials")
   end
 
   -- What the engine auto-queued on top of the requested crafts (crafting a
@@ -110,12 +169,16 @@ function M.start(task)
         else
           pcall(function() rn = q.recipe.name end)
         end
-        if rn and rn ~= task.recipe then names[rn] = true end
+        if rn and rn ~= task.recipe then names[rn] = (names[rn] or 0) + (tonumber(q.count) or 0) end
       end
     end)
+    local keys = {}
+    for n in pairs(names) do keys[#keys + 1] = n end
+    table.sort(keys)
     local list = {}
-    for n in pairs(names) do list[#list + 1] = n end
-    table.sort(list)
+    for i, n in ipairs(keys) do
+      list[i] = names[n] > 0 and string.format("%dx %s", names[n], n) or n
+    end
     if #list > 4 then
       for i = #list, 5, -1 do list[i] = nil end
       list[#list + 1] = "..."
@@ -132,9 +195,12 @@ function M.start(task)
     end
   end)
 
+  local taken_note = taken ~= "" and ("; took from your inventory: " .. taken) or ""
   task._craft = {
     started = started,
-    note = note .. depth_note .. room_note,
+    want_items = want_items,
+    main = main,
+    note = note .. depth_note .. taken_note .. room_note,
     product_names = product_names,
     product_amounts = product_amounts,
     products_before = before,
@@ -194,6 +260,11 @@ function M.tick(task)
     local gained = c.get_item_count(name) - s.products_before[name]
     stats.record_produced(c, name, made)
     local each = per > 1 and string.format(" (%d per craft)", per) or ""
+    if s.want_items and name == s.main and made >= s.want_items then
+      local extra = made - s.want_items
+      each = string.format(" (%s%d requested%s)", per > 1 and string.format("%d per craft; ", per) or "",
+        s.want_items, extra > 0 and string.format(", %d extra from rounding up to whole crafts", extra) or "")
+    end
     made_parts[#made_parts + 1] = string.format("%d %s%s", made, name, each)
     if gained ~= made then
       pocket_parts[#pocket_parts + 1] = string.format("%s %+d in pocket", name, gained)
