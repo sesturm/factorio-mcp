@@ -117,12 +117,12 @@ function M.ammo_profile(name)
     local item = prototypes.item[name]
     local at = item and (item.get_ammo_type("vehicle") or item.get_ammo_type())
     if at then
-      found = true
       if type(at.action) ~= "table" then error("no ammo action") end
       scan_trigger(at.action, out, 0, {})
+      found = true -- only once the ammo type was read
     end
   end)
-  if not found or not read or out.incomplete then
+  if not found or out.incomplete then
     -- prototype data missing or partly unreadable: go by the name (all
     -- cannon shells fly, explosive ones blast)
     local known = false
@@ -135,6 +135,7 @@ function M.ammo_profile(name)
     if out.incomplete and not known then
       out.splash = math.max(out.splash, UNKNOWN_SPLASH) -- a projectile, effects unknown: assume a blast
     end
+    -- no readable ammo type (missing, unreadable action, scan error) and no rule: hold fire
     if not found and not known then out.unclassified = true end
   end
   out.incomplete = nil

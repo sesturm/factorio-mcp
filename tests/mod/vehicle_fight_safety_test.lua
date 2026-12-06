@@ -56,6 +56,7 @@ _G.prototypes = {
     -- a modded shell: its name matches no fallback rule, its blast comes from the prototype only
     -- ammo the mod cannot fully read: an ammo type that throws, a projectile without a prototype
     ["mystery-ammo"] = { name = "mystery-ammo", type = "ammo", get_ammo_type = function() error("no ammo type") end },
+    ["junk-load"] = { name = "junk-load", type = "ammo", get_ammo_type = function() return { action = "broken" } end },
     ["odd-slug"] = { name = "odd-slug", type = "ammo", get_ammo_type = projectile_ammo("missing-projectile") },
     ["heavy-slug"] = { name = "heavy-slug", type = "ammo", get_ammo_type = projectile_ammo("heavy-slug-projectile") },
     ["cannon-shell"] = { name = "cannon-shell", type = "ammo", get_ammo_type = projectile_ammo("cannon-projectile") },
@@ -227,6 +228,12 @@ do
   hz = vf.fire_hazard(c, car, { index = 1, name = "tank-cannon", range = 30, ammo = 5, ammo_name = "odd-slug" },
     { x = 5000, y = -20 })
   check(hz == nil, "fire_hazard: conservatively classified ammo still fires with nothing of ours near")
+  -- an ammo type whose action can't be read, and a name no rule knows: unclassified, hold fire
+  local junk = vf.ammo_profile("junk-load")
+  check(junk.unclassified, "ammo_profile: unreadable ammo action and unknown name -> unclassified")
+  hz = vf.fire_hazard(c, car, { index = 1, name = "tank-cannon", range = 30, ammo = 5, ammo_name = "junk-load" },
+    { x = 5000, y = -20 })
+  check(hz and has(hz, "junk-load"), "fire_hazard: unreadable ammo action holds fire ('" .. tostring(hz) .. "')")
 end
 
 -- -------------------------------------------------------------- blast radius at the target
