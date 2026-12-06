@@ -1486,6 +1486,9 @@ def register(app: MCPServer, game: Game) -> None:
           f"reports its shunting moves. Shunting needs mod {fmt_version(DRIVE_SHUNT_MIN_MOD)}; with older mods "
           "such a corner ends in re-routing and then 'kept losing the route' or a report naming the building in "
           "the way. "
+          "A building whose collision data can't be read counts as solid: it stops there and says so, without "
+          "backing off, shunting or re-routing around it; a vehicle whose own collision data can't be read isn't "
+          f"driven at all (mod {fmt_version(DRIVE_SHUNT_MIN_MOD)}). "
           "Route and guard need mod 0.3.7; older mods steer straight.")
     async def drive_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=2, le=15)] = 3,
                        wait_s: WaitS = None, replace: Replace = False) -> str:

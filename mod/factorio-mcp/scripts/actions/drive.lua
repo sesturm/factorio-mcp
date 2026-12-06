@@ -696,6 +696,7 @@ local function unreadable_result(c, car)
     detail = string.format(
       "stopped the %s at (%.1f, %.1f): its collision data can't be read, so the guard can't tell what it would "
       .. "hit and I won't drive it — exit_vehicle and walk", car.name, car.position.x, car.position.y),
+    unreadable = true,
   }
 end
 
@@ -714,6 +715,8 @@ local function blocked_result(c, car, hit, goal, unreadable)
       car.name, car.position.x, car.position.y, hit.name, hit.position.x, hit.position.y,
       unreadable and UNKNOWN_NOTE or "", goal.x, goal.y),
     blocked = { name = hit.name, x = hit.position.x, y = hit.position.y, unreadable = unreadable or nil },
+    -- unknown data: the drive holds here, no manoeuvre or new route around it
+    unreadable = unreadable or nil,
   }
 end
 
@@ -928,6 +931,8 @@ end
 -- where the route's box doesn't fit, else the route itself from the open
 -- spot at (or right by) the vehicle. Returns a failure table or nil.
 local function request_route(c, car, task, d)
+  -- the open-spot search can't see for it either: say why (#74), not "boxed in"
+  if guard_blind(car) then return unreadable_result(c, car) end
   if d.escape then
     local half = escape_half(car, d.escape.level)
     if d.escape.probe then
@@ -1076,6 +1081,24 @@ end
 local function drive_leg(c, car, goal, arrive, d, opts)
   if d.escape and d.gear == -1 then return M.steer_back(c, car, goal, arrive, d.steer, opts) end
   return M.steer(c, car, goal, arrive, d.steer, opts)
+end
+
+-- An unexpected stop right after driving: it hit something. If that is an
+-- own building, the drive ends at once instead of pushing on (pushing at a
+-- standstill keeps damaging it). `min_speed` (tiles/tick, default 0.015):
+-- the speed it was driving at that counts (shunting crawls, and coasts at
+-- crawl speed, so there coasting counts too). Returns
+-- the building (or nil), and whether it stopped short at all.
+local function contact(c, car, d, min_speed)
+  local acc = defines.riding.acceleration
+  if d.cmd_tick and game.tick - d.cmd_tick <= 2 and math.abs(d.cmd_speed or 0) > (min_speed or 0.015)
+    and math.abs(car.speed) < 0.002 and (d.cmd_acc == acc.accelerating or d.cmd_acc == acc.reversing
+      -- a crawl coasts at its speed: stopping dead from there is a hit too
+      or (min_speed and d.cmd_acc == acc.nothing)) then
+    d.cmd_tick = nil
+    return M.touching(c, car), true
+  end
+  return nil, false
 end
 
 -- Start shunting toward `heading` at `at` (a corner, or a missed waypoint).
@@ -1235,6 +1258,12 @@ function M.follow_route(c, car, task, d)
     if stop then return r end
   end
 
+  -- a bump by the route's last command ends the drive before anything else
+  -- is decided: steering checks it too, but a hand-over to shunting or a
+  -- fresh route would skip it
+  local bump = contact(c, car, d.steer or {})
+  if bump then return touched_result(c, car, bump) end
+
   -- phase "route": pure pursuit along the waypoints (not past a corner the
   -- vehicle has to shunt at)
   local path, pos = d.path, car.position
@@ -1293,8 +1322,10 @@ function M.follow_route(c, car, task, d)
     r = drive_leg(c, car, path[d.wp], 1, d, { pass_through = true, final = task.target })
     if r == "arrived" then r = nil end
   end
-  if type(r) == "table" and r.status == "failed" and not r.wedged and not r.detail:find("out of fuel", 1, true)
-    and d.phase == "route" and shunt_missed(c, car, d, r) then
+  -- wedged, bumped, out of fuel or unknown collision data: no recovery
+  local recoverable = type(r) == "table" and r.status == "failed" and not r.wedged and not r.unreadable
+    and not r.detail:find("out of fuel", 1, true)
+  if recoverable and d.phase == "route" and shunt_missed(c, car, d, r) then
     -- stopped short of the waypoint by a building or stuck: shunt to face it
     -- first (once per waypoint), then the route goes on
     local stop
@@ -1302,29 +1333,11 @@ function M.follow_route(c, car, task, d)
     if stop then return r end
     return nil
   end
-  if type(r) == "table" and r.status == "failed" and not r.wedged and not r.detail:find("out of fuel", 1, true) then
+  if recoverable then
     -- blocked or stuck: a fresh route from here, a few times
     return repath_or_fail(c, car, task, d, r)
   end
   return r
-end
-
--- An unexpected stop right after driving: it hit something. If that is an
--- own building, the drive ends at once instead of pushing on (pushing at a
--- standstill keeps damaging it). `min_speed` (tiles/tick, default 0.015):
--- the speed it was driving at that counts (shunting crawls, and coasts at
--- crawl speed, so there coasting counts too). Returns
--- the building (or nil), and whether it stopped short at all.
-local function contact(c, car, d, min_speed)
-  local acc = defines.riding.acceleration
-  if d.cmd_tick and game.tick - d.cmd_tick <= 2 and math.abs(d.cmd_speed or 0) > (min_speed or 0.015)
-    and math.abs(car.speed) < 0.002 and (d.cmd_acc == acc.accelerating or d.cmd_acc == acc.reversing
-      -- a crawl coasts at its speed: stopping dead from there is a hit too
-      or (min_speed and d.cmd_acc == acc.nothing)) then
-    d.cmd_tick = nil
-    return M.touching(c, car), true
-  end
-  return nil, false
 end
 
 -- The riding direction for a steering (1 = right, -1 = left, nil/0 = straight).
@@ -1376,10 +1389,11 @@ local function shunt_failed(c, car, d, s, why)
   local near = not hit and nearest_own(c, car) or nil
   local what
   if hit then
-    what = string.format("the building in the way is your %s at (%.1f, %.1f)", hit.name, hit.position.x, hit.position.y)
+    what = string.format("the building in the way is your %s at (%.1f, %.1f)%s", hit.name, hit.position.x,
+      hit.position.y, unknown_note(car, hit))
   elseif near then
-    what = string.format("the nearest own building is your %s at (%.1f, %.1f)", near.name, near.position.x,
-      near.position.y)
+    what = string.format("the nearest own building is your %s at (%.1f, %.1f)%s", near.name, near.position.x,
+      near.position.y, unknown_note(car, near))
   else
     what = "no building of yours is in reach (trees, rocks, water or cliffs?)"
   end
@@ -1688,6 +1702,11 @@ function M.shunt_tick(c, car, d)
     s.goal = { x = car.position.x + fx * (2 * hl + 1), y = car.position.y + fy * (2 * hl + 1) }
     return nil
   end
+  -- a guard tripped on an own building counted solid only because its mask
+  -- can't be read: hold here, no moves around unknown data (#74)
+  if s.hit and s.hit.valid and unknown_note(car, s.hit) ~= "" then
+    return shunt_failed(c, car, d, s, "a building in the way can't be read")
+  end
   local out_of_moves
   if s.moves >= SHUNT_MAX_PER_CORNER then
     out_of_moves = string.format(
@@ -1881,6 +1900,9 @@ function M.steer(c, car, goal, arrive_within, d, opts)
         ride(c, car, d, acc.braking, steer)
         return nil
       end
+      -- counted solid only because its mask can't be read: hold and say so,
+      -- no backing off around unknown data (#74)
+      if unknown_note(car, hit) ~= "" then return blocked_result(c, car, hit, (opts and opts.final) or goal, true) end
       -- standing in front of it: back off straight (guarded) to get room to
       -- turn, twice at most, else give up here
       d.reversals = (d.reversals or 0) + 1

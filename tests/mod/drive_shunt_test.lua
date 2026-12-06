@@ -783,21 +783,37 @@ do -- a valid own building whose collision mask can't be read counts as solid (#
   check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read"),
     "unreadable obstacle mask: steer stops and says why ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
   check(drive.box_free(c, car, { x = 0, y = -2.2 }, 1) == false, "unreadable obstacle mask: no open spot there")
+  -- the read itself raises (a prototype that errors on the key): the same, no error out of the guard
+  reset(TANK, 0, 0, 0)
+  local raising = building("small-electric-pole", 0, -2.2, 0.15)
+  raising.prototype = setmetatable({}, { __index = function(_, k) error("no key " .. tostring(k)) end })
+  strict(raising)
+  local ok, h = pcall(drive.blocker, c, car, 1, 3)
+  check(ok and h == raising, "raising obstacle mask: the lane guard counts it (" .. tostring(ok) .. ", " .. tostring(h) .. ")")
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
+  local ok2, r2 = pcall(drive.steer, c, car, { x = 0, y = -20 }, 1, { reversals = 2 })
+  check(ok2 and type(r2) == "table" and r2.status == "failed" and has(r2.detail, "can't be read")
+    and c.riding_state.acceleration == acc.braking,
+    "raising obstacle mask: steer stops, brakes and says why ('" .. tostring(type(r2) == "table" and r2.detail or r2) .. "')")
 end
 
 do -- a vehicle whose own collision mask can't be read is not driven at all (#74), normal driving included
   reset(TANK, 0, 0, 0)
   car.prototype = { collision_box = TANK.collision_box, rotation_speed = 0.0035, tank_driving = true }
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
   local r = drive.steer(c, car, { x = 0, y = -20 }, 1, {})
   check(type(r) == "table" and r.status == "failed" and has(r.detail, "collision data can't be read")
     and c.riding_state.acceleration == acc.braking, "unreadable vehicle mask: steer refuses ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  c.riding_state = { acceleration = acc.reversing, direction = rdir.straight }
   r = drive.steer_back(c, car, { x = 0, y = 20 }, 1, {})
-  check(type(r) == "table" and has(r.detail, "collision data can't be read"), "unreadable vehicle mask: steer_back refuses")
+  check(type(r) == "table" and has(r.detail, "collision data can't be read") and c.riding_state.acceleration == acc.braking,
+    "unreadable vehicle mask: steer_back refuses and brakes")
 end
 
 do -- a vehicle whose collision box can't be read: the guards can't size it, so it isn't driven (#74)
   reset(TANK, 0, 0, 0)
   car.prototype = { collision_mask = VEHICLE_MASK, rotation_speed = 0.0035, tank_driving = true }
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
   local r = drive.steer(c, car, { x = 0, y = -20 }, 1, {})
   check(type(r) == "table" and has(r.detail, "collision data can't be read") and c.riding_state.acceleration == acc.braking,
     "unreadable vehicle box: steer refuses ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
@@ -807,14 +823,34 @@ do -- unreadable vehicle mask: no crawl up to the corner either (checked before 
   reset(TANK, 0, 0, 0)
   car.prototype = { collision_box = TANK.collision_box, rotation_speed = 0.0035, tank_driving = true }
   local d = shunt_state("corner", "stop", { approached = false, moves = 0 })
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
   local r = drive.shunt_tick(c, car, d)
   check(type(r) == "table" and has(r.detail, "collision data can't be read") and c.riding_state.acceleration == acc.braking,
     "unreadable vehicle mask: no approach crawl ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
   reset(TANK, 0, 0, 0)
   d = shunt_state("corner", "move", { move = { gear = 1, turn = 0, from = { x = 0, y = 0 }, tick = game.tick, ticks = 150 } })
   car.prototype = { collision_box = TANK.collision_box, rotation_speed = 0.0035, tank_driving = true }
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
   r = drive.shunt_tick(c, car, d)
-  check(type(r) == "table" and has(r.detail, "collision data can't be read"), "unreadable vehicle mask mid-move: stops")
+  check(type(r) == "table" and has(r.detail, "collision data can't be read") and c.riding_state.acceleration == acc.braking,
+    "unreadable vehicle mask mid-move: stops and brakes")
+  -- and lost during either crawl: readable on the first tick, not on the next
+  for _, stage in ipairs({ "approach", "leave" }) do
+    reset(TANK, 0, 0, 0)
+    car.speed = 0.008
+    d = shunt_state("corner", stage, { goal = { x = 0, y = -6 }, from = { x = 0, y = 0 }, heading = 0 })
+    if stage == "leave" then building("small-electric-pole", 0, -2.5, 0.15) end -- the drive's own lane isn't clear yet
+    r = drive.shunt_tick(c, car, d)
+    local first = c.riding_state and c.riding_state.acceleration
+    check(r == nil and d.shunt.stage == stage and (first == acc.accelerating or first == acc.nothing),
+      "mask lost in the " .. stage .. " crawl: it crawls on the first tick (" .. tostring(r) .. ", " .. tostring(d.shunt.stage) .. ")")
+    car.prototype = { collision_box = TANK.collision_box, rotation_speed = 0.0035, tank_driving = true }
+    c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
+    r = drive.shunt_tick(c, car, d)
+    check(type(r) == "table" and r.status == "failed" and has(r.detail, "collision data can't be read")
+      and c.riding_state.acceleration == acc.braking,
+      "mask lost in the " .. stage .. " crawl: fails and brakes ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  end
 end
 
 do -- a pole placed beside the body (inside the wedge margin) during a crawl or a move: it stops there
@@ -839,8 +875,9 @@ do -- a short stop during the corner crawl (a rock): no further crawl command th
   local d = shunt_state("corner", "approach", { goal = { x = 0, y = -5 }, from = { x = 0, y = 0.4 },
     cmd_acc = acc.nothing, cmd_speed = 0.01, cmd_tick = game.tick - 1 })
   drive.shunt_tick(c, car, d)
-  check(c.riding_state.acceleration ~= acc.accelerating and d.shunt.stage ~= "approach",
-    "short stop in the crawl: the crawl ends, no more gas (stage " .. tostring(d.shunt.stage) .. ")")
+  check(c.riding_state.acceleration == acc.braking and d.shunt.stage ~= "approach",
+    "short stop in the crawl: the crawl ends braking that tick (" .. tostring(c.riding_state.acceleration)
+    .. ", stage " .. tostring(d.shunt.stage) .. ")")
 end
 
 do -- the first move must have its current strip clear, not just the strip of the pose after a tick of turning
@@ -904,20 +941,149 @@ do -- far off the route with a corner pending: a fresh route at once, not steeri
   d.progress_wp, d.progress_tick = d.wp, game.tick
   car.position = { x = -14, y = 0 }
   local before = #requests
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.right }
   drive.tick(task)
   check(#requests == before + 1, "far off the route: a fresh route at once (" .. (#requests - before) .. ")")
+  check(c.riding_state.acceleration == acc.braking and c.riding_state.direction == rdir.straight,
+    "far off the route: braking on the request tick, no steering toward the old corner ("
+    .. tostring(c.riding_state.acceleration) .. ", " .. tostring(c.riding_state.direction) .. ")")
 end
 
 do -- water in the lane the vehicle keeps clear at the end of the turn (not under its body) fails the sweep
   local count = surface.count_tiles_filtered
+  -- one water tile at (4..5, 0..1), counted only when the filter names its layer
   surface.count_tiles_filtered = function(o)
     local a = o.area
-    return (a[1][1] < 5 and a[2][1] > 4 and a[1][2] < 1 and a[2][2] > 0) and 1 or 0
+    local names = {}
+    for _, n in ipairs(o.collision_mask or {}) do names[n] = true end
+    return (names.water_tile and a[1][1] < 5 and a[2][1] > 4 and a[1][2] < 1 and a[2][2] > 0) and 1 or 0
   end
   reset(TANK, 0, 8, 0)
   local k = drive.next_corner(c, car, as_path(L_ROUTE), 9)
-  surface.count_tiles_filtered = count
   check(k ~= nil, "water in the stopping lane: the corner isn't swept in one turn")
+  local dry = { layers = { object = true, player = true, train = true } }
+  reset({ collision_box = TANK.collision_box, collision_mask = dry, rotation_speed = 0.0035, tank_driving = true }, 0, 8, 0)
+  k = drive.next_corner(c, car, as_path(L_ROUTE), 9)
+  check(k == nil, "a vehicle that doesn't collide with water: the same bend is swept (" .. tostring(k and k.wp) .. ")")
+  surface.count_tiles_filtered = count
+end
+
+-- ------------------------------------------------------------ review round 3 (#73)
+-- An own pole whose collision mask can't be read, in front of the nose.
+local function unknown_pole(x, y)
+  local e = building("small-electric-pole", x, y, 0.15)
+  e.prototype = {}
+  return strict(e)
+end
+
+do -- standing before an own building whose mask can't be read: no automatic backing off, the drive
+  -- stops and says why (#74); a readable one is still backed off from
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -2.2)
+  local d = {}
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
+  local r = drive.steer(c, car, { x = 0, y = -20 }, 1, d)
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read") and not d.reverse_until
+    and c.riding_state.acceleration == acc.braking,
+    "unknown blocker ahead: stops without backing off ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  reset(TANK, 0, 0, 0)
+  building("small-electric-pole", 0, -2.2, 0.15)
+  d = {}
+  r = drive.steer(c, car, { x = 0, y = -20 }, 1, d)
+  check(r == nil and d.reverse_until and c.riding_state.acceleration == acc.reversing,
+    "readable blocker ahead: backs off as before (" .. tostring(type(r) == "table" and r.detail or r) .. ")")
+end
+
+do -- on the route: that stop ends the drive, no shunting toward the waypoint and no new routes around it
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -8)
+  local route = {}
+  for y = 0, -20, -1 do route[#route + 1] = { 0, y } end
+  local task = seated_task(0, -20)
+  local r = run(task, route, 4000)
+  check(r and r.status == "failed" and has(r.detail, "can't be read") and #requests == 1
+    and (task._drv.shunt_total or 0) == 0 and #hits == 0,
+    "unknown blocker on the route: the drive stops there (" .. #requests .. " route requests, '"
+    .. tostring(r and r.detail) .. "')")
+end
+
+do -- a shunting report that names an own building counted solid only for its unreadable mask says so
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -1.6)
+  unknown_pole(0, 1.6)
+  local d = shunt_state("corner", "decide", { moves = 0, heading = 0.25 })
+  d.shunt_total = 0
+  local r = drive.shunt_tick(c, car, d)
+  check(type(r) == "table" and has(r.detail, "the building in the way is your small-electric-pole")
+    and has(r.detail, "its collision data can't be read"),
+    "shunt report, unknown building in the way: says why ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  reset(TANK, 0, 0, 0)
+  unknown_pole(2.5, 0)
+  d = shunt_state("corner", "decide", { moves = 5, heading = 0.25 })
+  r = drive.shunt_tick(c, car, d)
+  check(type(r) == "table" and has(r.detail, "the nearest own building is your small-electric-pole")
+    and has(r.detail, "its collision data can't be read"),
+    "shunt report, unknown nearest building: says why ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  reset(TANK, 0, 0, 0)
+  building("small-electric-pole", 2.5, 0, 0.15)
+  d = shunt_state("corner", "decide", { moves = 5, heading = 0.25 })
+  r = drive.shunt_tick(c, car, d)
+  check(type(r) == "table" and has(r.detail, "the nearest own building is your small-electric-pole")
+    and not has(r.detail, "can't be read"), "shunt report, readable nearest building: as before")
+end
+
+do -- a shunting guard that trips on an own building whose mask can't be read: no moves around it
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -1.65) -- in the strip the crawl keeps clear
+  local d = shunt_state("corner", "approach", { goal = { x = 0, y = -5 }, from = { x = 0, y = 0 }, moves = 0 })
+  d.shunt_total = 0
+  local r
+  for _ = 1, 5 do
+    r = drive.shunt_tick(c, car, d)
+    if r then break end
+  end
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read") and d.shunt.moves == 0
+    and c.riding_state.acceleration == acc.braking,
+    "shunt guard trips on unknown data: stops, no move ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+end
+
+do -- a vehicle whose own mask can't be read, on a drive that needs a route: the refusal names the
+  -- unreadable data, not "boxed in"
+  reset(TANK, 0, 0, 0)
+  local task = seated_task(0, -40)
+  car.prototype = { collision_box = TANK.collision_box, rotation_speed = 0.0035, tank_driving = true }
+  c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
+  local r = drive.tick(task)
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "collision data can't be read")
+    and not has(r.detail, "boxed in") and #requests == 0 and c.riding_state.acceleration == acc.braking,
+    "unreadable vehicle mask, route needed: refused for the data ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+end
+
+do -- handing over from the route to shunting: a bump by the route's last command ends the drive first
+  local function at_corner(stale)
+    reset(TANK, 0, 16, 0)
+    local task = seated_task(20, 0)
+    drive.tick(task)
+    answer(#requests, L_ROUTE)
+    l_lane(3.4)
+    drive.tick(task)
+    local d = task._drv
+    car.position = { x = 0, y = 3 }
+    d.corner = d.corner or drive.next_corner(c, car, d.path, 9)
+    d.wp = stale and 20 or d.corner.wp
+    d.progress_wp, d.progress_tick = d.wp, stale and game.tick - 700 or game.tick
+    building("small-electric-pole", 0, 1.5, 0.1) -- 0.1 tiles off the nose
+    car.speed = 0
+    d.steer = { cmd_tick = game.tick - 1, cmd_acc = acc.accelerating, cmd_speed = 0.05 }
+    return task
+  end
+  for _, stale in ipairs({ false, true }) do
+    local task = at_corner(stale)
+    local r = drive.tick(task)
+    check(type(r) == "table" and r.status == "failed" and has(r.detail, "bumped") and not task._drv.shunt,
+      (stale and "no progress" or "at the corner") .. ": a bump right before shunting ends the drive ('"
+      .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  end
 end
 
 if failures > 0 then
