@@ -983,7 +983,7 @@ do -- standing before an own building whose mask can't be read: no automatic bac
   local d = {}
   c.riding_state = { acceleration = acc.accelerating, direction = rdir.straight }
   local r = drive.steer(c, car, { x = 0, y = -20 }, 1, d)
-  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read") and not d.reverse_until
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read")
     and c.riding_state.acceleration == acc.braking,
     "unknown blocker ahead: stops without backing off ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
   reset(TANK, 0, 0, 0)
@@ -1084,6 +1084,89 @@ do -- handing over from the route to shunting: a bump by the route's last comman
       (stale and "no progress" or "at the corner") .. ": a bump right before shunting ends the drive ('"
       .. tostring(type(r) == "table" and r.detail or r) .. "')")
   end
+end
+
+-- ------------------------------------------------------------ review round 4 (#73)
+-- Every guard that finds an own building it only counts as solid for its unreadable mask ends the drive
+-- there, whatever it would do with an ordinary building.
+
+do -- rolling toward it while turning away from it: no braking past it, the drive ends on that tick
+  reset(TANK, 0, 0, 0)
+  unknown_pole(-0.9, -4)
+  car.speed = 0.05
+  local d = {}
+  local r = drive.steer(c, car, { x = 10, y = -20 }, 1, d)
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read")
+    and c.riding_state.acceleration == acc.braking,
+    "unknown blocker, rolling and turning: ends at once ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  reset(TANK, 0, 0, 0)
+  building("small-electric-pole", -0.9, -4, 0.15)
+  car.speed = 0.05
+  r = drive.steer(c, car, { x = 10, y = -20 }, 1, {})
+  check(r == nil and c.riding_state.acceleration == acc.braking, "readable blocker, rolling: brakes as before")
+end
+
+do -- the first decision at a corner: the planner finds it in the current strip, no move the other way
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -1.65)
+  local d = shunt_state("corner", "decide", { moves = 0, heading = 0.25 })
+  d.shunt_total = 0
+  c.riding_state = nil
+  local r = drive.shunt_tick(c, car, d)
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read") and d.shunt.moves == 0
+    and c.riding_state.acceleration == acc.braking,
+    "unknown in the current strip at the first decision: no move ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  reset(TANK, 0, 0, 0)
+  building("small-electric-pole", 0, -1.65, 0.15)
+  d = shunt_state("corner", "decide", { moves = 0, heading = 0.25 })
+  d.shunt_total = 0
+  r = drive.shunt_tick(c, car, d)
+  check(r == nil and d.shunt.moves == 1, "readable pole in the current strip: the other gear moves as before")
+end
+
+do -- the crawl on out of the corner finds it in the drive's lane: the drive ends, the route doesn't go on
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -2.5)
+  car.speed = 0.008
+  local d = shunt_state("corner", "leave", { goal = { x = 0, y = -6 }, from = { x = 0, y = 0 }, heading = 0 })
+  local r = drive.shunt_tick(c, car, d)
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read")
+    and c.riding_state.acceleration == acc.braking,
+    "unknown in the lane of the crawl out: ends ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+end
+
+do -- a missed waypoint with it in the way of every move: the drive ends, no new route
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -1.6)
+  unknown_pole(0, 1.6)
+  local d = shunt_state("missed", "decide", { moves = 0, heading = 0.25 })
+  d.shunt_total = 0
+  local r = drive.shunt_tick(c, car, d)
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "can't be read"),
+    "missed waypoint, unknown all around: ends ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+end
+
+do -- a free vehicle whose collision data can't be read: not boarded, not fuelled
+  reset(TANK, 3, 0, 0)
+  car.prototype = { collision_box = TANK.collision_box, rotation_speed = 0.0035, tank_driving = true }
+  local get_driver, vehicle = car.get_driver, c.vehicle
+  c.vehicle = nil
+  car.get_driver = function() return nil end
+  local seated, fuelled = false, false
+  car.set_driver = function() seated = true end
+  c.get_main_inventory = function()
+    return { get_contents = function() fuelled = true return {} end }
+  end
+  local task = { id = 60, target = { x = 0, y = -30 }, arrive_within = 3 }
+  local ok, r = pcall(function()
+    drive.start(task)
+    return drive.tick(task)
+  end)
+  c.vehicle, car.get_driver, car.set_driver, c.get_main_inventory = vehicle, get_driver, nil, nil
+  check(ok and type(r) == "table" and r.status == "failed" and has(r.detail, "collision data can't be read")
+    and not seated and not fuelled,
+    "unreadable vehicle: refused before boarding and fuelling (" .. tostring(ok) .. ", '"
+    .. tostring(type(r) == "table" and r.detail or r) .. "', seated " .. tostring(seated) .. ")")
 end
 
 if failures > 0 then

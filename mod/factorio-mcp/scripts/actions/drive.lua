@@ -336,6 +336,21 @@ local function solid(vlayers, e)
   return collides(vlayers, e) ~= false
 end
 
+-- #74, one rule for every guard: an own entity a guard finds that counts as
+-- solid only because its mask can't be read is noted here. The tick that ran
+-- the guard (steer, steer_back, shunt_tick) then holds and ends the drive
+-- with the reason, whatever its caller would have done with an ordinary
+-- building (brake and go on, back off, turn straight, plan another move,
+-- crawl on, a new route). Open-spot search and corner sweep only avoid it.
+local unknown_seen
+local function seen(car, e)
+  if e and not unknown_seen then
+    local layers = vehicle_layers(car)
+    if layers and collides(layers, e) == nil then unknown_seen = e end
+  end
+  return e
+end
+
 local function box_of(e)
   local bb = e.bounding_box
   if type(bb) ~= "table" then return nil end
@@ -369,7 +384,7 @@ function M.blocker(c, car, sign, reach, beyond)
       end
     end
   end
-  return best
+  return seen(car, best)
 end
 
 -- The vehicle's body at a pose, grown by `margin` (`side` only sideways if given).
@@ -407,8 +422,8 @@ end
 function M.wedged(c, car)
   local hl, hw = half_size(car)
   local p = car.position
-  return first_hit(own_obstacles(c, car, hl + hw + 1),
-    body_rect(p.x, p.y, car.orientation or 0, hl, hw, 0, WEDGE_CLEARANCE))
+  return seen(car, first_hit(own_obstacles(c, car, hl + hw + 1),
+    body_rect(p.x, p.y, car.orientation or 0, hl, hw, 0, WEDGE_CLEARANCE)))
 end
 
 -- The own building a turn would swing the body into: every pose over the
@@ -446,7 +461,7 @@ function M.turn_blocker(c, car, turn, speed)
         local b = ob.box
         if M.lane_hits_box(touch, b[1], b[2], b[3], b[4])
           or (clear_now[i] and M.lane_hits_box(near, b[1], b[2], b[3], b[4])) then
-          return ob.e
+          return seen(car, ob.e)
         end
       end
     end
@@ -458,7 +473,8 @@ end
 function M.touching(c, car)
   local hl, hw = half_size(car)
   local p = car.position
-  return first_hit(own_obstacles(c, car, hl + hw + 1), body_rect(p.x, p.y, car.orientation or 0, hl, hw, CONTACT_MARGIN))
+  return seen(car, first_hit(own_obstacles(c, car, hl + hw + 1),
+    body_rect(p.x, p.y, car.orientation or 0, hl, hw, CONTACT_MARGIN)))
 end
 
 -- The speed cap (tiles/s) among own buildings while driving (and in vehicle
@@ -814,6 +830,13 @@ function M.tick(task)
     local car = d.car
     if not (car and car.valid) then
       return { status = "failed", detail = "the car disappeared before I could get in" }
+    end
+    -- its collision data can't be read: it won't be driven (#74), so it isn't
+    -- boarded or fuelled either
+    if guard_blind(car) then
+      return { status = "failed", unreadable = true, detail = string.format(
+        "the %s at (%.1f, %.1f): its collision data can't be read, so the guard can't tell what it would hit and "
+        .. "I won't drive it (I didn't get in or fuel it) — walk instead", car.name, car.position.x, car.position.y) }
     end
     local reached = approach.ensure(task, c, car.position, 3)
     if type(reached) == "table" then return reached end
@@ -1456,7 +1479,7 @@ local function simulate_move(car, list, clear_now, pose, gear, turn, target)
         or M.lane_hits_box(lane, bx[1], bx[2], bx[3], bx[4]) then
         -- the move's guard looks TURN_TICKS ahead, so it ends that much earlier
         local n = math.max(0, k - 1 - TURN_TICKS)
-        return trail[n + 1], n, ob.e
+        return trail[n + 1], n, seen(car, ob.e)
       end
     end
     x, y, o = nx, ny, no
@@ -1606,7 +1629,7 @@ end
 -- would have without shunting (no move can start; a missed waypoint out of
 -- moves or not stopping), or a failure table (only at a detected corner,
 -- and for wedged, bumped or unreadable collision data).
-function M.shunt_tick(c, car, d)
+local function shunt_step(c, car, d)
   local acc = defines.riding.acceleration
   local rdir = defines.riding.direction
   local s = d.shunt
@@ -1704,11 +1727,6 @@ function M.shunt_tick(c, car, d)
     s.goal = { x = car.position.x + fx * (2 * hl + 1), y = car.position.y + fy * (2 * hl + 1) }
     return nil
   end
-  -- a guard tripped on an own building counted solid only because its mask
-  -- can't be read: hold here, no moves around unknown data (#74)
-  if s.hit and s.hit.valid and unknown_note(car, s.hit) ~= "" then
-    return shunt_failed(c, car, d, s, "a building in the way can't be read")
-  end
   local out_of_moves
   if s.moves >= SHUNT_MAX_PER_CORNER then
     out_of_moves = string.format(
@@ -1750,6 +1768,9 @@ function M.shunt_tick(c, car, d)
     s.stage, s.stage_tick = "stop", game.tick
     return nil
   end
+  -- a guard found an unknown entity this tick: no move is counted or started
+  -- (shunt_tick ends the drive with it)
+  if unknown_seen then return nil end
   s.moves = s.moves + 1
   d.shunt_total = (d.shunt_total or 0) + 1
   s.last = gear
@@ -1768,7 +1789,7 @@ end
 -- waypoints; opts.final names the real destination in failures), nil while driving, or a {status = "failed"} table; a failure
 -- caused by an own building carries `blocked = {name, x, y}`. Shared with
 -- vehicle combat (vehicle_fight.lua).
-function M.steer(c, car, goal, arrive_within, d, opts)
+local function steer_step(c, car, goal, arrive_within, d, opts)
   local acc = defines.riding.acceleration
   local rdir = defines.riding.direction
   local pos = car.position
@@ -1902,9 +1923,6 @@ function M.steer(c, car, goal, arrive_within, d, opts)
         ride(c, car, d, acc.braking, steer)
         return nil
       end
-      -- counted solid only because its mask can't be read: hold and say so,
-      -- no backing off around unknown data (#74)
-      if unknown_note(car, hit) ~= "" then return blocked_result(c, car, hit, (opts and opts.final) or goal, true) end
       -- standing in front of it: back off straight (guarded) to get room to
       -- turn, twice at most, else give up here
       d.reversals = (d.reversals or 0) + 1
@@ -1925,7 +1943,7 @@ end
 -- the vehicle): the rear steers toward it, the lane behind is guarded like
 -- the lane ahead in steer, and so are turns, wedging and bumps. Same results
 -- as steer.
-function M.steer_back(c, car, goal, arrive_within, d, opts)
+local function steer_back_step(c, car, goal, arrive_within, d, opts)
   local acc = defines.riding.acceleration
   local rdir = defines.riding.direction
   local pos = car.position
@@ -2005,6 +2023,52 @@ function M.steer_back(c, car, goal, arrive_within, d, opts)
   end
   ride(c, car, d, a, steer)
   return nil
+end
+
+-- The unknown entity a guard found during this tick (see `seen`), cleared.
+local function take_unknown()
+  local e = unknown_seen
+  unknown_seen = nil
+  if e and e.valid then return e end
+  return nil
+end
+
+-- steer, steer_back and shunt_tick run their tick, then hold on an unknown
+-- entity any guard found in it: a failure the tick made anyway stays (marked
+-- `unreadable`: no recovery after it), anything else becomes the report.
+local function held(c, car, r, e, report)
+  if not e then return r end
+  if type(r) == "table" and r.status == "failed" then
+    r.unreadable = true
+    return r
+  end
+  return report()
+end
+
+function M.steer(c, car, goal, arrive_within, d, opts)
+  unknown_seen = nil
+  local r = steer_step(c, car, goal, arrive_within, d, opts)
+  local e = take_unknown()
+  return held(c, car, r, e, function() return blocked_result(c, car, e, (opts and opts.final) or goal, true) end)
+end
+
+function M.steer_back(c, car, goal, arrive_within, d, opts)
+  unknown_seen = nil
+  local r = steer_back_step(c, car, goal, arrive_within, d, opts)
+  local e = take_unknown()
+  return held(c, car, r, e, function() return blocked_result(c, car, e, (opts and opts.final) or goal, true) end)
+end
+
+function M.shunt_tick(c, car, d)
+  unknown_seen = nil
+  local r = shunt_step(c, car, d)
+  local e = take_unknown()
+  return held(c, car, r, e, function()
+    d.shunt.hit = e
+    local f = shunt_failed(c, car, d, d.shunt, "a building in the way can't be read")
+    f.unreadable = true
+    return f
+  end)
 end
 
 -- The job ended early (cancelled, failed): retire a pending route request and
