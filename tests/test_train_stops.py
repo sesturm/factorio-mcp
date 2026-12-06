@@ -115,12 +115,50 @@ async def test_conditions_refused_on_an_older_mod():
         await reg(FakeRcon(), (0, 3, 6))["set_train_schedule"](train_id=3, stops=stops)
 
 
-async def test_conditions_ignored_by_an_unknown_old_mod_are_an_error():
-    # mod version unknown, the reply has no schedule summary: an old mod set 5 s waits
+class BindingGame(QueueGame):
+    """mod_version stays unknown until the first bind, which reports `learns`."""
+    learns = None
+
+    async def bridge(self):
+        self.mod_version = self.learns
+        return self._bridge
+
+
+def reg_binding(rcon, learns):
+    app = FakeApp()
+    g = BindingGame(Bridge(rcon, "agent"), inbox=False)
+    g.mod_version, g.learns = None, learns
+    T.register(app, g)
+    return app.registry
+
+
+async def test_conditions_check_the_version_learnt_by_binding_before_sending():
+    # first call of the session: the version is unknown until the bind; an old
+    # mod would apply 5 s waits, so nothing may be sent
+    stops = [T.TrainStop(station="A", conditions=[T.WaitCondition(type="full")])]
+    rcon = FakeRcon()
+    with pytest.raises(ToolError, match="0.3.6"):
+        await reg_binding(rcon, (0, 3, 6))["set_train_schedule"](train_id=3, stops=stops)
+    assert rcon.commands == []
+    rcon = FakeRcon(env(data={"train_id": 3, "stops": 1, "running": True, "fueled": True, "schedule": ["A: cargo full"]}))
+    out = await reg_binding(rcon, (0, 3, 7))["set_train_schedule"](train_id=3, stops=stops)
+    assert "1. A: cargo full" in out
+
+
+async def test_conditions_refused_while_the_mod_version_stays_unknown():
+    stops = [T.TrainStop(station="A", conditions=[T.WaitCondition(type="full")])]
+    rcon = FakeRcon()
+    with pytest.raises(ToolError, match="unknown"):
+        await reg_binding(rcon, None)["set_train_schedule"](train_id=3, stops=stops)
+    assert rcon.commands == []
+
+
+async def test_conditions_ignored_by_the_server_are_an_error():
+    # the reply has no schedule summary (e.g. an older mod after a rebind): it set 5 s waits
     rcon = FakeRcon(env(data={"train_id": 3, "stops": 1, "running": True, "fueled": True}))
     stops = [T.TrainStop(station="A", conditions=[T.WaitCondition(type="full")])]
     with pytest.raises(ToolError, match="ignored the conditions"):
-        await reg(rcon)["set_train_schedule"](train_id=3, stops=stops)
+        await reg(rcon, (0, 3, 7))["set_train_schedule"](train_id=3, stops=stops)
 
 
 # --------------------------------------------------------- place_rail_signal

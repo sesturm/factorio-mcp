@@ -92,6 +92,7 @@ local c = {
   get_item_count = function(n) return main_count[n] or 0 end,
 }
 local known = true
+local natural = {} -- what placement.natural_in reports (trees, rocks)
 package.preload["scripts.companion"] = function()
   return {
     require_companion = function() return c end, get = function() return c end,
@@ -100,8 +101,8 @@ package.preload["scripts.companion"] = function()
 end
 package.preload["scripts.vision"] = function()
   local function all(list) local o = {} for _, e in ipairs(list) do if e.valid then o[#o + 1] = e end end return o end
-  return { filter_known = all, filter_visible = all, check_walk_goal = function() end,
-    is_known = function() return known end }
+  return { filter_known = all, filter_visible = all, filter_perceivable = all, check_walk_goal = function() end,
+    is_known = function(_, _, pos) if type(known) == "function" then return known(pos) end return known end }
 end
 package.preload["scripts.provenance"] = function() return { record = function() end } end
 package.preload["scripts.actions.walk"] = function()
@@ -114,7 +115,7 @@ package.preload["scripts.placement"] = function()
   return {
     RAIL_TYPES = { ["straight-rail"] = true, ["curved-rail-a"] = true, ["curved-rail-b"] = true,
       ["half-diagonal-rail"] = true },
-    natural_in = function() return {} end,
+    natural_in = function() return natural end,
     footprint = function(_, pos) return { { pos.x - 0.5, pos.y - 0.5 }, { pos.x + 0.5, pos.y + 0.5 } } end,
     explain = function() return "the ground there doesn't take it" end,
   }
@@ -136,7 +137,42 @@ end
 local t15 = make_train(15, {})
 local t8 = make_train(8, { "cube", "Phantomix" })
 local t9 = make_train(9, { "Phantomix" })
-game.train_manager = { get_trains = function() return { t15, t8, t9 } end }
+-- names "cube" only in an interrupt's destination (LuaTrain.schedule leaves interrupts out)
+local t10 = make_train(10, { "Phantomix" })
+local t10_interrupts = { { name = "Refuel", conditions = { { type = "fuel_item_count_any", compare_type = "or" } },
+  targets = { { station = "cube", wait_conditions = { { type = "inactivity", ticks = 300 } } } } } }
+t10.get_schedule = function()
+  return { get_interrupts = function() return t10_interrupts end,
+    set_interrupts = function(list) t10_interrupts = list end }
+end
+-- another force's train heading for a stop of the same name: never touched
+local t_foreign = make_train(20, { "cube" })
+t_foreign.force = other_force
+-- a train whose schedule the game won't take back
+local t11_sched = make_train(11, { "Phantomix", "cube" }).schedule
+local t11 = setmetatable({ id = 11 }, {
+  __index = function(_, k) if k == "schedule" then return t11_sched end end,
+  __newindex = function(_, k) if k == "schedule" then error("locked") end end })
+-- names "cube" in a record and has an unrelated interrupt; as in the game,
+-- writing LuaTrain.schedule drops the train's interrupts
+local t12_state = { schedule = make_train(12, { "cube" }).schedule,
+  interrupts = { { name = "Depot run", conditions = {}, targets = { { station = "Depot" } } } } }
+local t12 = setmetatable({ id = 12, get_schedule = function()
+  return { get_interrupts = function() return t12_state.interrupts end,
+    set_interrupts = function(list) t12_state.interrupts = list end }
+end }, {
+  __index = function(_, k) if k == "schedule" then return t12_state.schedule end end,
+  __newindex = function(_, k, v)
+    if k == "schedule" then t12_state.schedule = v; t12_state.interrupts = {} else error("read-only " .. k) end
+  end })
+local all_trains = { t15, t8, t9, t10, t_foreign, t11, t12 }
+game.train_manager = { get_trains = function(o)
+  local out = {}
+  for _, t in ipairs(all_trains) do
+    if not o.force or (rawget(t, "force") or pf) == o.force then out[#out + 1] = t end
+  end
+  return out
+end }
 
 local stop_cube = add { name = "train-stop", type = "train-stop", position = { x = -119, y = -339 }, backer_name = "cube",
   trains_limit = 4294967295, train_stop_priority = 50 }
@@ -171,23 +207,32 @@ do
   -- a schedule names the old name: reported, not changed
   r = run({ target = { x = -119, y = -339 }, name = "Kubus" })
   check(t8.schedule.records[1].station == "cube", "set_train_stop: schedules keep the old name by default")
-  check(has(r.detail, '1 train(s) still head for "cube" (#8)') and has(r.detail, "no stop of that name is left"),
-    "set_train_stop: warns about trains still heading for the old name")
-  check(r.trains_on_old_name and r.trains_on_old_name[1] == 8, "set_train_stop: returns those train ids")
+  check(has(r.detail, '4 train(s) still head for "cube" (#8, #10, #11, #12)') and has(r.detail, "no stop of that name is left"),
+    "set_train_stop: warns about own trains still heading for the old name, interrupts included")
+  check(r.trains_on_old_name and r.trains_on_old_name[1] == 8 and #r.trains_on_old_name == 4,
+    "set_train_stop: returns those train ids")
   -- update_schedules rewrites them
   r = run({ target = { x = -119, y = -339 }, name = "cube", update_schedules = true })
   stop_cube.backer_name = "cube"
   r = run({ target = { x = -119, y = -339 }, name = "Kubus", update_schedules = true })
   check(t8.schedule.records[1].station == "Kubus" and t8.schedule.records[2].station == "Phantomix",
     "set_train_stop: update_schedules renames the station in schedules")
-  check(has(r.detail, 'schedules of 1 train(s) now name "Kubus" (#8)'), "set_train_stop: reports updated schedules")
+  check(has(r.detail, 'schedules of 3 train(s) now name "Kubus" (#8, #10, #12)'), "set_train_stop: reports updated schedules")
+  check(t12_state.schedule.records[1].station == "Kubus" and #t12_state.interrupts == 1
+    and t12_state.interrupts[1].targets[1].station == "Depot", "set_train_stop: a rewritten schedule keeps its interrupts")
+  check(t10_interrupts[1].targets[1].station == "Kubus" and t10_interrupts[1].targets[1].wait_conditions[1].ticks == 300
+    and t10_interrupts[1].name == "Refuel" and t10.schedule.records[1].station == "Phantomix",
+    "set_train_stop: update_schedules renames interrupt destinations, keeps the rest")
+  check(t_foreign.schedule.records[1].station == "cube", "set_train_stop: another force's schedules stay untouched")
+  check(has(r.detail, '1 train(s) could not be updated (#11)') and has(r.detail, 'still name "cube"')
+    and r.schedules_failed and r.schedules_failed[1] == 11, "set_train_stop: a schedule the game refused is reported")
 
   -- shared names
   local e = err_of(function() configure.set_train_stop.start({ stop = "Phantomix", name = "X" }) end)
   check(has(e, '2 train stops are called "Phantomix"') and has(e, "(-13, -121)"), "set_train_stop: ambiguous name asks for x, y")
   r = run({ target = { x = 69, y = -121 }, name = "Stein Ost" })
   check(has(r.detail, '1 other stop(s) already carry the name "Stein Ost"'), "set_train_stop: notes a shared new name")
-  check(has(r.detail, '2 train(s) still head for "Phantomix"') and has(r.detail, "1 other stop(s) keep that name"),
+  check(has(r.detail, '4 train(s) still head for "Phantomix"') and has(r.detail, "1 other stop(s) keep that name"),
     "set_train_stop: old name still used by another stop")
 
   -- validation
@@ -205,6 +250,18 @@ do
     "set_train_stop: needs a position or a name")
   r = run({ target = { x = 5, y = 5 }, name = "X" })
   check(r.status == "failed" and has(r.detail, "no train stop at"), "set_train_stop: nothing there fails")
+  local stubborn = add { name = "train-stop", type = "train-stop", position = { x = 90, y = 90 }, backer_name = "Alt",
+    trains_limit = 4294967295, train_stop_priority = 50 }
+  local prio_store = { train_stop_priority = 50 }
+  setmetatable(stubborn, { __index = prio_store })
+  stubborn.train_stop_priority = nil
+  getmetatable(stubborn).__newindex = function(t, k, v)
+    if k == "train_stop_priority" then error("refused") end
+    rawset(t, k, v)
+  end
+  r = run({ target = { x = 90, y = 90 }, name = "Neu", priority = 7 })
+  check(r.status == "failed" and has(r.detail, "refused the priority") and has(r.detail, 'already renamed "Alt" -> "Neu"'),
+    "set_train_stop: a later refusal says the rename already happened")
   r = run({ target = { x = 300, y = 300 }, name = "Mine" })
   check(r.status == "failed" and has(r.detail, "isn't ours") and foreign.backer_name == "Theirs", "set_train_stop: foreign stop refused")
 end
@@ -328,6 +385,16 @@ do
   check(r.status == "blocked" and has(r.reason, "two-way track") and has(r.reason, "trains travelling west"),
     "plan_rail_signal: unpaired signal on two-way track explained")
   check(r.suggest and r.suggest.x == 3.5 and r.suggest.y == -155.5, "plan_rail_signal: suggests the spot opposite")
+  -- a tree in a spot the signal rules refuse: blocked, nothing to fell
+  natural = { { name = "tree-01", position = { x = 15.5, y = -155.5 } } }
+  r = signal.plan_rail_signal({ x = 15, y = -157, travel = 4 })
+  check(r.status == "blocked" and has(r.reason, "two-way track") and r.suggest and r.suggest.x == 3.5,
+    "plan_rail_signal: a tree on a spot the rules refuse is blocked, not fell")
+  -- a tree in the paired spot: felled first
+  natural = { { name = "tree-01", position = { x = 3.5, y = -155.5 } } }
+  r = signal.plan_rail_signal({ x = 3, y = -157, travel = 4 })
+  check(r.status == "fell", "plan_rail_signal: a tree on a spot the rules allow is felled")
+  natural = {}
   add { name = "rail-signal", type = "rail-signal", position = { x = 5.5, y = -155.5 }, direction = 12 }
   r = signal.plan_rail_signal({ x = 4.6, y = -158, travel = 12 })
   check(r.status == "blocked" and has(r.reason, "too close") and not has(r.reason, "two-way"),
@@ -345,6 +412,10 @@ do
   known = false
   e = err_of(function() signal.plan_rail_signal({ x = 3, y = -157, travel = 12 }) end)
   check(has(e, "unexplored"), "plan_rail_signal: unexplored ground refused")
+  -- the input is known ground, the signal's spot (another chunk) is not
+  known = function(pos) return pos.y > -158 end
+  e = err_of(function() signal.plan_rail_signal({ x = 3, y = -157, travel = 12 }) end)
+  check(has(e, "unexplored") and has(e, "(3.5, -158.5)"), "plan_rail_signal: signal spot on unexplored ground refused")
   known = true
   check(rail.valid, "plan_rail_signal: changes nothing")
 end

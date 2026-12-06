@@ -1287,11 +1287,19 @@ def register(app: MCPServer, game: Game) -> None:
           "{type: inactivity, seconds: 10, join: or}]. The reply lists every stop's conditions as the game took them.")
     async def set_train_schedule(train_id: int, stops: Annotated[list[TrainStop], Field(min_length=1, max_length=10)]) -> str:
         uses_conditions = any(s.conditions for s in stops)
-        v = getattr(game, "mod_version", None)
-        if uses_conditions and v is not None and v < SCHEDULE_CONDITIONS_MIN_MOD:
-            raise ToolError(f"wait conditions need mod {fmt_version(SCHEDULE_CONDITIONS_MIN_MOD)}+; the live game "
-                            f"server runs factorio-mcp {fmt_version(v)} — use the wait shorthand "
-                            "(\"full\", \"empty\" or seconds) until the server mod is updated")
+        if uses_conditions:
+            # An older mod would apply 5 s waits instead: learn the live version
+            # (binding reports it) before anything is sent, and refuse while unknown.
+            await game.bridge()
+            v = getattr(game, "mod_version", None)
+            if v is None:
+                raise ToolError(f"wait conditions need mod {fmt_version(SCHEDULE_CONDITIONS_MIN_MOD)}+ and the live "
+                                "game server's factorio-mcp version is unknown — use the wait shorthand "
+                                "(\"full\", \"empty\" or seconds), or update the server mod")
+            if v < SCHEDULE_CONDITIONS_MIN_MOD:
+                raise ToolError(f"wait conditions need mod {fmt_version(SCHEDULE_CONDITIONS_MIN_MOD)}+; the live game "
+                                f"server runs factorio-mcp {fmt_version(v)} — use the wait shorthand "
+                                "(\"full\", \"empty\" or seconds) until the server mod is updated")
         r = await game.call("set_train_schedule", {"train_id": train_id,
                                                    "stops": [s.model_dump(exclude_none=True) for s in stops]})
         if uses_conditions and "schedule" not in r:
@@ -1970,8 +1978,8 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Set a train stop's name, train limit and/or priority (walks within reach, like its GUI). Find it by "
           "x, y or by its current name (stop; must be unique). trains_limit: how many trains may head there at "
           "once (\"off\" removes the limit); priority 0–255 (default 50; trains prefer higher among stops of the "
-          "same name). Renaming does not change schedules naming the old name — the reply lists those trains; "
-          "update_schedules=true renames the station in them too.")
+          "same name). Renaming does not change schedules naming the old name — the reply lists those trains of "
+          "your force (interrupts included); update_schedules=true renames the station in them too.")
     async def set_train_stop(
         x: float | None = None, y: float | None = None,
         stop: Annotated[str | None, Field(description="the stop's current name, instead of x, y")] = None,

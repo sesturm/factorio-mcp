@@ -35,7 +35,8 @@ local function nearest_rail(c, pos)
   local best, bd = nil, nil
   local types = {}
   for t in pairs(placement.RAIL_TYPES) do types[#types + 1] = t end
-  for _, r in ipairs(c.surface.find_entities_filtered({ position = pos, radius = RAIL_SEARCH, type = types })) do
+  local found = c.surface.find_entities_filtered({ position = pos, radius = RAIL_SEARCH, type = types })
+  for _, r in ipairs(vision.filter_perceivable(found, c.surface, c.force)) do
     if r.valid then
       local d = (r.position.x - pos.x) ^ 2 + (r.position.y - pos.y) ^ 2
       if not bd or d < bd then best, bd = r, d end
@@ -72,6 +73,13 @@ function M.plan_rail_signal(params)
     error(string.format("the rail at (%g, %g) runs %s: trains on it travel %s", rail.position.x, rail.position.y, runs,
       (rdir % 8 == 0) and "north or south" or "east or west"))
   end
+  if not vision.is_known(surface, force, spot) then
+    error(string.format("the signal's spot (%g, %g) is unexplored ground — walk closer first", spot.x, spot.y))
+  end
+  local function signals(o)
+    o.type = SIGNAL_TYPES
+    return vision.filter_perceivable(surface.find_entities_filtered(o), surface, force)
+  end
   local name = params.chain and "rail-chain-signal" or "rail-signal"
   local item = item_of(name)
   local out = { entity = name, item = item, x = spot.x, y = spot.y, direction = spot.direction, side = spot.side,
@@ -80,7 +88,7 @@ function M.plan_rail_signal(params)
   local recipe = force.recipes and force.recipes[item]
   out.craftable = (recipe and recipe.enabled) and true or false
 
-  local here = surface.find_entities_filtered({ position = spot, radius = 0.3, type = SIGNAL_TYPES })[1]
+  local here = signals({ position = spot, radius = 0.3 })[1]
   if here then
     if here.name == name and here.direction == spot.direction then
       out.status = "built"
@@ -92,7 +100,7 @@ function M.plan_rail_signal(params)
   end
   -- the opposite signal on the other side of the same rail (two-way track)
   local opposite = G.signal_for({ x = rail.position.x, y = rail.position.y, direction = rdir }, (travel + 8) % 16, along)
-  local other = surface.find_entities_filtered({ position = opposite, radius = 0.8, type = SIGNAL_TYPES })[1]
+  local other = signals({ position = opposite, radius = 0.8 })[1]
   if other then out.opposite = { entity = other.name, x = other.position.x, y = other.position.y } end
 
   if surface.can_place_entity({ name = name, position = spot, direction = spot.direction, force = force,
@@ -102,13 +110,19 @@ function M.plan_rail_signal(params)
   end
   local nat = placement.natural_in(surface, placement.footprint(prototypes.entity[name], spot, spot.direction))
   if #nat > 0 then
-    out.status = "fell"
+    -- felling only helps where the signal rules allow the spot
+    local reason, suggest = M.rule_violation(signals, rail, rdir, travel, spot)
+    if reason then
+      out.status, out.reason, out.suggest = "blocked", reason, suggest
+    else
+      out.status = "fell"
+    end
     return out
   end
   out.status = "blocked"
   if surface.can_place_entity({ name = name, position = spot, direction = spot.direction, force = force }) then
     -- the ground takes it; the game's signal rules for players don't
-    out.reason, out.suggest = M.signal_rule(surface, rail, rdir, travel, spot)
+    out.reason, out.suggest = M.signal_rule(signals, rail, rdir, travel, spot)
   else
     out.reason = placement.explain(c, name, spot, spot.direction)
   end
@@ -119,13 +133,15 @@ end
 -- (measured in game): another signal within a tile on the same side, or
 -- two-way track — once the line carries signals for the other direction, a
 -- signal for this direction only goes opposite one of them (pairs).
+-- rule_violation returns nil when neither rule applies; `signals` finds
+-- perceivable signals (find_entities_filtered options without the type).
 local PAIR_SEARCH = 64
-function M.signal_rule(surface, rail, rdir, travel, spot)
+function M.rule_violation(signals, rail, rdir, travel, spot)
   local ns = rdir % 8 == 0
   local function along(p) return ns and p.y or p.x end
   local function lateral(p) return ns and p.x or p.y end
   local a = along(spot)
-  for _, s in ipairs(surface.find_entities_filtered({ position = spot, radius = 1.6, type = SIGNAL_TYPES })) do
+  for _, s in ipairs(signals({ position = spot, radius = 1.6 })) do
     if s.valid and math.abs(lateral(s.position) - lateral(spot)) < 0.6 and math.abs(along(s.position) - a) > 0.1 then
       return string.format("too close to the %s at (%g, %g): signals need a tile between them", s.name,
         s.position.x, s.position.y), nil
@@ -140,19 +156,25 @@ function M.signal_rule(surface, rail, rdir, travel, spot)
     area = { { a - PAIR_SEARCH, other_line.y - 0.4 }, { a + PAIR_SEARCH, other_line.y + 0.4 } }
   end
   local best, bd = nil, nil
-  for _, s in ipairs(surface.find_entities_filtered({ area = area, type = SIGNAL_TYPES })) do
+  for _, s in ipairs(signals({ area = area })) do
     if s.valid and s.direction == travel then -- faces `travel`: holds trains going the other way
       local d = math.abs(along(s.position) - a)
       if not bd or d < bd then best, bd = s, d end
     end
   end
-  if best then
+  if best and bd > 0.1 then -- a signal right opposite pairs with this one
     local pair = G.signal_for({ x = rail.position.x, y = rail.position.y, direction = rdir }, travel, along(best.position))
     return string.format("two-way track: this line already has signals for trains travelling %s (nearest: %s at "
       .. "(%g, %g)), and the game places a signal for the other direction only opposite one of them — try (%g, %g), "
       .. "or first put a %s-bound signal where you want the pair", G.DIR_NAME[back], best.name, best.position.x,
       best.position.y, pair.x, pair.y, G.DIR_NAME[back]), { x = pair.x, y = pair.y }
   end
+  return nil
+end
+
+function M.signal_rule(signals, rail, rdir, travel, spot)
+  local reason, suggest = M.rule_violation(signals, rail, rdir, travel, spot)
+  if reason then return reason, suggest end
   return "the game refuses a signal there (signal rules: next to a train stop, a rail end or another signal?) — "
     .. "try a tile or two along the track", nil
 end

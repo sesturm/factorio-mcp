@@ -313,27 +313,67 @@ function M.set_train_stop.start(task)
   end
 end
 
--- trains (on this surface) whose schedule names `station`; optionally renamed
-local function trains_heading_for(surface, station, rename_to)
-  local ids = {}
-  for _, t in ipairs(game.train_manager.get_trains({ surface = surface })) do
-    pcall(function()
-      local sched = t.schedule
-      local hit = false
-      for _, rec in ipairs((sched and sched.records) or {}) do
-        if rec.station == station then
-          hit = true
-          if rename_to then rec.station = rename_to end
-        end
-      end
-      if hit then
-        if rename_to then t.schedule = sched end
-        ids[#ids + 1] = t.id
-      end
-    end)
+-- Our trains (this surface, our force) whose schedule names `station`: in a
+-- record, or in an interrupt's destinations or conditions (LuaTrain.schedule
+-- leaves interrupts out; they live in the LuaSchedule). With rename_to the
+-- matching names are rewritten, everything else (interrupts included) is
+-- kept. Trains of a group share one schedule, so all hits are collected
+-- before anything is renamed.
+-- Returns the hit ids and, when renaming, the ids the game refused.
+local function renames_in(list, station, rename_to)
+  local hit = false
+  for _, rec in ipairs(list or {}) do
+    if rec.station == station then
+      hit = true
+      if rename_to then rec.station = rename_to end
+    end
+  end
+  return hit
+end
+
+local function interrupts_of(t)
+  local ok, ls = pcall(function() return t.get_schedule and t.get_schedule() end)
+  if not ok or not ls then return nil, nil end
+  local ok2, list = pcall(function() return ls.get_interrupts() end)
+  if not ok2 then return nil, nil end
+  return ls, list
+end
+
+local function schedule_names(t, station, rename_to)
+  local hit = false
+  local sched = t.schedule
+  if renames_in(sched and sched.records, station, rename_to) then hit = true end
+  local ls, ints = interrupts_of(t)
+  local ihit = false
+  for _, int in ipairs(ints or {}) do
+    if renames_in(int.targets, station, rename_to) then ihit = true end
+    if renames_in(int.conditions, station, rename_to) then ihit = true end
+  end
+  if rename_to then
+    -- writing LuaTrain.schedule drops the interrupts (measured in 2.1): put them back
+    if hit then t.schedule = sched end
+    if ihit or (hit and ints and #ints > 0) then (t.get_schedule() or ls).set_interrupts(ints) end
+  end
+  return hit or ihit
+end
+
+local function trains_heading_for(surface, force, station, rename_to)
+  local hits = {}
+  for _, t in ipairs(game.train_manager.get_trains({ surface = surface, force = force })) do
+    local ok, hit = pcall(schedule_names, t, station, nil)
+    if ok and hit then hits[#hits + 1] = t end
+  end
+  local ids, failed = {}, {}
+  for _, t in ipairs(hits) do
+    ids[#ids + 1] = t.id
+    if rename_to then
+      local ok = pcall(schedule_names, t, station, rename_to)
+      if not ok then failed[#failed + 1] = t.id end
+    end
   end
   table.sort(ids)
-  return ids
+  table.sort(failed)
+  return ids, failed
 end
 
 local function id_list(ids)
@@ -369,10 +409,21 @@ function M.set_train_stop.tick(task)
     for _, s in ipairs(known_stops(c)) do
       if s.valid and s ~= stop and s.backer_name == old then others = others + 1 end
     end
-    local ids = trains_heading_for(c.surface, old, task.update_schedules and task.name or nil)
+    local ids, failed = trains_heading_for(c.surface, c.force, old, task.update_schedules and task.name or nil)
     if #ids > 0 and task.update_schedules then
-      notes[#notes + 1] = string.format('schedules of %d train(s) now name "%s" (%s)', #ids, task.name, id_list(ids))
-      result.schedules_updated = ids
+      local done = {}
+      local bad = {}
+      for _, id in ipairs(failed) do bad[id] = true end
+      for _, id in ipairs(ids) do if not bad[id] then done[#done + 1] = id end end
+      if #done > 0 then
+        notes[#notes + 1] = string.format('schedules of %d train(s) now name "%s" (%s)', #done, task.name, id_list(done))
+      end
+      if #failed > 0 then
+        notes[#notes + 1] = string.format('%d train(s) could not be updated (%s): their schedules still name "%s" — '
+          .. "set them with set_train_schedule", #failed, id_list(failed), old)
+        result.schedules_failed = failed
+      end
+      result.schedules_updated = done
     elseif #ids > 0 then
       notes[#notes + 1] = string.format('%d train(s) still head for "%s" (%s)%s — renaming a stop does not change '
         .. "schedules; set them again, or rename with update_schedules=true", #ids, old, id_list(ids),
@@ -390,15 +441,20 @@ function M.set_train_stop.tick(task)
   elseif task.name ~= nil then
     parts[#parts + 1] = string.format('name already "%s"', old)
   end
+  -- a later refusal must not hide what already changed
+  local function committed()
+    if #parts == 0 or stop.backer_name == old then return "" end
+    return "; " .. ("already " .. table.concat(parts, "; ")) .. (#notes > 0 and (". " .. table.concat(notes, ". ")) or "")
+  end
   if task.trains_limit ~= nil then
     local ok = pcall(function()
       if task.trains_limit == "off" then stop.trains_limit = nil else stop.trains_limit = task.trains_limit end
     end)
-    if not ok then return { status = "failed", detail = "the game refused the train limit" } end
+    if not ok then return { status = "failed", detail = "the game refused the train limit" .. committed() } end
   end
   if task.priority ~= nil then
     local ok = pcall(function() stop.train_stop_priority = task.priority end)
-    if not ok then return { status = "failed", detail = "the game refused the priority" } end
+    if not ok then return { status = "failed", detail = "the game refused the priority" .. committed() } end
   end
   local limit, prio = nil, nil
   pcall(function() limit = stop.trains_limit end)
