@@ -660,3 +660,79 @@ def summarize_alerts(lines: list[str]) -> list[str]:
     if trailer:
         parts.append(trailer)
     return [f"ALERTS ({len(lines)} reports during this call; last reported count and net change over the reported window): " + ", ".join(parts)]
+
+
+PENDING_JOBS_SHOWN = 10  # jobs per interrupted call reported with their state (scripts/pending.lua REPORT_JOBS)
+PENDING_MAX_NOTES = 20  # open notes kept per character (scripts/pending.lua MAX_NOTES)
+
+
+def _pending_job(j: dict[str, Any]) -> str:
+    st = str(j.get("status") or "unknown")
+    kind = f" ({j['type']})" if j.get("type") else ""
+    if st == "unknown":
+        return f"job #{j.get('id')}{kind}: state unknown (finished jobs are forgotten after 5 minutes)"
+    detail = str(j.get("detail") or "")
+    return f"job #{j.get('id')}{kind}: {st}" + (f": {detail}" if detail else "")
+
+
+def _ago_s(s: Any) -> str:
+    n = int(s or 0)
+    return f"{n}s ago" if n < 120 else f"{n // 60} min ago"
+
+
+def pending_report(r: dict[str, Any]) -> str:
+    """The take_pending answer (#62) as the first lines of a reply: each
+    interrupted call with what the game knows of it. Empty when nothing is open."""
+    notes = [n for n in as_list(r.get("notes")) if isinstance(n, dict)]
+    dropped = int(r.get("dropped") or 0)
+    if not notes and not dropped:
+        return ""
+    lines = ["Interrupted calls (their replies were not confirmed as delivered to you):"]
+    for n in notes:
+        parts: list[str] = []
+        jobs = [j for j in as_list(n.get("jobs")) if isinstance(j, dict)][:PENDING_JOBS_SHOWN]
+        parts += [_pending_job(j) for j in jobs]
+        more = [str(i) for i in as_list(n.get("more_ids"))]
+        if more:
+            parts.append(f"{len(more)} more job(s) without state here: " + ", ".join("#" + i for i in more)
+                         + " (job_status)")
+        unrecorded = int(n.get("jobs_total") or 0) - len(jobs) - len(more)
+        if unrecorded > 0:
+            parts.append(f"{unrecorded} more job(s) not recorded")
+        if any(j.get("status") in ("queued", "running") for j in jobs):
+            parts.append("queued/running jobs keep going (job_wait, job_cancel)")
+        cancelled = int(n.get("cancelled") or 0)
+        if cancelled:
+            parts.append(f"cancelled {cancelled} of your running/queued job(s)")
+        done = [str(d) for d in as_list(n.get("done"))]
+        if done:
+            parts.append(f"{n.get('tool')} request carried out by the game ({', '.join(done)}); check the result "
+                         "before repeating")
+        for x in as_list(n.get("partial")):
+            if isinstance(x, dict):
+                trees = int(x.get("trees") or 0)
+                ex = [str(e) for e in as_list(x.get("examples"))]
+                parts.append(
+                    f"{n.get('tool')} request partially carried out by the game: {x.get('method')} "
+                    f"{x.get('what') or 'did'} {int(x.get('count') or 0)}"
+                    + (f" (and marked {trees} tree(s))" if trees else "")
+                    + f", {int(x.get('missed') or 0)} left out"
+                    + (f" (e.g. {'; '.join(ex)})" if ex else "") + "; check before repeating")
+        for x in as_list(n.get("refused")):
+            if isinstance(x, dict):
+                parts.append(f"the game refused {x.get('method')}: {x.get('reason')}")
+        nothing = [str(d) for d in as_list(n.get("nothing"))]
+        if nothing:
+            parts.append(f"the game did nothing for {', '.join(nothing)} (0 placed or marked)")
+        for e in as_list(n.get("errors")):
+            if isinstance(e, dict):
+                what = "queueing it" if e.get("method") == "enqueue" else str(e.get("method"))
+                parts.append(f"{what} raised an error (part of it may have happened): {e.get('error')}; check before "
+                             "repeating")
+        if not parts:
+            parts.append("may have been carried out; check before repeating")
+        lines.append(f"- {n.get('tool')}({n.get('args') or ''}), {_ago_s(n.get('age_s'))}: " + "; ".join(parts) + ".")
+    if dropped:
+        lines.append(f"{dropped} older interrupted call(s) were dropped (at most {PENDING_MAX_NOTES} are kept per "
+                     "character).")
+    return "\n".join(lines)

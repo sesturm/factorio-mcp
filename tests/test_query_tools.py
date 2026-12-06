@@ -16,7 +16,11 @@ from test_research_tools import FakeApp, FakeGame, FakeRcon, env
 
 def reg(rcon):
     app = FakeApp()
-    T.register(app, FakeGame(Bridge(rcon, "agent"), inbox=False))
+    bridge = Bridge(rcon, "agent")
+    bridge.notes_supported = True  # a 0.4.0 game: action requests carry the call's note (#62)
+    game = FakeGame(bridge, inbox=False)
+    game.mod_version = (0, 4, 0)
+    T.register(app, game)
     return app.registry
 
 
@@ -28,7 +32,7 @@ def sent(rcon) -> tuple[str, dict]:
     p = json.loads(raw.replace('\\"', '"'))
     p.pop("companion", None)
     p.pop("session", None)
-    return method, p
+    return method, p  # with "pending" when the request carried a note (#62): reads never do
 
 
 QUERY_TOOLS = ["resource_report", "enemy_overview", "logistic_network", "find_items", "trace_rail", "reorder_research"]
@@ -232,7 +236,9 @@ async def test_reorder_research_sends_queue_and_reports():
     rcon = FakeRcon(env(data={"queue": ["logistics-2", "steel-processing"], "current": "logistics-2",
                               "kept_current": "logistics-2", "removed": ["oil-processing"]}))
     out = await reg(rcon)["reorder_research"](["steel-processing"])
-    assert sent(rcon) == ("reorder_research", {"queue": ["steel-processing"]})
+    method, p = sent(rcon)
+    assert p.pop("pending")["tool"] == "reorder_research"  # an action: it carries the call's note (#62)
+    assert (method, p) == ("reorder_research", {"queue": ["steel-processing"]})
     assert "Research queue now: logistics-2, steel-processing." in out
     assert "logistics-2 is in progress and stays first" in out
     assert "Removed from the queue: oil-processing." in out

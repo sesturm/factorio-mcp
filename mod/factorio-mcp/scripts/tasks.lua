@@ -184,10 +184,15 @@ function M.enqueue(params)
   if rid then
     storage.tasks.request_ids = storage.tasks.request_ids or {}
     local prev = storage.tasks.request_ids[rid]
-    if prev then return { task_id = prev.task_id, companion = name, cancelled = prev.cancelled, duplicate = true } end
+    if prev then
+      -- replaced: the first attempt's count (its reply was lost, the client never saw it)
+      return { task_id = prev.task_id, companion = name, cancelled = prev.cancelled, replaced = prev.replaced,
+        duplicate = true }
+    end
   end
+  local replaced
   if params.replace then
-    cancel_lane(name)
+    replaced = cancel_lane(name)
     companion.set_context(name)
   end
   local t = storage.tasks
@@ -206,14 +211,17 @@ function M.enqueue(params)
   local fc = storage.tasks.failed_chains
   if task.chain and fc and fc[task.chain] then
     record(task, "cancelled", "skipped: an earlier step of the same plan failed")
-    if rid then storage.tasks.request_ids[rid] = { task_id = task.id, cancelled = true, tick = game.tick } end
-    return { task_id = task.id, companion = name, cancelled = true }
+    if rid then
+      storage.tasks.request_ids[rid] = { task_id = task.id, cancelled = true, replaced = replaced, tick = game.tick }
+    end
+    return { task_id = task.id, companion = name, cancelled = true, replaced = replaced }
   end
 
   local l = lane(name)
   l.queue[#l.queue + 1] = task
-  if rid then storage.tasks.request_ids[rid] = { task_id = task.id, tick = game.tick } end
-  return { task_id = task.id, companion = name }
+  if rid then storage.tasks.request_ids[rid] = { task_id = task.id, replaced = replaced, tick = game.tick } end
+  -- replaced: how many running/queued jobs replace=true cancelled (0.4.0)
+  return { task_id = task.id, companion = name, replaced = replaced }
 end
 
 local function not_yours(id)
@@ -242,6 +250,23 @@ function M.get(params)
     return { status = rec.status, detail = rec.detail, type = rec.type }
   end
   error("unknown job #" .. id .. " (finished jobs are forgotten after 5 minutes)")
+end
+
+-- A job's state without the ownership check or an error for unknown ids
+-- (the pending-call report asks about the caller's own jobs): {status,
+-- detail, type}, or nil once the record is forgotten (5 minutes).
+function M.state(id)
+  id = tonumber(id)
+  if not id then return nil end
+  for _, l in pairs(storage.tasks.by_companion) do
+    if l.active and l.active.id == id then return { status = "running", detail = "", type = l.active.type } end
+    for _, q in ipairs(l.queue) do
+      if q.id == id then return { status = "queued", detail = "", type = q.type } end
+    end
+  end
+  local rec = storage.tasks.records[id]
+  if rec then return { status = rec.status, detail = rec.detail, type = rec.type } end
+  return nil
 end
 
 -- Own lane only: the active job, the queue, and recently finished jobs.

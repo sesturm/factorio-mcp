@@ -14,11 +14,19 @@ from __future__ import annotations
 
 import asyncio
 import struct
+from contextvars import ContextVar
 
 AUTH = 3
 EXEC_COMMAND = 2
 AUTH_RESPONSE = 2
 MAX_PACKET = 8 * 1024 * 1024
+# Set by a caller that must know whether its command went on the wire (the
+# reply-pending ack, src/factorio_mcp/pending.py): exec sets the event right
+# before it writes the command, after it got the connection.
+# REQUIRE_CONNECTION: the command may only go out on the connection of that
+# generation; on any other (or none) exec refuses before sending (sent=False).
+REQUIRE_CONNECTION: ContextVar[int | None] = ContextVar("factorio_mcp_require_connection", default=None)
+EXCHANGE_STARTED: ContextVar[asyncio.Event | None] = ContextVar("factorio_mcp_exchange_started", default=None)
 
 
 class RconError(Exception):
@@ -41,6 +49,9 @@ class RconClient:
         self._writer: asyncio.StreamWriter | None = None
         self._lock = asyncio.Lock()
         self._next_id = 1
+        # Bumped by every new connection: a caller can tell whether two
+        # exchanges ran on the same one (the reply-pending dropped count).
+        self.generation = 0
 
     @property
     def connected(self) -> bool:
@@ -82,6 +93,7 @@ class RconClient:
                     continue  # some servers send an empty RESPONSE_VALUE first
                 if req_id == -1:
                     raise RconError("RCON auth failed — wrong password?")
+                self.generation += 1
                 return
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
             self.close()
@@ -92,27 +104,39 @@ class RconClient:
 
     async def exec(self, command: str) -> str:
         """Runs one console command and returns its full response text.
-        Commands on one connection are serialized."""
+        Commands on one connection are serialized. A caller cancelled
+        midway (e.g. while half of the reply has arrived) drops the
+        connection, so the next command never reads that reply's rest."""
         async with self._lock:
-            if not self.connected:
-                await self.connect()
-            assert self._writer is not None
-            cmd_id = self._alloc()
-            self._writer.write(encode_packet(cmd_id, EXEC_COMMAND, command))
             try:
-                await self._writer.drain()
+                need = REQUIRE_CONNECTION.get()
+                if need is not None and (need != self.generation or not self.connected):
+                    raise RconError("the RCON connection changed", sent=False)
+                if not self.connected:
+                    await self.connect()
+                assert self._writer is not None
+                cmd_id = self._alloc()
+                started = EXCHANGE_STARTED.get()
+                if started is not None:
+                    started.set()
+                self._writer.write(encode_packet(cmd_id, EXEC_COMMAND, command))
+                try:
+                    await self._writer.drain()
 
-                async def reply() -> bytes:
-                    while True:
-                        req_id, _, body = await self._read_packet()
-                        if req_id == cmd_id:
-                            return body
+                    async def reply() -> bytes:
+                        while True:
+                            req_id, _, body = await self._read_packet()
+                            if req_id == cmd_id:
+                                return body
 
-                body = await asyncio.wait_for(reply(), self.timeout_s)
-            except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
-                # The stream position is unknown now — drop the connection.
-                self.close()
-                raise RconError(f"RCON command failed: {e!r}", sent=True) from e
+                    body = await asyncio.wait_for(reply(), self.timeout_s)
+                except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
+                    # The stream position is unknown now — drop the connection.
+                    self.close()
+                    raise RconError(f"RCON command failed: {e!r}", sent=True) from e
+            except asyncio.CancelledError:
+                self.close()  # the stream position is unknown: start clean next time
+                raise
             return body.decode("utf-8", errors="replace")
 
     def close(self) -> None:

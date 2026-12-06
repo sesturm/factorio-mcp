@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .bridge import Bridge, ModError
+from .bridge import CURRENT_CALL, Bridge, ModError
 from .rcon import RconClient
 from .session import SessionClaim, claim
 
@@ -218,6 +218,20 @@ class Game:
         """The bound bridge; connects and binds on first use (and after a lost binding)."""
         if self._bound is not None:
             return self._bridge
+        # Binding (and the rollback cleanup in _check_restart) is not part of
+        # the tool call that triggered it: its requests never carry that
+        # call's reply-pending note.
+        token = CURRENT_CALL.set(None)
+        try:
+            return await self._bind()
+        finally:
+            CURRENT_CALL.reset(token)
+
+    def bound_bridge(self) -> Bridge | None:
+        """The bridge while the binding holds, else None (never binds)."""
+        return self._bridge if self._bound is not None else None
+
+    async def _bind(self) -> Bridge:
         async with self._lock:
             if self._bound is None:
                 self._claim_session()

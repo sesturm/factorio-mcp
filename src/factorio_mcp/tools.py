@@ -19,6 +19,7 @@ from . import checks
 from . import format as fmt
 from .bridge import JobResult, ModError, as_list
 from .game import Game
+from .pending import Notes
 
 Coord = Annotated[float, Field(description="map coordinate in tiles (x grows east, y grows south)")]
 Direction = Annotated[int, Field(ge=0, le=15, description="16-way direction: 0=north, 4=east, 8=south, 12=west. "
@@ -426,12 +427,15 @@ def register(app: MCPServer, game: Game) -> None:
 
         return wrapper
 
+    notes = Notes(game)  # interrupted calls (#62): src/factorio_mcp/pending.py
+
     def tool(description: str):
         def deco(fn):
             wrapped = _tool_errors(fn)
             wrapped = with_alerts(wrapped)  # every tool surfaces ALERTS, inbox or not
             if game.cfg.inbox and fn.__name__ not in NO_INBOX:
                 wrapped = with_inbox(wrapped)
+            wrapped = notes.wrap(wrapped, fn)  # outermost: report first, ack last
             app.tool(name=fn.__name__, description=description)(wrapped)
             return fn
 
