@@ -57,6 +57,7 @@ _G.prototypes = {
     -- ammo the mod cannot fully read: an ammo type that throws, a projectile without a prototype
     ["mystery-ammo"] = { name = "mystery-ammo", type = "ammo", get_ammo_type = function() error("no ammo type") end },
     ["junk-load"] = { name = "junk-load", type = "ammo", get_ammo_type = function() return { action = "broken" } end },
+    ["rusty-cannon-shell"] = { name = "rusty-cannon-shell", type = "ammo", get_ammo_type = projectile_ammo("missing-projectile") },
     ["odd-slug"] = { name = "odd-slug", type = "ammo", get_ammo_type = projectile_ammo("missing-projectile") },
     ["heavy-slug"] = { name = "heavy-slug", type = "ammo", get_ammo_type = projectile_ammo("heavy-slug-projectile") },
     ["cannon-shell"] = { name = "cannon-shell", type = "ammo", get_ammo_type = projectile_ammo("cannon-projectile") },
@@ -219,6 +220,9 @@ do
   -- unreadable projectile effects: never read as "no blast"
   local odd = vf.ammo_profile("odd-slug")
   check(odd.projectile and odd.splash >= 4, "ammo_profile: unreadable projectile -> conservative blast radius")
+  -- a name rule that knows no blast does not lift the conservative radius of an unreadable projectile
+  local rusty = vf.ammo_profile("rusty-cannon-shell")
+  check(rusty.projectile and rusty.splash == 4, "ammo_profile: plain-shell name, unreadable projectile -> still a 4-tile blast")
   local mystery = vf.ammo_profile("mystery-ammo")
   check(mystery.unclassified, "ammo_profile: no ammo type and no name rule -> unclassified")
   local car = { position = { x = 5000, y = 0 } }

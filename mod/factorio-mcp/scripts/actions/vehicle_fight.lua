@@ -80,8 +80,9 @@ end
 -- What an ammo does on its way and at the target, from its prototype:
 -- {splash = largest area radius (0 = none), projectile = travels and hits
 -- what is in its way, unclassified = nothing known: hold fire}. What can't
--- be read is never taken as "no blast": the name rules apply, else a
--- projectile is assumed to blast UNKNOWN_SPLASH tiles. Prototypes are the
+-- be read is never taken as "no blast": a projectile with unreadable
+-- effects blasts at least UNKNOWN_SPLASH tiles (more if a name rule says
+-- so); ammo with no readable type falls back to the name rules. Prototypes are the
 -- same in every game, so the cache is plain module state (not storage).
 local profiles = {}
 
@@ -133,8 +134,10 @@ function M.ammo_profile(name)
     end
     if name:find("flamethrower") then out.stream, known = true, true end
     if name:find("magazine") or name:find("bullet") then known = true end
-    if out.incomplete and not known then
-      out.splash = math.max(out.splash, UNKNOWN_SPLASH) -- a projectile, effects unknown: assume a blast
+    if out.incomplete then
+      -- a projectile whose effects can't be read: assume a blast, whatever
+      -- the name says (a name can tell us a blast, never rule one out)
+      out.splash = math.max(out.splash, UNKNOWN_SPLASH)
     end
     -- no readable ammo type (missing, unreadable action, scan error) and no rule: hold fire
     if not found and not known then out.unclassified = true end
