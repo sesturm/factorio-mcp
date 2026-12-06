@@ -63,7 +63,7 @@ package.loaded["scripts.actions.approach"] = {
   ensure = function() return "ok" end,
   step_aside = function() return "ok" end,
 }
-package.loaded["scripts.actions.build_plan"] = {}
+package.loaded["scripts.actions.build_plan"] = { ensure_direction = function() return nil end }
 package.loaded["scripts.belts"] = { underground_note = function() return "stub", true end }
 package.loaded["scripts.actions.craft"] = {}
 package.loaded["scripts.provenance"] = { record = function() end }

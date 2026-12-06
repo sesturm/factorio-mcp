@@ -99,7 +99,7 @@ class PlanStep(BaseModel):
     resource: str | None = None
     item: str | None = None
     direction: int | None = Field(None, ge=0, le=15, description="16-way (0=north, 4=east, 8=south, 12=west); "
-                                                                  "place/rotate: an inserter's direction is the side it "
+                                                                  "place/rotate/set_recipe: an inserter's direction is the side it "
                                                                   "PICKS UP FROM, not where it drops")
     drop_to: Point | None = Field(None, description=DROP_TO)
     pickup_from: Point | None = Field(None, description=PICKUP_FROM)
@@ -194,6 +194,10 @@ def warn_group_name(group: str) -> str:
     """'no power', 'no-power', 'No_Power' -> 'no_power'; 'idle' -> the idle status."""
     n = group.strip().lower().replace("-", "_").replace(" ", "_")
     return WARN_GROUP_ALIASES.get(n, n)
+
+
+# Parameters that need a newer mod than their tool (older mods ignore them).
+SET_RECIPE_DIRECTION_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe(direction=...), issue #24
 
 
 def fmt_version(v: tuple[int, ...]) -> str:
@@ -1412,8 +1416,11 @@ def register(app: MCPServer, game: Game) -> None:
                             f"game server (it runs {fmt_version(v)})")
 
     @tool("Set the recipe of the crafting machine at x,y (walks within reach). clear=true (or no recipe) removes "
-          "the recipe like the GUI does, e.g. to idle a cracking plant; whatever was inside comes back to you.")
-    async def set_recipe(x: Coord, y: Coord, recipe: str | None = None, clear: bool = False, wait_s: WaitS = None,
+          "the recipe like the GUI does, e.g. to idle a cracking plant; whatever was inside comes back to you. "
+          "direction turns it afterwards: an assembling machine only takes a direction once it has a fluid recipe "
+          "(one placed without one faces north).")
+    async def set_recipe(x: Coord, y: Coord, recipe: str | None = None, clear: bool = False,
+                         direction: Direction | None = None, wait_s: WaitS = None,
                          replace: Replace = False) -> str:
         if recipe is not None and not recipe.strip():
             recipe = None  # "" is how agents tried to clear before
@@ -1421,10 +1428,18 @@ def register(app: MCPServer, game: Game) -> None:
             raise ValueError("give either recipe or clear=true, not both")
         task: dict[str, Any] = {"type": "set_recipe", "target": {"x": x, "y": y}}
         if recipe is None:
+            if direction is not None:
+                raise ValueError("direction needs a recipe; clearing leaves the machine as it is")
             await need_recipe_clear_mod()
             task["clear"] = True
         else:
             task["recipe"] = recipe
+        if direction is not None:
+            mv = getattr(game, "mod_version", None)
+            if mv is not None and mv < SET_RECIPE_DIRECTION_MIN_MOD:
+                raise ValueError(f"set_recipe with direction needs factorio-mcp {fmt_version(SET_RECIPE_DIRECTION_MIN_MOD)}"
+                                 f" (the server runs {fmt_version(mv)}) — use rotate_entity after set_recipe")
+            task["direction"] = direction
         return await run_job(task, wait_s, replace)
 
     @tool("Set a splitter's input priority, output priority and/or item filter, like the splitter GUI (walks "
