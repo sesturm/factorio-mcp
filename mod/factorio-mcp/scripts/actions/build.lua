@@ -369,12 +369,14 @@ function M.set_recipe.tick(task)
   provenance.record(e, string.format("set recipe to %s", task.recipe), task)
   -- a wanted direction applies once the recipe is set: an assembling machine
   -- only turns with a fluid recipe (#24)
+  local leftovers = take_back_note(taken, dropped)
   local dir_part = ""
   if task.direction ~= nil then
     local before = e.direction
     local note, hard = build_plan.ensure_direction(e, task.direction)
     if note and hard then
-      return { status = "failed", detail = string.format("set %s's recipe to %s, but %s", e.name, task.recipe, note) }
+      return { status = "failed", detail = string.format("set %s's recipe to %s%s, but %s", e.name, task.recipe,
+        leftovers, note) }
     elseif note then
       dir_part = " — note: " .. note
     else
@@ -386,7 +388,7 @@ function M.set_recipe.tick(task)
   end
   return {
     status = "done",
-    detail = string.format("set %s's recipe to %s%s%s", e.name, task.recipe, dir_part, take_back_note(taken, dropped)),
+    detail = string.format("set %s's recipe to %s%s%s", e.name, task.recipe, dir_part, leftovers),
   }
 end
 

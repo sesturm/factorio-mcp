@@ -1407,6 +1407,14 @@ def register(app: MCPServer, game: Game) -> None:
                 task["at"] = at
         return await run_job(task, wait_s, replace, optional)
 
+    def need_set_recipe_direction(hint: str) -> None:
+        """Older mods ignore set_recipe's direction (the machine keeps facing
+        north); refuse it once the live version is known. Unknown -> allowed."""
+        mv = getattr(game, "mod_version", None)
+        if mv is not None and mv < SET_RECIPE_DIRECTION_MIN_MOD:
+            raise ValueError(f"set_recipe with direction needs factorio-mcp {fmt_version(SET_RECIPE_DIRECTION_MIN_MOD)}"
+                             f" (the server runs {fmt_version(mv)}) — {hint}")
+
     async def need_recipe_clear_mod() -> None:
         # bind first: the version is known after it even if the earlier probe failed
         await game.bridge()
@@ -1435,10 +1443,8 @@ def register(app: MCPServer, game: Game) -> None:
         else:
             task["recipe"] = recipe
         if direction is not None:
-            mv = getattr(game, "mod_version", None)
-            if mv is not None and mv < SET_RECIPE_DIRECTION_MIN_MOD:
-                raise ValueError(f"set_recipe with direction needs factorio-mcp {fmt_version(SET_RECIPE_DIRECTION_MIN_MOD)}"
-                                 f" (the server runs {fmt_version(mv)}) — use rotate_entity after set_recipe")
+            await game.bridge()  # the bind learns the live mod version before the check
+            need_set_recipe_direction("use rotate_entity after set_recipe")
             task["direction"] = direction
         return await run_job(task, wait_s, replace)
 
@@ -1635,6 +1641,8 @@ def register(app: MCPServer, game: Game) -> None:
         b = await game.bridge()
         if any(s.clear for s in steps):
             await need_recipe_clear_mod()  # before replace drops the queue or any step runs
+        if any(s.type == "set_recipe" and s.direction is not None for s in steps):
+            need_set_recipe_direction("use a rotate step after set_recipe")
         if replace:
             game.new_queue()
         chain = game.queue

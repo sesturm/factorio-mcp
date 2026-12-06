@@ -462,11 +462,13 @@ function M.tick(task)
     local note, hard = ensure_direction(built, step.direction)
     if note and hard then
       issues[#issues + 1] = note
+      -- don't load a machine that faces the wrong way: the items stay with me
+      if step._insert then issues[#issues + 1] = "its items were not inserted" end
     elseif note then
       task._direction_notes = task._direction_notes or {}
       table.insert(task._direction_notes, note)
     end
-    if step._insert then
+    if step._insert and not (note and hard) then
       local problems = insert_items(c, built, step._insert)
       for _, p in ipairs(problems) do issues[#issues + 1] = p end
     end

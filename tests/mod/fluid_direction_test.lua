@@ -217,5 +217,45 @@ build.set_recipe.start(task)
 r = build.set_recipe.tick(task)
 check(r and r.status == "done" and found.direction == 0, "set_recipe: without direction the machine isn't turned")
 
+-- ------------- build_plan: no inserts into a machine that faces the wrong way
+local inserted_into_stubborn = 0
+do
+  c = fresh_character()
+  _G.prototypes.item["rocket-fuel"] = {}
+  local task = { steps = { { item = "assembling-machine-2", position = { x = 0.5, y = 0.5 }, direction = 8,
+    recipe = "rocket-fuel", insert = { ["rocket-fuel"] = 5 } } }, auto_craft = false }
+  build_plan.start(task)
+  c.surface.create_entity = function(spec)
+    local e = machine({ name = spec.name, position = spec.position })
+    local mt = getmetatable(e)
+    local old = mt.__newindex
+    mt.__newindex = function(t, k, v) if k ~= "direction" then old(t, k, v) end end
+    rawset(e, "insert", function(st) inserted_into_stubborn = inserted_into_stubborn + st.count return st.count end)
+    return e
+  end
+  for _ = 1, 50 do stubborn_res = build_plan.tick(task) if stubborn_res then break end end
+end
+check(inserted_into_stubborn == 0, "build_plan: nothing is inserted into a fluid machine facing the wrong way")
+check(stubborn_res and stubborn_res.detail:find("not inserted", 1, true) ~= nil,
+  "build_plan: the step says the items were not inserted (" .. tostring(stubborn_res and stubborn_res.detail) .. ")")
+
+-- ---------- set_recipe: a hard direction failure still reports the leftovers
+do
+  c = fresh_character()
+  found = machine({ name = "assembling-machine-2", position = { x = 0.5, y = 0.5 } })
+  local mt = getmetatable(found)
+  local old = mt.__newindex
+  rawset(found, "set_recipe", function(name)
+    old(found, "recipe", name)
+    return { { name = "iron-plate", count = 7 } }
+  end)
+  mt.__newindex = function(t, k, v) if k ~= "direction" then old(t, k, v) end end
+  local t2 = { target = { x = 0.5, y = 0.5 }, recipe = "rocket-fuel", direction = 4 }
+  build.set_recipe.start(t2)
+  local r2 = build.set_recipe.tick(t2)
+  check(r2 and r2.status == "failed" and r2.detail:find("took 7 leftover items", 1, true) ~= nil,
+    "set_recipe: the failed direction result keeps the leftover report (" .. tostring(r2 and r2.detail) .. ")")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)
