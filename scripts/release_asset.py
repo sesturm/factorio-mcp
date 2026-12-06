@@ -3,6 +3,9 @@
 
     release_asset.py plan MANIFEST     which release, and does its zip need (re)uploading?
     release_asset.py verify ZIP VERSION    is ZIP factorio-mcp_VERSION.zip with that manifest?
+    release_asset.py verify-payload ZIP MOD_DIR VERSION
+                                           does ZIP hold exactly MOD_DIR's files, byte for byte,
+                                           under factorio-mcp_VERSION/?
 
 `plan` reads INPUT_TAG (optional, "vX.Y.Z" from a manual run; empty = the version in
 MANIFEST), looks the release up with GH_TOKEN (read access is enough) and writes the
@@ -93,6 +96,41 @@ def verify_zip(path: Path | str, version: str) -> None:
         raise PlanError(f"{path.name} contains manifest version {found}, expected {version}")
 
 
+def verify_payload(path: Path | str, mod_dir: Path | str, version: str) -> None:
+    """The zip must contain exactly the files of `mod_dir` (the mod tree at the release
+    tag) under factorio-mcp_VERSION/, with identical bytes: no extra entry (directory
+    entries included), no missing file, no changed byte."""
+    verify_zip(path, version)
+    path, mod_dir = Path(path), Path(mod_dir)
+    top = f"{NAME}_{version}/"
+    expected = {
+        top + f.relative_to(mod_dir).as_posix(): f
+        for f in sorted(mod_dir.rglob("*"))
+        if f.is_file()
+    }
+    if not expected:
+        raise PlanError(f"{mod_dir} has no files")
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = z.namelist()
+            problems = []
+            if len(names) != len(set(names)):
+                problems.append("duplicate entries")
+            extra = sorted(set(names) - set(expected))
+            missing = sorted(set(expected) - set(names))
+            if extra:
+                problems.append("extra: " + ", ".join(extra))
+            if missing:
+                problems.append("missing: " + ", ".join(missing))
+            changed = [n for n in sorted(set(names) & set(expected)) if z.read(n) != expected[n].read_bytes()]
+            if changed:
+                problems.append("changed: " + ", ".join(changed))
+    except (OSError, zipfile.BadZipFile) as e:
+        raise PlanError(f"{path.name}: cannot read ({e})") from None
+    if problems:
+        raise PlanError(f"{path.name} does not match {mod_dir}: " + "; ".join(problems))
+
+
 def _get_release(tag: str) -> dict | None:
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     url = f"{api}/repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"
@@ -126,6 +164,9 @@ def main(argv: list[str]) -> int:
     try:
         if len(argv) == 2 and argv[0] == "plan":
             _plan(argv[1])
+        elif len(argv) == 4 and argv[0] == "verify-payload":
+            verify_payload(argv[1], argv[2], argv[3])
+            print(f"{argv[1]}: exactly the files of {argv[2]}, byte for byte")
         elif len(argv) == 3 and argv[0] == "verify":
             verify_zip(argv[1], argv[2])
             print(f"{argv[1]}: name and manifest version {argv[2]} OK")

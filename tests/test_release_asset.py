@@ -206,3 +206,79 @@ def test_plan_fails_on_server_errors(monkeypatch, tmp_path, fake_api):
     answers["/repos/owner/repo/releases/tags/v0.4.0"] = (500, {"message": "boom"})
     rc, outputs = run_plan(monkeypatch, tmp_path, api)
     assert rc == 1 and outputs == {}
+
+
+# --- payload check: zip == mod tree at the tag, byte for byte ---------------
+
+
+def mod_tree(tmp_path):
+    root = tmp_path / "tree" / "mod" / "factorio-mcp"
+    (root / "scripts").mkdir(parents=True)
+    (root / "info.json").write_text('{"name": "factorio-mcp", "version": "0.4.0"}')
+    (root / "control.lua").write_text("require('scripts.compat')\n")
+    (root / "scripts" / "compat.lua").write_bytes(b"return {}\n")
+    return root
+
+
+def zip_of(tmp_path, root, top="factorio-mcp_0.4.0", extra=None, skip=None, change=None):
+    path = tmp_path / "factorio-mcp_0.4.0.zip"
+    with zipfile.ZipFile(path, "w") as z:
+        for f in sorted(root.rglob("*")):
+            if not f.is_file():
+                continue
+            rel = f.relative_to(root).as_posix()
+            if rel == skip:
+                continue
+            data = f.read_bytes()
+            if rel == change:
+                data = data[:-1] + bytes([data[-1] ^ 1])
+            z.writestr(f"{top}/{rel}", data)
+        if extra:
+            z.writestr(f"{top}/{extra}", b"x")
+    return path
+
+
+def test_payload_matching_zip_passes(tmp_path):
+    root = mod_tree(tmp_path)
+    ra.verify_payload(zip_of(tmp_path, root), root, "0.4.0")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"extra": "scripts/evil.lua"},
+        {"skip": "scripts/compat.lua"},
+        {"change": "control.lua"},
+        {"top": "factorio-mcp_0.3.9"},
+        {"top": "other"},
+    ],
+    ids=["extra file", "missing file", "changed byte", "wrong version folder", "wrong top folder"],
+)
+def test_payload_mismatch_fails(tmp_path, kwargs):
+    root = mod_tree(tmp_path)
+    with pytest.raises(ra.PlanError):
+        ra.verify_payload(zip_of(tmp_path, root, **kwargs), root, "0.4.0")
+
+
+def test_payload_directory_entry_counts_as_extra(tmp_path):
+    root = mod_tree(tmp_path)
+    path = zip_of(tmp_path, root)
+    with zipfile.ZipFile(path, "a") as z:
+        z.writestr("factorio-mcp_0.4.0/scripts/", b"")
+    with pytest.raises(ra.PlanError):
+        ra.verify_payload(path, root, "0.4.0")
+
+
+def test_payload_of_the_real_package_matches_the_mod_dir(tmp_path):
+    from factorio_mcp.cli import MOD_DIR, package_mod
+
+    version = json.loads((MOD_DIR / "info.json").read_text(encoding="utf-8"))["version"]
+    ra.verify_payload(package_mod(tmp_path), MOD_DIR, version)
+
+
+def test_payload_cli(tmp_path):
+    root = mod_tree(tmp_path)
+    good = zip_of(tmp_path, root)
+    assert ra.main(["verify-payload", str(good), str(root), "0.4.0"]) == 0
+    bad = zip_of(tmp_path, root, change="info.json")
+    assert ra.main(["verify-payload", str(bad), str(root), "0.4.0"]) == 1

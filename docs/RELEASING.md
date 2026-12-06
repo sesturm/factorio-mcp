@@ -88,9 +88,16 @@ three jobs take over (logic in `scripts/release_asset.py`, tested in `tests/test
 2. `build-zip` (read-only, no token in any step) checks out the tag, builds with
    `factorio-mcp package-mod` (which names the zip after the tag's manifest), checks the zip name
    and the manifest inside the zip, and hands the zip on as a workflow artifact.
-3. `publish-zip` (`contents: write`, default token, no repository checkout) takes the artifact on a
-   fresh runner, checks name and manifest version again, deletes the incomplete assets and
-   uploads. It never overwrites a complete asset. The App token stays in the yeet job.
+3. `publish-zip` (`contents: write`, default token) takes the artifact on a fresh runner and runs
+   nothing from the build. It checks out only the mod directory and `scripts/release_asset.py` at
+   the release tag (sparse checkout, no build, no dependencies) and runs
+   `release_asset.py verify-payload`: the zip must hold exactly the files of that tagged mod
+   directory under `factorio-mcp_<version>/`, byte for byte (no extra entry, no missing file, no
+   changed byte). Only then it deletes the incomplete assets and uploads. It never overwrites a
+   complete asset. The App token stays in the yeet job. The checker is repository code, but
+   standard library only and from the tagged tree, so nothing a build produced runs with the write
+   token. Tags whose tree has no `verify-payload` (anything before this workflow) cannot be
+   published this way.
 
 The zip jobs run even when the yeet job failed (only a cancelled run skips them). Every push to
 `main` therefore repairs the release of the **current manifest version**. Once `main` has moved on
