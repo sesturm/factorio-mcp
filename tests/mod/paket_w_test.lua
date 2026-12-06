@@ -147,7 +147,8 @@ end
 package.preload["scripts.vision"] = function()
   local function all(list) local o = {} for _, e in ipairs(list) do if e.valid then o[#o + 1] = e end end return o end
   return { filter_known = all, filter_visible = all, check_walk_goal = function() end,
-    is_visible = function() return true end, view_radius = function() return 32 end }
+    is_visible = function() return true end, view_radius = function() return 32 end,
+    is_known = function() return true end, explore_radius = function() return 64 end }
 end
 package.preload["scripts.provenance"] = function() return { record = function() end } end
 package.preload["scripts.actions.walk"] = function()

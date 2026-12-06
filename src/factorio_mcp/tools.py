@@ -1929,11 +1929,11 @@ def register(app: MCPServer, game: Game) -> None:
           "guns and ammo — spawners and worms are shot from a stand-off point just inside the weapon's range, "
           "outside every known worm's range (+3 tiles) and reached on a line that stays outside them; a worm that "
           "outranges the weapon is left and named; units are shot where they are (idle ones out of range: it closes in); "
-          "never fires where a shot would hit our own entities (explosive blast radius at the target, or "
-          "anything in a cannon shell's path — auto falls back to the machine gun, else the target is left and "
-          "named); enemy buildings on the map but out of sight are approached and only shot once seen, and an area "
-          "beyond view is reported as out of sight, not cleared; below flee_below of the VEHICLE's "
-          "health it drives back to where the fight began. Anchored to the radius.")
+          "below flee_below of the VEHICLE's health it drives back to where the fight began. Mod 0.3.8+ (older mods "
+          "fire on range alone): never fires where a shot would hit our own entities (explosive blast radius at the "
+          "target, or anything in a cannon shell's path — auto falls back to the machine gun, else the target is "
+          "left and named); enemy buildings on the map but out of sight are approached and only shot once seen, and "
+          "an area beyond view is reported as out of sight, not cleared. Anchored to the radius.")
     async def fight(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=5, le=60)] = 20,
                     flee_below: Annotated[float | None, Field(ge=0.05, le=0.9, description="default 0.3 on foot, 0.35 in a vehicle")] = None,
                     vehicle_weapon: VehicleWeapon = "auto",
@@ -1945,7 +1945,8 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Persistent job: guard an area — shoot enemies that come near, refill ammo turrets and repair structures "
           "from your inventory — until cancelled. In a car or tank: the parked vehicle shoots enemies within its "
-          "guns' range and does not drive (no turret service or repairs from the seat). Replaces your current jobs.")
+          "guns' range and does not drive (no turret service or repairs from the seat); mod 0.3.8+: never where a shot "
+          "would hit our own entities — it holds fire and says so once. Replaces your current jobs.")
     async def defend_area(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=8, le=32)] = 16,
                           vehicle_weapon: VehicleWeapon = "auto") -> str:
         return await run_job({"type": "defend_area", "center": xy(x, y), "radius": radius,

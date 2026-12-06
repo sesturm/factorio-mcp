@@ -53,6 +53,8 @@ end
 local function gun(name, range) return { name = name, attack_parameters = { range = range } } end
 _G.prototypes = {
   item = {
+    -- a modded shell: its name matches no fallback rule, its blast comes from the prototype only
+    ["heavy-slug"] = { name = "heavy-slug", type = "ammo", get_ammo_type = projectile_ammo("heavy-slug-projectile") },
     ["cannon-shell"] = { name = "cannon-shell", type = "ammo", get_ammo_type = projectile_ammo("cannon-projectile") },
     ["explosive-cannon-shell"] = { name = "explosive-cannon-shell", type = "ammo",
       get_ammo_type = projectile_ammo("explosive-cannon-projectile") },
@@ -63,6 +65,11 @@ _G.prototypes = {
       end },
   },
   entity = {
+    ["heavy-slug-projectile"] = { name = "heavy-slug-projectile", type = "projectile",
+      final_attack_result = { { type = "direct", action_delivery = { { type = "instant", target_effects = {
+        { type = "nested-result", action = { { type = "area", radius = 7, force = "all",
+          action_delivery = { { type = "instant", target_effects = { { type = "damage",
+            damage = { amount = 100, type = "explosion" } } } } } } } } } } } } } },
     ["cannon-projectile"] = { name = "cannon-projectile", type = "projectile",
       attack_result = { { type = "direct", action_delivery = { { type = "instant",
         target_effects = { { type = "damage", damage = { amount = 1000, type = "physical" } } } } } } } },
@@ -116,12 +123,18 @@ local c = { valid = true, name = "character", type = "character", force = pf, su
 -- vision: everything is known; visible only within 32 tiles of the character
 -- (= the vehicle) unless a test says otherwise
 local VIEW = 32
-local hidden = {}
-local function visible(e)
-  if hidden[e] then return false end
+local hidden, shown = {}, {} -- by position: one predicate for entities and points
+local unknown = nil          -- function(pos) -> true where the ground is unexplored
+local function pkey(p) return string.format("%.1f,%.1f", p.x, p.y) end
+local function hide(e) hidden[pkey(e.position)] = true end
+local function unhide(e) hidden[pkey(e.position)] = nil end
+local function visible_at(pos)
+  if hidden[pkey(pos)] then return false end
+  if shown[pkey(pos)] then return true end
   local p = c.vehicle and c.vehicle.position or c.position
-  return (e.position.x - p.x) ^ 2 + (e.position.y - p.y) ^ 2 <= VIEW * VIEW
+  return (pos.x - p.x) ^ 2 + (pos.y - p.y) ^ 2 <= VIEW * VIEW
 end
+local function visible(e) return visible_at(e.position) end
 package.preload["scripts.companion"] = function()
   return { require_companion = function() return c end, get = function() return c end,
     context = function() return "tester" end, name_of = function() return "Tim" end }
@@ -133,11 +146,10 @@ package.preload["scripts.vision"] = function()
   return {
     filter_known = filt(function() return true end),
     filter_visible = filt(visible),
-    is_visible = function(_, _, pos)
-      local p = c.vehicle and c.vehicle.position or c.position
-      return (pos.x - p.x) ^ 2 + (pos.y - p.y) ^ 2 <= VIEW * VIEW
-    end,
+    is_visible = function(_, _, pos) return visible_at(pos) end,
+    is_known = function(_, _, pos) return not (unknown and unknown(pos)) end,
     view_radius = function() return VIEW end,
+    explore_radius = function() return 64 end,
     check_walk_goal = function() end,
   }
 end
@@ -195,6 +207,11 @@ do
   check(plain.projectile and plain.splash == 0, "ammo_profile: plain cannon shell = projectile without blast")
   local mg = vf.ammo_profile("piercing-rounds-magazine")
   check(not mg.projectile and mg.splash == 0, "ammo_profile: bullets hit the target directly")
+  local slug = vf.ammo_profile("heavy-slug")
+  check(slug.projectile and slug.splash == 7, "ammo_profile: blast radius read from the prototype, not the name")
+  -- no prototype at all: the name decides (explosive shells blast 4 tiles)
+  local by_name = vf.ammo_profile("explosive-cannon-shell-unlisted")
+  check(by_name.projectile and by_name.splash == 4, "ammo_profile: name fallback without a prototype")
 end
 
 -- -------------------------------------------------------------- blast radius at the target
@@ -316,14 +333,19 @@ do -- a known spawner beyond view: approach the stand-off point instead of "area
   check(c.shooting_state.state == defines.shooting.shooting_enemies and c.shooting_state.position.y == 0,
     "sight: in view from the stand-off point -> shoots")
   -- still hidden at the stand-off point (smaller view radius): left and reported
-  hidden[sp] = true
+  -- the target leaves view while selected: the next tick stops shooting (no rescan needed)
+  hide(sp)
+  game.tick = 1001
+  check(task._vfight.target == sp, "sight: the spawner is still the target")
+  fight.tick(task)
+  check(c.shooting_state.state == defines.shooting.not_shooting, "sight: stops shooting once the target is out of view")
   game.tick = 2000
   task._vfight.next_scan = 0
   task._vfight.target = nil
   r = fight.tick(task)
   check(r and r.status == "done" and has(r.detail, "out of sight") and has(r.detail, "biter-spawner"),
     "sight: never seen from the stand-off point -> reported as out of sight ('" .. tostring(r and r.detail) .. "')")
-  hidden[sp] = nil
+  unhide(sp)
 end
 
 do -- nothing known and the area lies beyond view: the reply says so
@@ -349,6 +371,159 @@ do -- idle units left out of range: drive into machine-gun range instead of wait
   local goal = task._vfight.goal
   check(r == nil and goal and math.abs(math.sqrt((goal.x - 600) ^ 2 + (goal.y - 30) ^ 2) - 18) < 0.01,
     "units: an idle unit out of range -> drives to machine-gun stand-off")
+end
+
+-- -------------------------------------------------------------- review follow-ups (#45)
+local function cannon_tank(x, y, shell)
+  local tank = make_tank(x, y, shell)
+  c.vehicle, c.position = tank, tank.position
+  return tank
+end
+local function aimed_at(p)
+  return c.shooting_state.state == defines.shooting.shooting_enemies
+    and math.abs(c.shooting_state.position.x - p.x) < 0.01 and math.abs(c.shooting_state.position.y - p.y) < 0.01
+end
+
+do -- a clear verdict is never reused once an own entity stands in the blast
+  clear_world()
+  local tank = cannon_tank(700, 28)
+  local sp = enemy("biter-spawner", "unit-spawner", 700, 0)
+  local task = { radius = 20, target = { x = 700, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 3000
+  fight.start(task)
+  fight.tick(task)
+  check(aimed_at(sp.position) and tank.selected_gun_index == 1, "cache: clear line -> the cannon fires")
+  own("gun-turret", 702, 1, 2, 2) -- placed next to the spawner right after
+  game.tick = 3001
+  fight.tick(task)
+  check(c.shooting_state.state == defines.shooting.not_shooting, "cache: a turret placed by the target stops the next shot")
+end
+
+do -- kiting: the nearest unit beside an own turret, another unit with a clear shot -> shoot that one
+  clear_world()
+  cannon_tank(800, 0)
+  enemy("small-biter", "unit", 808, 0)
+  own("gun-turret", 809, 2, 2, 2)
+  local b = enemy("small-biter", "unit", 800, -12)
+  local task = { radius = 20, target = { x = 800, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 4000
+  fight.start(task)
+  fight.tick(task)
+  check(aimed_at(b.position), "units: kiting fires at the next unit when the nearest is beside an own turret")
+end
+
+do -- in range: an unsafe nearest unit does not block the safe one
+  clear_world()
+  cannon_tank(900, 0)
+  enemy("small-biter", "unit", 916, 0)
+  own("gun-turret", 917, 2, 2, 2)
+  local b = enemy("small-biter", "unit", 900, -20)
+  local task = { radius = 30, target = { x = 900, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 5000
+  fight.start(task)
+  fight.tick(task)
+  check(task._vfight.target == b and aimed_at(b.position), "units: picks the unit it can safely shoot")
+end
+
+do -- a unit whose approach failed is not picked again
+  clear_world()
+  local tank = make_tank(1000, 60)
+  tank._ammo.insert({ name = "piercing-rounds-magazine", count = 50 })
+  c.vehicle, c.position = tank, tank.position
+  local u = enemy("big-biter", "unit", 1000, 30)
+  local task = { radius = 20, target = { x = 1000, y = 30 } }
+  game.tick = 6000
+  fight.start(task)
+  fight.tick(task)
+  check(task._vfight.target == u, "units: approaching the idle unit")
+  task._vfight.skipped[u.unit_number] = { name = u.name, x = 1000, y = 30, why = "unreachable", note = "blocked" }
+  task._vfight.target, task._vfight.goal, task._vfight.next_scan = nil, nil, 0
+  game.tick = 6100
+  local r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "no way") and has(r.detail, "big-biter"),
+    "units: an unreachable unit is reported, not approached again ('" .. tostring(r and r.detail) .. "')")
+end
+
+do -- kills, then nothing left but the anchor beyond view: not "area cleared"
+  clear_world()
+  cannon_tank(1100, 100)
+  local task = { radius = 20, target = { x = 1100, y = 0 } }
+  game.tick = 7000
+  fight.start(task)
+  task._vfight.kills = 2
+  local r = fight.tick(task)
+  check(r and r.status == "done" and not has(r.detail, "area cleared") and has(r.detail, "2 kills")
+    and has(r.detail, "out of sight"), "sight: kills + anchor beyond view -> not 'area cleared' ('" .. tostring(r and r.detail) .. "')")
+end
+
+do -- a visible building keeps the weapon's full stand-off even with a small view radius
+  clear_world()
+  cannon_tank(1200, 60)
+  local sp = enemy("biter-spawner", "unit-spawner", 1200, 0)
+  shown[pkey(sp.position)] = true
+  VIEW = 8
+  local task = { radius = 20, target = { x = 1200, y = 0 } }
+  game.tick = 8000
+  fight.start(task)
+  fight.tick(task)
+  local goal = task._vfight.goal
+  check(goal and math.abs(math.sqrt((goal.x - 1200) ^ 2 + goal.y ^ 2) - 28) < 0.01,
+    "standoff: visible target -> full cannon stand-off despite view radius 8")
+  VIEW = 32
+  shown = {}
+end
+
+do -- a hidden building whose stand-off points lie on unexplored ground far away: not driven to
+  clear_world()
+  cannon_tank(1300, 200)
+  enemy("biter-spawner", "unit-spawner", 1300, 0)
+  unknown = function(p) return (p.x - 1300) ^ 2 + p.y ^ 2 > 9 end -- only the spawner's spot is known
+  local task = { radius = 20, target = { x = 1300, y = 0 } }
+  game.tick = 9000
+  fight.start(task)
+  local r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "unexplored") and has(r.detail, "biter-spawner"),
+    "sight: stand-off on unexplored ground out of reach -> reported ('" .. tostring(r and r.detail) .. "')")
+  unknown = nil
+end
+
+do -- defend_area, parked, cannon only: skip the enemy beside an own turret, shoot the clear one
+  clear_world()
+  local tank = cannon_tank(1400, 0)
+  enemy("small-worm-turret", "turret", 1410, 0)
+  own("gun-turret", 1411, 2, 2, 2)
+  local b = enemy("small-worm-turret", "turret", 1400, -20)
+  local task = { radius = 30, vehicle_weapon = "cannon" }
+  local def = { anchor = { x = 1400, y = 0 }, kills = 0 }
+  game.tick = 10000
+  local r = vf.guard_tick(task, c, tank, def)
+  check(r == nil and def.vtarget == b and aimed_at(b.position), "defend: shoots the enemy it can safely hit")
+  -- only the unsafe one left: holds fire and says why, no phantom kill
+  b.valid = false
+  def.vengaged = false
+  game.tick = 10100
+  local r2, why = vf.guard_tick(task, c, tank, def)
+  check(r2 == "held" and has(why, "gun-turret") and has(why, "small-worm-turret"),
+    "defend: holding fire is reported ('" .. tostring(why) .. "')")
+  check(c.shooting_state.state == defines.shooting.not_shooting and def.kills == 0, "defend: nothing fired, no kill counted")
+end
+
+do -- defend_area job: holding fire is said once in chat, not every scan
+  clear_world()
+  cannon_tank(1500, 0)
+  enemy("small-worm-turret", "turret", 1510, 0)
+  own("gun-turret", 1511, 2, 2, 2)
+  local defend = require("scripts.actions.defend")
+  local said = {}
+  package.loaded["scripts.chat"].say = function(m) said[#said + 1] = m.text end
+  local task = { radius = 30, center = { x = 1500, y = 0 }, vehicle_weapon = "cannon" }
+  defend.start(task)
+  for i = 0, 3 do
+    game.tick = 11000 + i * 40
+    defend.tick(task)
+  end
+  check(#said == 1 and has(said[1], "holding fire") and has(said[1], "gun-turret"),
+    "defend: held fire reported once ('" .. tostring(said[1]) .. "', " .. #said .. "x)")
 end
 
 if failures > 0 then

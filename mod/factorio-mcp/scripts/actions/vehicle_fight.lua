@@ -51,7 +51,7 @@ local LEASH = 30          -- backing off never leaves radius + LEASH around the 
 local SPLASH_MARGIN = 1.5 -- tiles kept between a blast's edge and own entities
 local PATH_HALF = 1.0     -- a shell's half-width (0.3) + margin, kept clear along its path
 local FLAME_SPLASH = 5    -- fire streams: burning ground spreads, keep well clear
-local HAZARD_TICKS = 30   -- a fire-safety verdict is re-checked this often (or when anything moves)
+local HAZARD_TICKS = 30   -- a "hold fire" verdict is re-checked this often (or when anything moves)
 
 local KIND = {
   cannon = { ["tank-cannon"] = true },
@@ -310,8 +310,11 @@ function M.candidate_guns(guns, want, target_type)
 end
 
 -- The gun to fire at `target` from where the vehicle is now: in range and
--- no own entity in harm's way; `preferred` (a gun name) first. Verdicts are
--- cached in `cache` (task state) for HAZARD_TICKS or until anything moves.
+-- no own entity in harm's way; `preferred` (a gun name) first. A clear
+-- verdict is never reused: every shot is checked against the entities
+-- standing now (one placed next to the target stops the very next shot).
+-- Only "hold fire" verdicts are cached in `cache` (task state) for
+-- HAZARD_TICKS or until anything moves — erring on the safe side.
 -- Returns gun, hazard text (why the preferred gun holds fire).
 local function safe_gun(c, car, guns, want, target, preferred, cache, margin)
   local list = M.candidate_guns(guns, want, target.type)
@@ -330,10 +333,10 @@ local function safe_gun(c, car, guns, want, target, preferred, cache, margin)
       local v = cache.hz[g.name]
       local hz
       if v and v.key == key and game.tick < v.until_tick then
-        hz = v.hz or nil
+        hz = v.hz
       else
         hz = M.fire_hazard(c, car, g, tp)
-        cache.hz[g.name] = { key = key, until_tick = game.tick + HAZARD_TICKS, hz = hz or false }
+        cache.hz[g.name] = hz and { key = key, until_tick = game.tick + HAZARD_TICKS, hz = hz } or nil
       end
       if not hz then return g, first_hz end
       first_hz = first_hz or hz
@@ -493,18 +496,20 @@ function M.kite_goal(pos, from_pos, worms, anchor, leash)
   return nil
 end
 
--- shoot the nearest unit in range of a loaded gun; true when firing
+local function by_distance(list, pos)
+  table.sort(list, function(a, b) return dist(a.position, pos) < dist(b.position, pos) end)
+  return list
+end
+
+-- shoot the nearest unit a loaded gun can safely hit from here; true when firing
 local function fire_at_units(c, car, f, guns)
-  local best, bd = nil, nil
+  local units = {}
   for _, e in ipairs(visible_enemies(c, car.position, 32)) do
-    if e.type == "unit" then
-      local d = dist(e.position, car.position)
-      if not bd or d < bd then best, bd = e, d end
-    end
+    if e.type == "unit" then units[#units + 1] = e end
   end
-  if best then
-    local g = safe_gun(c, car, guns, f.want, best, nil, f, 0.5)
-    if g then shoot(c, car, g, best, f) return true end
+  for _, e in ipairs(by_distance(units, car.position)) do
+    local g = safe_gun(c, car, guns, f.want, e, nil, f, 0.5)
+    if g then shoot(c, car, g, e, f) return true end
   end
   return false
 end
@@ -538,15 +543,25 @@ local function skip(f, e, why, note)
   f.skipped[key_of(e)] = { name = e.name, x = e.position.x, y = e.position.y, why = why, note = note }
 end
 
-local function standoff_range(g, f, e)
-  local r = math.min(g.range, vision.view_radius()) - RANGE_MARGIN
+-- the stand-off distance for gun `g`; a target out of sight (`hidden`) is
+-- approached no farther than the view radius, so it comes into view there
+local function standoff_range(g, f, e, hidden)
+  local r = (hidden and math.min(g.range, vision.view_radius()) or g.range) - RANGE_MARGIN
   return r - ((f.shrink or {})[key_of(e)] or 0)
 end
 
+-- may the vehicle drive to `p`? Known ground, or unexplored ground within
+-- one exploration step (the rule walk and drive goals follow)
+local function goal_allowed(c, car, p)
+  if vision.is_known(c.surface, c.force, p) then return true end
+  return dist(p, car.position) <= vision.explore_radius()
+end
+
 -- A gun and a stand-off point for the building `e`: no own entity in the
--- blast around it, outside the worms, a clear line of fire. Returns gun,
--- point — or nil, why, note.
-local function plan_static(c, car, f, guns, e, worms)
+-- blast around it, outside the worms, a clear line of fire; for a building
+-- out of sight (`hidden`) also a point the vehicle may drive to. Returns
+-- gun, point — or nil, why, note.
+local function plan_static(c, car, f, guns, e, worms, hidden)
   local pos = car.position
   local why, note = nil, nil
   for _, g in ipairs(M.candidate_guns(guns, f.want, e.type)) do
@@ -554,21 +569,40 @@ local function plan_static(c, car, f, guns, e, worms)
     if hz then
       why, note = why or "own", note or hz
     else
-      local standoff = standoff_range(g, f, e)
+      local standoff = standoff_range(g, f, e, hidden)
+      local fire_blocked = false
       local p = M.standoff(pos, e.position, standoff, worms, e, function(q)
+        if hidden and not goal_allowed(c, car, q) then return false end
         local h = M.fire_hazard(c, car, g, e.position, q)
-        if h and not note then note = h end
+        if h then
+          fire_blocked = true
+          if not note then note = h end
+        end
         return h == nil
       end)
       if p then return g, p end
-      if M.standoff(pos, e.position, standoff, worms, e) then
+      if not M.standoff(pos, e.position, standoff, worms, e) then
+        why = why or "worms"
+      elseif fire_blocked then
         why = why or "own" -- worm-safe points exist, but own entities stand in every line of fire
       else
-        why = why or "worms"
+        why = why or "unexplored" -- the worm-safe points lie on unexplored ground out of reach
       end
     end
   end
   return nil, why or "worms", note
+end
+
+-- A stand-off point for the unit `e` and gun `g`: outside the worms, the
+-- line of fire clear of own entities. Returns point — or nil, hazard text.
+local function plan_unit(c, car, f, g, e, worms)
+  local note = nil
+  local p = M.standoff(car.position, e.position, standoff_range(g, f, e), worms, nil, function(q)
+    local h = M.fire_hazard(c, car, g, e.position, q)
+    if h and not note then note = h end
+    return h == nil
+  end)
+  return p, note
 end
 
 local function pick(task, c, car, f, guns)
@@ -576,23 +610,24 @@ local function pick(task, c, car, f, guns)
   local worms = known_worms(c, f.anchor, task.radius + 60)
   f.worms = worms
   local pos = car.position
-  -- 1) units already in range of a loaded gun: shoot where they are
-  local best, bd = nil, nil
+  -- 1) units a loaded gun can safely hit from here: shoot where they are
+  local units = {}
   for _, e in ipairs(enemies) do
-    if e.type == "unit" then
-      local g = M.choose_gun(guns, f.want, "unit")
-      local d = dist(e.position, pos)
-      if g and d <= g.range - 1 and (not bd or d < bd) then best, bd = e, d end
-    end
+    if e.type == "unit" and not f.skipped[key_of(e)] then units[#units + 1] = e end
   end
-  if best then return best, nil end
+  by_distance(units, pos)
+  local ug = M.choose_gun(guns, f.want, "unit") -- the gun meant for units
+  for _, e in ipairs(units) do
+    local g = ug and safe_gun(c, car, guns, f.want, e, ug.name, f, 1)
+    if g and g.index == ug.index then return e, nil, g end
+  end
   -- 2) buildings, nearest first, from a safe stand-off point
   local statics, seen = {}, {}
   for _, e in ipairs(enemies) do
     seen[key_of(e)] = true
     if e.type ~= "unit" and not f.skipped[key_of(e)] then statics[#statics + 1] = e end
   end
-  table.sort(statics, function(a, b) return dist(a.position, pos) < dist(b.position, pos) end)
+  by_distance(statics, pos)
   for _, e in ipairs(statics) do
     local g, p, note = plan_static(c, car, f, guns, e, worms)
     if g then return e, p, g end
@@ -605,9 +640,9 @@ local function pick(task, c, car, f, guns)
   }), c.surface, c.force)) do
     if e.valid and not seen[key_of(e)] and not f.skipped[key_of(e)] then hidden[#hidden + 1] = e end
   end
-  table.sort(hidden, function(a, b) return dist(a.position, pos) < dist(b.position, pos) end)
+  by_distance(hidden, pos)
   for _, e in ipairs(hidden) do
-    local g, p, note = plan_static(c, car, f, guns, e, worms)
+    local g, p, note = plan_static(c, car, f, guns, e, worms, true)
     if g and dist(p, pos) <= ARRIVE + 0.5 then
       skip(f, e, "sight") -- at its stand-off point and still not in view
     elseif g then
@@ -616,15 +651,23 @@ local function pick(task, c, car, f, guns)
       skip(f, e, p, note)
     end
   end
-  -- 4) units out of range: close in to a stand-off point for the gun meant
-  -- for them (outside the worms; idle units never come by themselves), else
-  -- wait for them where we are
+  -- 4) units out of range or out of a safe shot: close in to a stand-off
+  -- point for the gun meant for them (outside the worms, a clear line of
+  -- fire; idle units never come by themselves); one with worm-safe points
+  -- but own entities in every line of fire is left and named; else wait for
+  -- them where we are
   local waiting = nil
-  for _, e in ipairs(enemies) do
-    if e.type == "unit" then
-      local g = M.choose_gun(guns, f.want, "unit")
-      local p = g and M.standoff(pos, e.position, standoff_range(g, f, e), worms, nil)
+  for _, e in ipairs(units) do
+    local g = M.choose_gun(guns, f.want, "unit")
+    if g then
+      local p, note = plan_unit(c, car, f, g, e, worms)
       if p then return e, p, g end
+      if note and M.standoff(pos, e.position, standoff_range(g, f, e), worms, nil) then
+        skip(f, e, "own", note)
+      else
+        waiting = waiting or e
+      end
+    else
       waiting = waiting or e
     end
   end
@@ -636,11 +679,12 @@ local SKIP_TEXT = {
   own = "own entities in harm's way (blast radius or line of fire)",
   sight = "still out of sight from the stand-off point",
   unreachable = "no way to their stand-off point",
+  unexplored = "stand-off point on unexplored ground out of reach — explore toward it first",
   range = "not in range from the stand-off point",
 }
 
 local function skipped_text(f)
-  local groups, order = {}, { "own", "worms", "sight", "unreachable", "range" }
+  local groups, order = {}, { "own", "worms", "sight", "unexplored", "unreachable", "range" }
   for _, s in pairs(f.skipped) do
     local w = SKIP_TEXT[s.why] and s.why or "worms"
     groups[w] = groups[w] or { n = 0, parts = {} }
@@ -725,7 +769,7 @@ function M.tick(task, c)
         return { status = "done", detail = string.format("no enemies in sight from the %s — %s", car.name, unseen) }
       end
       return { status = "done", detail = string.format("%s from the %s — %s%s%s",
-        left and "fight over" or "area cleared", car.name,
+        (left or unseen) and "fight over" or "area cleared", car.name,
         kills_phrase(f.kills), left and ("; " .. left) or "", unseen and ("; " .. unseen) or "") }
     end
   end
@@ -797,7 +841,9 @@ end
 -- ------------------------------------------------------- defend_area
 
 -- One tick of guarding from a parked vehicle: shoot the nearest visible
--- enemy within the guns' range, never drive. Returns kills to count.
+-- enemy a gun can safely hit from here, never drive. Returns "no_ammo";
+-- "held", why — enemies in range, but own entities in harm's way of every
+-- shot (kept until the next scan); else nil.
 function M.guard_tick(task, c, car, def)
   drive.brake(c)
   local guns = M.guns(car)
@@ -812,18 +858,24 @@ function M.guard_tick(task, c, car, def)
     t = nil
     if game.tick >= (def.next_vscan or 0) then
       def.next_vscan = game.tick + SCAN_TICKS
+      def.vheld = nil
       local reach = max_range(guns)
-      local best, bd = nil, nil
+      local near = {}
       for _, e in ipairs(visible_enemies(c, def.anchor, task.radius + 8)) do
-        local d = dist(e.position, car.position)
-        if d <= reach - 0.5 and (not bd or d < bd) then best, bd = e, d end
+        if dist(e.position, car.position) <= reach - 0.5 then near[#near + 1] = e end
       end
-      t = best
+      for _, e in ipairs(by_distance(near, car.position)) do
+        local g, hz = safe_gun(c, car, guns, task.vehicle_weapon or "auto", e, nil, def, 0.5)
+        if g then t = e break end
+        if hz and not def.vheld then def.vheld = string.format("holding fire on %s: %s", named(e), hz) end
+      end
+      if t then def.vheld = nil end
     end
     def.vtarget = t
   end
   if not t then
     stop_shooting(c)
+    if def.vheld then return "held", def.vheld end
     return nil
   end
   local gun = safe_gun(c, car, guns, task.vehicle_weapon or "auto", t, nil, def, 0.5)
@@ -831,8 +883,9 @@ function M.guard_tick(task, c, car, def)
     shoot(c, car, gun, t)
     def.vengaged = true
   else
+    -- dropped, not killed: pick again at once
     stop_shooting(c)
-    def.vtarget = nil
+    def.vtarget, def.vengaged, def.next_vscan = nil, false, 0
   end
   return nil
 end
