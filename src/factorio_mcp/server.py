@@ -36,8 +36,8 @@ Model of the world:
   It also lists game chat you haven't seen yet ("New chat:"), from players and other agents. Each line is shown once;
   read_chat and get_events re-read older lines with since_id.
 - A call whose reply never reached you (cancelled, or your session ended mid-call) is listed once at the top of your
-  next result under "Interrupted calls": its job numbers with their current state, or what the game carried out or
-  refused. Interrupted jobs keep running; check before repeating the call (mod 0.4.0+).
+  next result under "Interrupted calls": its job numbers with their current state, or what the game did with the
+  request. Interrupted jobs keep running; check before repeating the call (mod 0.4.0+).
 - When your force's warning counts change anywhere (machines losing power or fuel, dead drills, outputs backing up...),
   your next tool result carries an ALERTS line, e.g. "ALERTS: no-power 38 (+38 since your last call)" — steady state
   prints nothing. waiting-for-space back-pressure never triggers the line; it only rides as a trailing summary count.

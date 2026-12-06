@@ -68,7 +68,7 @@ function M.before(name, p)
   local n = find(name, p.id)
   if n then return n end
   n = { id = p.id, tool = cut(p.tool or "?", M.TOOL_MAX), args = cut(p.args, M.ARGS_MAX), tick = game.tick,
-    jobs = {}, jobs_total = 0, cancelled = 0, done = {}, errors = {} }
+    jobs = {}, jobs_total = 0, cancelled = 0, done = {}, nothing = {}, refused = {}, errors = {} }
   local c = store(name)
   c.notes[#c.notes + 1] = n
   while #c.notes > M.MAX_NOTES do
@@ -92,6 +92,7 @@ function M.after(name, p, method, result)
   local n = find(name, p.id)
   if not n then return end
   result = type(result) == "table" and result or {}
+  n.nothing, n.refused = n.nothing or {}, n.refused or {}
   if method == "enqueue" then
     local id = tonumber(result.task_id)
     if id then
@@ -107,6 +108,15 @@ function M.after(name, p, method, result)
     n.cancelled = n.cancelled + (tonumber(result.replaced) or 0)
   elseif method == "cancel" then
     n.cancelled = n.cancelled + (tonumber(result.cancelled) or 0)
+  elseif type(result.refused) == "string" then
+    -- the handler answered with a refusal (route_rail ghosts): nothing built.
+    -- (order_deconstruction's refused is a list of entities, not this)
+    if #n.refused < M.MAX_ERRORS then
+      n.refused[#n.refused + 1] = { method = method, reason = cut(result.refused, M.ERROR_MAX) }
+    end
+  elseif result.placed == 0 or result.marked == 0
+      or (method == "cancel_deconstruction" and result.cancelled == 0) then
+    add_once(n.nothing, method, M.MAX_DONE) -- the result says nothing was placed/marked/unmarked
   else
     add_once(n.done, method, M.MAX_DONE)
   end
@@ -163,7 +173,7 @@ function M.take(name, exclude, state_fn)
       end
       out[#out + 1] = { id = n.id, tool = n.tool, args = n.args, age_s = math.floor((game.tick - n.tick) / 60),
         jobs = jobs, more_ids = more, jobs_total = n.jobs_total, cancelled = n.cancelled, done = n.done,
-        errors = n.errors }
+        nothing = n.nothing or {}, refused = n.refused or {}, errors = n.errors }
     end
   end
   return { notes = out, dropped = c.dropped }

@@ -706,11 +706,19 @@ def pending_report(r: dict[str, Any]) -> str:
             parts.append(f"cancelled {cancelled} of your running/queued job(s)")
         done = [str(d) for d in as_list(n.get("done"))]
         if done:
-            parts.append(f"carried out in the game ({', '.join(done)}); check before repeating")
+            parts.append(f"{n.get('tool')} request carried out by the game ({', '.join(done)}); check the result "
+                         "before repeating")
+        for x in as_list(n.get("refused")):
+            if isinstance(x, dict):
+                parts.append(f"the game refused {x.get('method')}: {x.get('reason')}")
+        nothing = [str(d) for d in as_list(n.get("nothing"))]
+        if nothing:
+            parts.append(f"the game did nothing for {', '.join(nothing)} (0 placed or marked)")
         for e in as_list(n.get("errors")):
             if isinstance(e, dict):
                 what = "queueing it" if e.get("method") == "enqueue" else str(e.get("method"))
-                parts.append(f"the game refused {what}: {e.get('error')}")
+                parts.append(f"{what} raised an error (part of it may have happened): {e.get('error')}; check before "
+                             "repeating")
         if not parts:
             parts.append("may have been carried out; check before repeating")
         lines.append(f"- {n.get('tool')}({n.get('args') or ''}), {_ago_s(n.get('age_s'))}: " + "; ".join(parts) + ".")

@@ -23,6 +23,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from factorio_mcp import bridge as B
+from factorio_mcp import pending as P
 from factorio_mcp import tools as T
 from factorio_mcp.game import Config, Game
 from test_bridge import FakeFactorio
@@ -50,6 +51,10 @@ class FakeMod:
         self.next_job = 1
         self.fail: dict[str, str] = {}  # method -> error the handler raises
         self.said: list[str] = []
+        self.ignore_exclude = False  # answer take_pending as if the exclude list were stale
+        self.refuse_once: set[str] = set()  # binding check fails once (the session lost the character)
+        self.binds = 0
+        self.tick = 1000
 
     def _note(self, who, p):
         if not self.has_notes or not isinstance(p, dict) or not p.get("id"):
@@ -71,6 +76,9 @@ class FakeMod:
         return tuple(int(x) for x in self.mod_version.split(".")) >= (0, 4, 0)
 
     def handle(self, method, params):
+        if method in self.refuse_once:
+            self.refuse_once.discard(method)
+            return {"ok": False, "error": f"this MCP session does not hold character '{params.get('companion')}'"}
         who = params.get("companion")
         note = self._note(who, params.get("pending")) if who else None
         if method in self.fail:
@@ -95,9 +103,10 @@ class FakeMod:
 
     # methods
     def m_ping(self, p):
-        return {"protocol_version": B.PROTOCOL_VERSION, "mod_version": self.mod_version, "tick": 1000}
+        return {"protocol_version": B.PROTOCOL_VERSION, "mod_version": self.mod_version, "tick": self.tick}
 
     def m_bind(self, p):
+        self.binds += 1
         return {"position": {"x": 0, "y": 0}}
 
     def m_get_chat(self, p):
@@ -146,7 +155,7 @@ class FakeMod:
 
     def m_take_pending(self, p):
         who = p["companion"]
-        skip = set(p.get("exclude") or [])
+        skip = set() if self.ignore_exclude else set(p.get("exclude") or [])
         out = []
         for n in self.notes.get(who, []):
             if n["id"] in skip:
@@ -182,6 +191,7 @@ class ModRcon:
         self.gates: dict[str, asyncio.Event] = {}
         self.arrived: dict[str, asyncio.Event] = {}
         self.broken: set[str] = set()  # methods whose reply never comes (connection drops)
+        self.hold_once: dict[str, asyncio.Event] = {}  # the first such call's reply waits for the event
 
     def seen(self, method) -> asyncio.Event:
         return self.arrived.setdefault(method, asyncio.Event())
@@ -194,7 +204,7 @@ class ModRcon:
             raise RconError("cannot connect to RCON", sent=False)
         reply = self.mod.handle(method, params)
         self.seen(method).set()
-        gate = self.gates.get(method)
+        gate = self.gates.get(method) or self.hold_once.pop(method, None)
         if gate is not None:
             await gate.wait()
         return json.dumps(reply)
@@ -266,7 +276,8 @@ def test_every_tool_goes_through_the_pending_wrapper():
     reg, game, rcon = session(mod)
     src = (Path(T.__file__)).read_text()
     assert len(reg) == len(re.findall(r"^\s*@tool\(", src, re.M)) > 60
-    missing = [n for n, fn in reg.items() if not getattr(fn, "reports_interrupted_calls", False)]
+    # the outermost function of every registered tool is the wrapper of pending.py
+    missing = [n for n, fn in reg.items() if not fn.__code__.co_filename.endswith(os.path.join("factorio_mcp", "pending.py"))]
     assert not missing, missing
 
 
@@ -350,7 +361,7 @@ async def test_an_interrupted_direct_action_is_reported_as_carried_out():
     del rcon.gates["say"]
     out = await reg["check_inventory"]()
     head = out.split("\n\n")[0]
-    assert "say(text='hello')" in head and "carried out in the game" in head and "check" in head
+    assert "say(text='hello')" in head and "say request carried out by the game (say)" in head
 
 
 async def test_a_refused_action_says_the_game_refused_it():
@@ -363,7 +374,7 @@ async def test_a_refused_action_says_the_game_refused_it():
     del rcon.gates["say"]
     mod.fail.clear()
     head = (await reg["check_inventory"]()).split("\n\n")[0]
-    assert "refused" in head and "chat is off" in head
+    assert "raised an error (part of it may have happened): chat is off" in head
 
 
 async def test_a_new_session_for_the_character_gets_the_report():
@@ -581,7 +592,7 @@ async def test_an_older_mod_sees_no_notes_reports_or_acks():
 
 
 def test_minimum_mod_is_040():
-    assert T.PENDING_NOTES_MIN_MOD == (0, 4, 0)
+    assert P.MIN_MOD == (0, 4, 0)
 
 
 # ------------------------------------------------------------ args summary
@@ -589,16 +600,16 @@ def test_minimum_mod_is_040():
 def test_args_summary_is_short_and_skips_defaults():
     def f(x: float, y: float, arrive_within: float = 1.0, wait_s: float | None = None, replace: bool = False):
         pass
-    assert T.args_summary(f, {"x": 10, "y": 20.5, "arrive_within": 1.0, "wait_s": None, "replace": False}) == \
+    assert P.args_summary(f, {"x": 10, "y": 20.5, "arrive_within": 1.0, "wait_s": None, "replace": False}) == \
         "x=10, y=20.5"
-    assert T.args_summary(f, {"x": 1, "y": 2, "replace": True, "wait_s": 5}) == "x=1, y=2, wait_s=5, replace=True"
+    assert P.args_summary(f, {"x": 1, "y": 2, "replace": True, "wait_s": 5}) == "x=1, y=2, wait_s=5, replace=True"
 
 
 def test_args_summary_is_cut_by_bytes_like_the_mod():
     def f(text: str = ""):
         pass
-    s = T.args_summary(f, {"text": "ä" * 500})
-    assert len(s.encode()) <= T.PENDING_ARGS_MAX == 200
+    s = P.args_summary(f, {"text": "ä" * 500})
+    assert len(s.encode()) <= P.ARGS_MAX == 200
     s.encode().decode()  # whole characters only
     lua = (MOD / "scripts" / "pending.lua").read_text()
     assert re.search(r"M\.ARGS_MAX = 200\b", lua)
@@ -609,7 +620,7 @@ def test_limits_match_the_mod():
     lua = (MOD / "scripts" / "pending.lua").read_text()
     assert F.PENDING_MAX_NOTES == int(re.search(r"M\.MAX_NOTES = (\d+)", lua).group(1)) == 20
     assert F.PENDING_JOBS_SHOWN == int(re.search(r"M\.REPORT_JOBS = (\d+)", lua).group(1)) == 10
-    assert T.PENDING_ARGS_MAX == int(re.search(r"M\.ARGS_MAX = (\d+)", lua).group(1))
+    assert P.ARGS_MAX == int(re.search(r"M\.ARGS_MAX = (\d+)", lua).group(1))
 
 
 def test_report_lists_the_jobs_beyond_the_shown_ones_by_number():
@@ -621,3 +632,147 @@ def test_report_lists_the_jobs_beyond_the_shown_ones_by_number():
     assert "job #10 (walk_to): queued" in text
     assert "15 more job(s) without state here: #11, #12" in text and "#25" in text
     assert "35 more job(s) not recorded" in text
+
+
+# ------------------------------------------------------------ review fixes
+
+def add_note(mod, nid, who="coal", **kw):
+    mod.handle("say", {"companion": who, "pending": {"id": nid, "tool": "say", "args": kw.get("args", "")}})
+
+
+async def test_parallel_calls_never_show_the_same_note():
+    """The second call starts while the first still waits for take_pending."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    add_note(mod, "lost")
+    hold = asyncio.Event()
+    rcon.hold_once["take_pending"] = hold
+    first = asyncio.create_task(reg["check_inventory"]())
+    await asyncio.wait_for(rcon.seen("take_pending").wait(), 5)
+    second = asyncio.create_task(reg["check_inventory"]())
+    await asyncio.sleep(0.05)
+    hold.set()
+    outs = await asyncio.wait_for(asyncio.gather(first, second), 5)
+    assert sum("Interrupted" in o for o in outs) == 1, outs
+    assert mod.notes["coal"] == []
+
+
+async def test_only_one_parallel_call_owns_the_dropped_count():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    for i in range(22):
+        add_note(mod, f"n{i}")
+    assert mod.dropped["coal"] == 2
+    hold = asyncio.Event()
+    rcon.hold_once["take_pending"] = hold
+    first = asyncio.create_task(reg["check_inventory"]())
+    await asyncio.wait_for(rcon.seen("take_pending").wait(), 5)
+    second = asyncio.create_task(reg["check_inventory"]())
+    await asyncio.sleep(0.05)
+    add_note(mod, "n22")  # one more drop while the first report is on its way
+    hold.set()
+    outs = await asyncio.wait_for(asyncio.gather(first, second), 5)
+    shown = [int(m) for o in outs for m in re.findall(r"(\d+) older interrupted call\(s\) were dropped", o)]
+    assert sum(shown) == 3, outs  # each drop shown once: none twice, none lost
+    assert mod.dropped["coal"] == 0
+
+
+async def test_a_note_of_a_call_still_in_flight_is_never_shown():
+    """Even when the mod's answer contains it (an exclude list gone stale,
+    e.g. a take_pending re-sent after a dropped connection)."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    slow = asyncio.create_task(reg["walk_to"](x=1, y=1, wait_s=30))
+    await asyncio.wait_for(rcon.seen("get_task").wait(), 5)
+    mod.ignore_exclude = True
+    out = await reg["check_inventory"]()
+    assert "walk_to" not in out
+    mod.jobs[1]["status"] = "done"
+    await slow
+    assert mod.notes["coal"] == []
+
+
+async def test_an_error_after_the_enqueue_keeps_the_note_so_the_job_is_reported():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    mod.fail["get_task"] = "lost the game"
+    with pytest.raises(ToolError, match="lost the game"):
+        await reg["walk_to"](x=3, y=4, wait_s=5)
+    mod.fail.clear()
+    head = (await reg["check_inventory"]()).split("\n\n")[0]
+    assert "walk_to(x=3, y=4, wait_s=5)" in head and "job #1 (walk_to): running" in head
+
+
+async def test_an_error_naming_the_job_acks_the_note():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    orig = mod.m_enqueue
+
+    def failing(p):
+        out = orig(p)
+        mod.jobs[out["task_id"]].update(status="failed", detail="no path")
+        return out
+
+    mod.m_enqueue = failing
+    with pytest.raises(ToolError, match="Job #1"):
+        await reg["walk_to"](x=3, y=4, wait_s=5)
+    assert "Interrupted" not in await reg["check_inventory"]()
+
+
+async def test_an_unreadable_report_says_so_and_acks_nothing():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    add_note(mod, "x")
+    mod.m_take_pending = lambda p: {"notes": [{"id": "x", "tool": "say", "age_s": "soon"}], "dropped": "two"}
+    out = await reg["check_inventory"]()
+    assert out.startswith("(couldn't read interrupted-call notes:")
+    assert "ack_pending" not in rcon.methods()
+    assert len(mod.notes["coal"]) == 1
+
+
+async def test_a_hanging_ack_does_not_hold_the_reply():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    rcon.gates["ack_pending"] = asyncio.Event()  # never answers
+    out = await asyncio.wait_for(reg["walk_to"](x=1, y=2), P.ACK_TIMEOUT_S + 2)
+    assert out.startswith("Job #1 (walk_to) queued.")
+
+
+async def test_an_ack_never_rebinds():
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await reg["walk_to"](x=1, y=2)
+    binds = mod.binds
+    mod.refuse_once.add("ack_pending")
+    await reg["walk_to"](x=1, y=3)
+    assert mod.binds == binds
+
+
+async def test_rollback_cleanup_never_lands_on_the_tools_note():
+    """A rebind inside a tool call that finds a rollback cancels the stale
+    lane: that cancel is cleanup, not the tool's action."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    game._write_queue_state({"chain": "old", "last_tick": 10 ** 9})
+    mod.refuse_once.add("enqueue")
+    await reg["walk_to"](x=1, y=2)
+    cancels = rcon.params_of("cancel")
+    assert cancels and all("pending" not in c for c in cancels)
+
+
+def test_report_wording_for_errors_refusals_and_nothing_done():
+    from factorio_mcp import format as F
+    text = F.pending_report({"notes": [
+        {"id": "a", "tool": "say", "args": "", "age_s": 1, "errors": [{"method": "say", "error": "chat is off"}]},
+        {"id": "b", "tool": "build_blueprint", "args": "", "age_s": 1, "done": ["place_blueprint_ghosts"]},
+        {"id": "c", "tool": "route_rail", "args": "", "age_s": 1, "refused": [{"method": "route_rail", "reason": "blocked"}]},
+        {"id": "d", "tool": "deconstruct", "args": "", "age_s": 1, "nothing": ["order_deconstruction"]},
+    ], "dropped": 0})
+    assert "say raised an error (part of it may have happened): chat is off; check before repeating" in text
+    assert "refused" not in text.split("\n")[1]
+    assert "build_blueprint request carried out by the game (place_blueprint_ghosts)" in text
+    assert "the game refused route_rail: blocked" in text
+    assert "the game did nothing for order_deconstruction" in text

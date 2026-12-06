@@ -281,6 +281,35 @@ do -- the report gives live states for the first REPORT_JOBS jobs, the rest by n
   take("agent", {})
 end
 
+do -- results that say the game refused or did nothing are recorded as such
+  rpc.register("place_blueprint_ghosts", function(p) return { placed = p.n } end)
+  rpc.register("route_rail", function() return { refused = "the line is blocked", placed = 0 } end)
+  rpc.register("order_deconstruction", function() return { marked = 0 } end)
+  rpc.register("cancel_deconstruction", function() return { cancelled = 0 } end)
+  call("place_blueprint_ghosts", { n = 0, pending = { id = "g0", tool = "build_blueprint" } })
+  call("place_blueprint_ghosts", { n = 4, pending = { id = "g4", tool = "build_blueprint" } })
+  call("route_rail", { pending = { id = "rr", tool = "route_rail" } })
+  call("order_deconstruction", { pending = { id = "od", tool = "deconstruct" } })
+  call("cancel_deconstruction", { pending = { id = "cd", tool = "cancel_deconstruction" } })
+  check(#note("g0").done == 0 and note("g0").nothing[1] == "place_blueprint_ghosts", "0 placed = nothing done")
+  check(note("g4").done[1] == "place_blueprint_ghosts" and #note("g4").nothing == 0, "4 placed = carried out")
+  check(note("rr").refused[1].method == "route_rail" and note("rr").refused[1].reason == "the line is blocked"
+    and #note("rr").done == 0, "a refused result is recorded with its reason")
+  check(note("od").nothing[1] == "order_deconstruction", "0 marked = nothing done")
+  check(note("cd").nothing[1] == "cancel_deconstruction", "0 unmarked = nothing done")
+  -- order_deconstruction always answers with a refused LIST (entities the game
+  -- would not mark): that is not a refusal of the request
+  rpc.register("order_deconstruction", function() return { marked = 3, refused = {} } end)
+  call("order_deconstruction", { pending = { id = "od3", tool = "deconstruct" } })
+  check(note("od3").done[1] == "order_deconstruction" and #note("od3").refused == 0,
+    "marked 3 with an empty refused list = carried out")
+  local r = pending.take("agent", {}, tasks.state)
+  local seen = false
+  for _, n in ipairs(r.notes) do if n.id == "rr" then seen = n.refused ~= nil and n.nothing ~= nil end end
+  check(seen, "the report carries refused and nothing")
+  take("agent", {})
+end
+
 do -- a malformed note payload is ignored, the action still runs
   local r = call("say", { pending = { tool = "say" } })
   check(r:find('"said":true', 1, true) and #notes() == 0, "a note without id is ignored; the action runs")

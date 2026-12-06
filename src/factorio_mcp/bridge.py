@@ -13,7 +13,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .rcon import RconClient, RconError
@@ -75,11 +75,16 @@ def carries_note(method: str, params: dict[str, Any] | None) -> bool:
 
 @dataclass
 class PendingCall:
-    """The note of one tool call: sent with each of its action requests."""
+    """The note of one tool call: sent with each of its action requests.
+    Bridge.call keeps the tally the server needs to decide whether an error
+    reply told the agent everything (src/factorio_mcp/pending.py)."""
     id: str
     tool: str
     args: str
     sent: bool = False  # an action request carried it (the mod may hold the note)
+    unanswered: int = 0  # action requests whose reply never came back
+    direct_ok: int = 0  # action requests other than enqueue the game answered with ok
+    job_ids: list[int] = field(default_factory=list)  # jobs its enqueues created
 
     def payload(self) -> dict[str, str]:
         return {"id": self.id, "tool": self.tool, "args": self.args}
@@ -164,13 +169,18 @@ class Bridge:
         if method not in UNSCOPED:
             body["companion"] = self.character
             body["session"] = self.session
-            call = CURRENT_CALL.get()
-            if call is not None and carries_note(method, body):
-                body["pending"] = call.payload()
-                call.sent = True  # from here on the mod may hold the note
+        call = CURRENT_CALL.get() if method not in UNSCOPED else None
+        if call is not None and not carries_note(method, body):
+            call = None
+        if call is not None:
+            body["pending"] = call.payload()
+            call.sent = True  # from here on the mod may hold the note
+            call.unanswered += 1
         payload = escape_lua_string(json.dumps(body, separators=(",", ":")))
         cmd = f'/silent-command remote.call("factorio_mcp","rpc","{method}","{payload}")'
         raw = await self._exec(method, cmd)
+        if call is not None:
+            call.unanswered -= 1  # an answer came back (ok or an error the caller sees)
         if not raw:
             raise ModError(
                 "empty response from the game — is the factorio-mcp mod installed and enabled on the server?"
@@ -184,6 +194,12 @@ class Bridge:
             env = parse_envelope(assembled)
         if method not in UNSCOPED and env.get("alerts"):
             self.pending_alerts.append(str(env["alerts"]))
+        if call is not None and env.get("ok"):
+            data = env.get("data") or {}
+            if method == "enqueue" and isinstance(data, dict) and data.get("task_id") is not None:
+                call.job_ids.append(int(data["task_id"]))
+            elif method != "enqueue":
+                call.direct_ok += 1
         if not env.get("ok"):
             err = str(env.get("error") or "unknown mod error")
             # The binding check runs before the handler, so nothing happened:
@@ -194,6 +210,11 @@ class Bridge:
                 return await self.call(method, params, _rebound=True)
             raise ModError(err)
         return env.get("data") or {}
+
+    async def call_once(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        """One attempt with the current binding: no rebind (for the ack,
+        which must never hold a reply up); retries only per NO_RETRY rules."""
+        return await self.call(method, params, _rebound=True)
 
     async def unlock(self) -> dict[str, Any]:
         """The first Lua command on a fresh save returns nothing (Factorio's
