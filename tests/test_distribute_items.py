@@ -306,3 +306,63 @@ def test_plan_text_takes_a_prefix():
     import json
     plan = json.loads(plan_reply())["data"]
     assert T.distribute_plan_text(plan, "Nothing to do: ").startswith("Nothing to do: coal over 2 boiler")
+
+
+# ------------------------------------------------------- CodeRabbit round 1
+
+NO_WORK = dict(count=None, fill_to=5, requested=0, planned=0, shortfall=0, targets=[],
+               skipped=[{"reason": "already at fill_to", "name": "boiler", "x": 1, "y": 1}])
+
+
+async def test_replace_with_no_work_still_cancels_the_queue():
+    rcon = FakeRcon(plan_reply(**NO_WORK), env(data={"cancelled": 2}))
+    out = await reg(rcon)["distribute_items"](**BASE, fill_to=5, replace=True)
+    assert methods(rcon) == ["plan_distribution", "cancel"]
+    _, p = sent(rcon)
+    assert p == {"all": True}
+    assert out.startswith("Nothing to do") and "replace=true cancelled your 2 running/queued job(s)" in out
+
+
+async def test_no_work_without_replace_or_as_dry_run_leaves_the_queue():
+    rcon = FakeRcon(plan_reply(**NO_WORK))
+    await reg(rcon)["distribute_items"](**BASE, fill_to=5)
+    assert methods(rcon) == ["plan_distribution"]
+    rcon = FakeRcon(plan_reply(**NO_WORK))
+    await reg(rcon)["distribute_items"](**BASE, fill_to=5, replace=True, dry_run=True)
+    assert methods(rcon) == ["plan_distribution"]
+    rcon = FakeRcon(env(error="you hold no coal"))
+    with pytest.raises(ToolError):
+        await reg(rcon)["distribute_items"](**BASE, count=5, replace=True)
+    assert methods(rcon) == ["plan_distribution"]
+
+
+async def test_run_plan_description_names_step_minimums():
+    descs = {}
+    app = FakeApp()
+
+    def tool(name=None, description=None):
+        def deco(fn):
+            descs[name] = description
+            return fn
+        return deco
+
+    app.tool = tool
+    T.register(app, QueueGame(Bridge(FakeRcon(), "agent"), inbox=False))
+    d = descs["run_plan"]
+    assert "pick_up needs mod 0.2.18" in d and "distribute needs mod 0.3.9" in d
+    assert "refuses the whole plan before anything is queued or replaced" in d
+
+
+@pytest.mark.parametrize("kw, ok", [
+    ({"radius": 100}, True), ({"radius": 100.5}, False),
+    ({"x1": 0, "y1": 0, "x2": 200, "y2": 5}, True), ({"x1": 0, "y1": 0, "x2": 200.5, "y2": 5}, False),
+    ({"radius": 5, "count": 10000}, True), ({"radius": 5, "count": 10001}, False),
+])
+def test_fixed_limits(kw, ok):
+    args = dict(item="coal", entity_name="boiler", entity_type=None, count=kw.pop("count", 1), fill_to=None, x=None,
+                y=None, radius=kw.pop("radius", None), x1=kw.get("x1"), y1=kw.get("y1"), x2=kw.get("x2"), y2=kw.get("y2"))
+    if ok:
+        T.distribute_task(**args)
+    else:
+        with pytest.raises(ValueError):
+            T.distribute_task(**args)

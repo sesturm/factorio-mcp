@@ -1634,7 +1634,7 @@ def register(app: MCPServer, game: Game) -> None:
           "and skips it with a reason: wrong fuel category, does not accept, full, occupied (another item), "
           "already at fill_to, gone, not ours, unreachable (after 2 approach tries), out of items. It ends with "
           "what went into each target (what the game accepted), the skipped ones by reason with positions, and "
-          "the shortfall with its cause (you held too little, or no remaining target took the rest), marked "
+          "the shortfall (how much you held if too little, and how much was not delivered), marked "
           "PARTIAL; it fails only when nothing went in.")
     async def distribute_items(
         item: Annotated[str, Field(description='item to hand out, e.g. "coal" ("name@quality" for other qualities)')],
@@ -1662,7 +1662,14 @@ def register(app: MCPServer, game: Game) -> None:
         if dry_run:
             return f"{text}\nDry run: nothing queued."
         if not plan.get("planned") and not plan.get("preview"):
-            return distribute_plan_text(plan, "Nothing to do: ") + "\nNo job queued."
+            out = distribute_plan_text(plan, "Nothing to do: ") + "\nNo job queued."
+            if replace:
+                # a valid request with no work still honours replace (refusals
+                # and dry runs above leave the queue alone)
+                r = await game.call("cancel", {"all": True})
+                game.new_queue()
+                out += f" replace=true cancelled your {r.get('cancelled', 0)} running/queued job(s)."
+            return out
         try:
             out = await run_job(task, wait_s, replace, optional)
         except (ToolError, ModError) as e:
@@ -1914,7 +1921,9 @@ def register(app: MCPServer, game: Game) -> None:
         return await run_job(task, wait_s, replace)
 
     @tool("Queue a sequence of actions (craft, insert, extract, mine, place, set_recipe, rotate, walk_to, pick_up, "
-          "distribute = distribute_items, mod 0.3.9) as chained jobs. If one fails, the rest is cancelled, except that a step marked optional only reports its "
+          "distribute = distribute_items) as chained jobs. Step minimums: pick_up needs mod 0.2.18, distribute needs "
+          "mod 0.3.9; against an older mod an unsupported step refuses the whole plan before anything is queued or "
+          "replaced. If one fails, the rest is cancelled, except that a step marked optional only reports its "
           "failure. Place steps for inserters can give drop_to / pickup_from instead of a direction (an inserter's "
           "direction is the side it PICKS UP FROM — facing north it picks from the north tile and drops south, not "
           "where it drops). Waits for the last one up to wait_s and then lists every step's outcome.")

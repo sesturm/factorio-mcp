@@ -59,10 +59,14 @@ local function make_inv(accepts, cap, contents, take_max)
 end
 
 local PLAYER, ENEMY, NEUTRAL = { name = "player" }, { name = "enemy" }, { name = "neutral" }
+local SURFACE = { index = 1, name = "nauvis" } -- the character's surface (search added below)
+local OTHER_SURFACE = { index = 2, name = "elsewhere" }
+local slow_walk = false   -- the walker never arrives (it keeps walking)
+local char_gone = false   -- companion.get() finds no character
 
 local function entity(o)
   local e = { valid = true, name = o.name, type = o.type, force = o.force or PLAYER,
-    position = { x = o.x, y = o.y }, _invs = {} }
+    position = { x = o.x, y = o.y }, _invs = {}, surface = SURFACE }
   e.bounding_box = { left_top = { x = o.x - 1, y = o.y - 1 }, right_bottom = { x = o.x + 1, y = o.y + 1 } }
   if o.fuel_categories then
     e._invs[defines.inventory.fuel] = make_inv(o.fuel_accepts or {}, o.fuel_cap or 50, o.fuel, o.take_max)
@@ -135,18 +139,20 @@ local function main_inventory()
   })
 end
 
+SURFACE.find_entities_filtered = function(f)
+  if find_error then error(find_error) end
+  local out = {}
+  for _, e in ipairs(world) do
+    if e.valid and e.surface == SURFACE and in_filter(e, f) then out[#out + 1] = e end
+  end
+  return out
+end
+
 local character
 character = {
   valid = true, name = "character", type = "character", force = PLAYER,
   position = { x = 0, y = 0 }, reach_distance = 3,
-  surface = {
-    find_entities_filtered = function(f)
-      if find_error then error(find_error) end
-      local out = {}
-      for _, e in ipairs(world) do if e.valid and in_filter(e, f) then out[#out + 1] = e end end
-      return out
-    end,
-  },
+  surface = SURFACE,
   get_main_inventory = function() return main_inventory() end,
   -- like LuaControl: counts every inventory, gun ammo included
   get_item_count = function(x)
@@ -165,7 +171,7 @@ character.walking_state = {}
 
 package.loaded["scripts.companion"] = {
   require_companion = function() return character end,
-  get = function() return character end,
+  get = function() if char_gone then return nil end return character end,
   context = function() return "Tester" end,
 }
 _G.storage = { tasks = { by_companion = {} } }
@@ -185,6 +191,7 @@ package.loaded["scripts.actions.walk"] = {
     walk_log[#walk_log + 1] = string.format("%g,%g", goal.x, goal.y)
   end,
   step = function(state, c)
+    if slow_walk then return nil end
     if unreachable[string.format("%g,%g", state.goal.x, state.goal.y)] then return { failed = "no path" } end
     c.position = { x = state.goal.x, y = state.goal.y }
     return "arrived"
@@ -201,6 +208,7 @@ local function reset(entities, items)
   storage.tasks.by_companion = {}
   character.position = { x = 0, y = 0 }
   unreachable = {}
+  slow_walk, char_gone = false, false
   walk_log = {}
 end
 
@@ -315,7 +323,7 @@ do
   -- ... the job (queued behind others) ends with its normal report
   r = run({ item = "uranium-fuel-cell", entity_name = "boiler", area = area(), count = 5 })
   check(r.status == "failed" and has(r.detail, "Skipped: wrong fuel category (1): boiler (10.0, 0.0)")
-    and has(r.detail, "inserted 0 of 5") and has(r.detail, "5 stayed with you: no remaining target took them"),
+    and has(r.detail, "inserted 0 of 5") and has(r.detail, "5 not delivered"),
     "accept: at job start none accepting ends with the report and its cause ("
     .. tostring(r.detail) .. ")")
 end
@@ -444,10 +452,13 @@ end
 
 -- 9. vision: unexplored ground is not searched --------------------------------
 do
-  local near, far = boiler(10, 0, 0), boiler(1500, 0, 0)
-  reset({ near, far }, { coal = 10 })
-  local r = run({ item = "coal", entity_name = "boiler", area = { center = { x = 0, y = 0 }, radius = 100 }, count = 10 })
-  check(holds(near, "coal") == 10 and holds(far, "coal") == 0, "vision: unexplored targets are not targets")
+  -- both inside the same search circle, on either side of the explored edge
+  local known, unknown = boiler(unknown_x - 10, 0, 0), boiler(unknown_x + 10, 0, 0)
+  reset({ known, unknown }, { coal = 10 })
+  local r = run({ item = "coal", entity_name = "boiler", area = { center = { x = unknown_x, y = 0 }, radius = 50 },
+    count = 10 })
+  check(holds(known, "coal") == 10 and holds(unknown, "coal") == 0, "vision: unexplored targets are not targets")
+  check(not has(r.detail, "1010.0"), "vision: the unexplored one is never named")
 end
 
 -- 10. the cap of 100 targets ---------------------------------------------------
@@ -527,6 +538,8 @@ do
   end
   check(r and r.status == "done" and has(r.detail, "out of items (2)") and has(r.detail, "PARTIAL"),
     "out of items: the rest is reported, the job ends")
+  check(has(r.detail, "20 not delivered") and not has(r.detail, "stayed with you"),
+    "out of items: says not delivered, claims nothing about what I still hold")
   check(#walk_log == 1, "out of items: no walk with empty hands")
 end
 
@@ -614,7 +627,7 @@ do
   local x, y = boiler(10, 0, 0), boiler(20, 0, 0, { take_max = 1 })
   reset({ x, y }, { coal = 10 })
   r = run({ item = "coal", entity_name = "boiler", area = area(), count = 10 })
-  check(has(r.detail, "PARTIAL") and has(r.detail, "4 stayed with you: no remaining target took them")
+  check(has(r.detail, "PARTIAL") and has(r.detail, "4 not delivered")
     and not has(r.detail, "you held only"), "re-split: leftovers reported as not taken (" .. tostring(r.detail) .. ")")
 end
 
@@ -688,6 +701,117 @@ do
   check(distribute.MAX_AMOUNT == 10000 and r.status == "refused" and has(r.detail, "10000"), "limits: count above 10000")
   r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = distribute.MAX_AMOUNT + 1 })
   check(r.status == "refused" and has(r.detail, "10000"), "limits: fill_to above 10000")
+end
+
+-- 17. CodeRabbit round 1 (#63) -------------------------------------------------
+-- a circle and a rectangle at once is ambiguous
+do
+  reset({ boiler(10, 0, 0) }, { coal = 5 })
+  local r = run({ item = "coal", entity_name = "boiler", area = { radius = 10, x1 = 0, y1 = 0, x2 = 5, y2 = 5 }, count = 5 })
+  check(r.status == "refused" and has(r.detail, "not both"), "area: circle and rectangle together refused")
+end
+
+-- nearest-next over accepting targets only
+do
+  local skip_me = entity({ name = "electric-furnace", type = "furnace", x = 4, y = 0,
+    input = defines.inventory.furnace_source, input_accepts = { ["iron-ore"] = true } })
+  local right = entity({ name = "stone-furnace", type = "furnace", x = 6, y = 0, fuel_categories = { chemical = true },
+    fuel_accepts = { coal = true } })
+  local left = entity({ name = "stone-furnace", type = "furnace", x = -5, y = 0, fuel_categories = { chemical = true },
+    fuel_accepts = { coal = true } })
+  reset({ skip_me, right, left }, { coal = 2 })
+  local r = run({ item = "coal", entity_type = "furnace", area = area(), count = 2 })
+  check(walk_log[1] == "-5,0", "order: the first stop is the nearest accepting target (" .. tostring(walk_log[1]) .. ")")
+  check(has(r.detail, "does not accept (1): electric-furnace (4.0, 0.0)"), "order: the skipped one is still reported")
+end
+
+-- a full slot that already meets fill_to is at level, not a refusal
+do
+  local full = boiler(10, 0, 50, { fuel_cap = 50 })
+  reset({ full }, { coal = 5 })
+  local ok, p = pcall(distribute.plan, { item = "coal", entity_name = "boiler", area = area(), fill_to = 5 })
+  check(ok and p.planned == 0 and p.skipped[1] and p.skipped[1].reason == "already at fill_to",
+    "full at level: the plan is a no-op, not a refusal (" .. tostring(ok and "" or p) .. ")")
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = 5 })
+  check(r.status == "done" and has(r.detail, "already at fill_to (1)"), "full at level: the job is done, not failed")
+end
+
+-- short fill_to re-split reads the live deficit of the targets not yet visited
+do
+  local a, b = boiler(10, 0, 0), boiler(20, 0, 9)
+  reset({ a, b }, { coal = 5 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = 10 }, function()
+    a._invs[defines.inventory.fuel].items.coal = 10 -- an inserter filled A
+    b._invs[defines.inventory.fuel].items.coal = 0  -- B burned down
+  end)
+  check(holds(b, "coal") == 5 and char_items.coal == 0,
+    "live deficit: B gets all 5 after A is found full (" .. tostring(r.detail) .. ")")
+end
+
+-- an entity moved to another surface is not ours to reach
+do
+  local a = boiler(10, 0, 0)
+  reset({ a }, { coal = 5 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5 }, function()
+    a.surface = OTHER_SURFACE
+  end)
+  check(holds(a, "coal") == 0 and has(r.detail, "gone (1)"), "surface: a target on another surface is skipped")
+end
+
+-- a target that keeps moving can't hold the job: bounded per target
+do
+  local a, b = boiler(10, 0, 0), boiler(-10, 0, 0)
+  reset({ a, b }, { coal = 2 })
+  slow_walk = true
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(), count = 2 }
+  distribute.start(task)
+  local r, ticks = nil, 0
+  for i = 1, 100000 do
+    a.position = { x = 10 + (i % 7), y = 0 } -- a wagon on its loop
+    b.position = { x = -10 - (i % 5), y = 0 }
+    r = distribute.tick(task)
+    ticks = i
+    if r then break end
+  end
+  check(r ~= nil and has(r.detail, "unreachable (2)"), "moving target: skipped as unreachable, the job ends ("
+    .. tostring(r and r.detail) .. ")")
+  check(ticks < 2 * (distribute.APPROACH_BASE_TICKS + 2000), "moving target: within the per-target bound (" .. ticks .. ")")
+end
+
+-- the companion lost after a deposit: the failure still says what moved
+do
+  local a, b = boiler(10, 0, 0), boiler(20, 0, 0)
+  reset({ a, b }, { coal = 10 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(), count = 10 }
+  distribute.start(task)
+  local r
+  for _ = 1, 50 do
+    if holds(a, "coal") == 5 then char_gone = true end
+    r = distribute.tick(task)
+    if r then break end
+  end
+  char_gone = false
+  check(r and r.status == "failed" and has(r.detail, "companion character is gone")
+    and has(r.detail, "inserted 5 of 10 coal"), "companion gone: the report of what moved comes along")
+end
+
+-- the shared limits, as fixed numbers, in a world where accepted areas find a target
+do
+  local a = boiler(10, 0, 0)
+  local function try(area_)
+    reset({ a }, { coal = 1 })
+    a._invs[defines.inventory.fuel].items.coal = 0
+    return run({ item = "coal", entity_name = "boiler", area = area_, count = 1 })
+  end
+  check(try({ center = { x = 0, y = 0 }, radius = 100 }).status == "done", "limits: radius 100 accepted")
+  check(try({ center = { x = 0, y = 0 }, radius = 100.5 }).status == "refused", "limits: radius 100.5 refused")
+  check(try({ x1 = 0, y1 = -5, x2 = 200, y2 = 5 }).status == "done", "limits: side 200 accepted")
+  check(try({ x1 = 0, y1 = -5, x2 = 200.5, y2 = 5 }).status == "refused", "limits: side 200.5 refused")
+  reset({ a }, { coal = 10001 })
+  check(run({ item = "coal", entity_name = "boiler", area = area(), count = 10000 }).status ~= "refused",
+    "limits: count 10000 accepted")
+  check(run({ item = "coal", entity_name = "boiler", area = area(), count = 10001 }).status == "refused",
+    "limits: count 10001 refused")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
