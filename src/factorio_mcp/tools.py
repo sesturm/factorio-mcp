@@ -374,7 +374,10 @@ def register(app: MCPServer, game: Game) -> None:
             r = await game.call("predict_lane", {"planned": plan_steps(steps)})
         except Exception:
             return []
-        return ["  " + str(x.get("text")) for x in as_list(r.get("results")) if x.get("text")]
+        out = ["  " + str(x.get("text")) for x in as_list(r.get("results")) if x.get("text")]
+        if out and r.get("omitted"):
+            out.append(f"  {r['omitted']} more answer(s) left out (reply limit); predict_lane answers fewer steps.")
+        return out
 
     def xy(x: float | None, y: float | None, what: str = "position") -> dict[str, float] | None:
         if (x is None) != (y is None):

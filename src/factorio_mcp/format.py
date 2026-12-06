@@ -464,6 +464,8 @@ def lane_prediction(r: dict[str, Any]) -> str:
     if fed:
         lines.append("What fills this belt tile:")
         lines.extend(f"  {x.get('text')}" for x in fed)
+    if r.get("omitted"):
+        lines.append(f"  {r['omitted']} more answer(s) left out (reply limit); ask about fewer steps or one position.")
     if not results and not notes:
         lines.append("  nothing planned drops onto or side-loads a belt.")
     lines.extend(f"  Note: {n}." for n in notes)

@@ -68,7 +68,8 @@ local surface = {
 }
 local char = { valid = true, surface = surface, force = { belt_stack_size_bonus = 0 }, position = { x = 0, y = 0 } }
 package.loaded["scripts.companion"] = { require_companion = function() return char end, get = function() return char end }
-package.loaded["scripts.vision"] = { require_known = function() end, is_known = function() return true end }
+package.loaded["scripts.vision"] = { require_known = function() end, is_known = function() return true end,
+  filter_perceivable = function(es) return es end }
 package.loaded["scripts.actions.approach"] = {
   pick_entity = function(cands, p)
     local best, bd

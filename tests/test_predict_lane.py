@@ -90,3 +90,19 @@ async def test_build_plan_dry_run_without_lane_support_still_answers():
              BuildStep(item="burner-inserter", x=0.5, y=-0.5, drop_to=Point(x=0.5, y=0.5))]
     out = await reg(rcon)["build_plan"](steps, dry_run=True)
     assert "Dry run of 2 step(s)" in out and "Lanes" not in out
+
+
+async def test_predict_lane_says_how_many_answers_were_left_out():
+    rcon = FakeRcon(env(data={"results": [{"kind": "inserter", "text": LANE_TEXT}], "notes": [], "planned": 70,
+                              "omitted": 12}))
+    out = await reg(rcon)["predict_lane"](planned=[BuildStep(item="transport-belt", x=0.5, y=0.5, direction=4)])
+    assert LANE_TEXT in out and "12 more answer(s) left out" in out
+
+
+async def test_build_plan_dry_run_says_how_many_lanes_were_left_out():
+    rcon = FakeRcon(*dry_run_replies(env(data={"results": [{"kind": "inserter", "text": LANE_TEXT}], "notes": [],
+                                               "omitted": 3})))
+    steps = [BuildStep(item="transport-belt", x=0.5, y=0.5, direction=4),
+             BuildStep(item="burner-inserter", x=0.5, y=-0.5, drop_to=Point(x=0.5, y=0.5))]
+    out = await reg(rcon)["build_plan"](steps, dry_run=True)
+    assert LANE_TEXT + "\n  3 more answer(s) left out" in out

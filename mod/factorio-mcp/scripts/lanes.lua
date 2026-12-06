@@ -176,19 +176,33 @@ local function index_planned(steps)
       list[#list + 1] = r
       local x1, y1 = math.floor(r.position.x - w / 2 + 0.01), math.floor(r.position.y - h / 2 + 0.01)
       for tx = x1, x1 + w - 1 do
-        for ty = y1, y1 + h - 1 do by_tile[key(tx, ty)] = r end
+        for ty = y1, y1 + h - 1 do
+          local prev = by_tile[key(tx, ty)]
+          if prev and prev ~= r then prev.replaced_by = prev.replaced_by or r end
+          by_tile[key(tx, ty)] = r
+        end
       end
     end
   end
-  return list, by_tile
+  -- a later step on any of a record's tiles replaces it (as it replaces the
+  -- ground): only the records still standing are answered
+  local active, replaced = {}, {}
+  for _, r in ipairs(list) do
+    if r.replaced_by then replaced[#replaced + 1] = r else active[#active + 1] = r end
+  end
+  for k, r in pairs(by_tile) do
+    if r.replaced_by then by_tile[k] = nil end -- its other tiles: the ground again
+  end
+  return active, by_tile, replaced, #list
 end
 
 local World = {}
 World.__index = World
 
 function M.world(surface, force, steps)
-  local list, by_tile = index_planned(steps)
-  return setmetatable({ surface = surface, force = force, planned = list, by_tile = by_tile, cache = {} }, World)
+  local list, by_tile, replaced, count = index_planned(steps)
+  return setmetatable({ surface = surface, force = force, planned = list, by_tile = by_tile, replaced = replaced,
+    count = count, cache = {} }, World)
 end
 
 -- the record standing on tile (tx, ty): a planned one, else a real entity
@@ -199,7 +213,9 @@ function World:at_tile(tx, ty)
   if self.cache[k] ~= nil then return self.cache[k] or nil end
   local c = { x = tx + 0.5, y = ty + 0.5 }
   if not vision.is_known(self.surface, self.force, c) then return nil, "unexplored" end
-  local found = self.surface.find_entities_filtered({ area = { { tx + 0.05, ty + 0.05 }, { tx + 0.95, ty + 0.95 } } })
+  -- own and neutral entities on known ground, foreign ones only in sight
+  local found = vision.filter_perceivable(self.surface.find_entities_filtered({
+    area = { { tx + 0.05, ty + 0.05 }, { tx + 0.95, ty + 0.95 } } }) or {}, self.surface, self.force)
   local best
   for _, e in ipairs(found or {}) do
     if e.valid and e.type ~= "resource" and e.type ~= "item-entity" and e.type ~= "character"
@@ -394,8 +410,9 @@ function World:feeders(pc)
   for _, r in ipairs(self.planned) do
     if r.type == "inserter" or r.type == "mining-drill" then try_dropper(r) end
   end
-  local found = self.surface.find_entities_filtered({ area = { { tx - 5, ty - 5 }, { tx + 6, ty + 6 } },
-    type = { "inserter", "mining-drill" } }) or {}
+  local found = vision.filter_perceivable(self.surface.find_entities_filtered({
+    area = { { tx - 5, ty - 5 }, { tx + 6, ty + 6 } }, type = { "inserter", "mining-drill" } }) or {},
+    self.surface, self.force)
   for _, e in ipairs(found) do
     if e.valid then
       local tile = self:at(e.position)
@@ -423,11 +440,15 @@ function M.predict(params)
   params = params or {}
   if params.planned ~= nil and type(params.planned) ~= "table" then error("planned must be a list of steps") end
   local w = M.world(c.surface, c.force, params.planned)
-  local results, notes = {}, {}
+  local results, notes, omitted = {}, {}, 0
   local function add(list)
     for _, r in ipairs(list) do
-      if #results < MAX_RESULTS then results[#results + 1] = r end
+      if #results < MAX_RESULTS then results[#results + 1] = r else omitted = omitted + 1 end
     end
+  end
+  for _, r in ipairs(w.replaced) do
+    notes[#notes + 1] = string.format("step %d (%s) is left out: step %d (%s) is planned on its tile", r.step,
+      label(r), r.replaced_by.step, r.replaced_by.name)
   end
 
   local p = vec(params.position)
@@ -454,7 +475,7 @@ function M.predict(params)
     else
       error(string.format("the %s at %s is not an inserter, drill or belt", r.name, at(p)))
     end
-    return { position = { x = p.x, y = p.y }, results = results, notes = notes }
+    return { position = { x = p.x, y = p.y }, results = results, notes = notes, omitted = omitted }
   end
 
   -- no position: every planned dropper and every planned belt hand-over
@@ -469,7 +490,7 @@ function M.predict(params)
       end
     end
   end
-  return { results = results, notes = notes, planned = #w.planned }
+  return { results = results, notes = notes, planned = w.count, omitted = omitted }
 end
 
 return M

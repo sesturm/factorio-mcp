@@ -55,7 +55,14 @@ local surface = {
 }
 local char = { valid = true, surface = surface, force = {}, position = { x = 0, y = 0 } }
 package.loaded["scripts.companion"] = { require_companion = function() return char end, get = function() return char end }
-package.loaded["scripts.vision"] = { require_known = function() end, is_known = function() return true end }
+-- perception: entities flagged `hidden` stand where the force cannot perceive
+-- them (unknown ground, or a foreign force out of sight)
+package.loaded["scripts.vision"] = { require_known = function() end, is_known = function() return true end,
+  filter_perceivable = function(es)
+    local out = {}
+    for _, e in ipairs(es) do if not e.hidden then out[#out + 1] = e end end
+    return out
+  end }
 
 local lanes = require("scripts.lanes")
 
@@ -203,6 +210,29 @@ end, function(r)
   return #r.results == 3 and kinds.inserter == 1 and kinds["mining-drill"] == 1 and kinds["side-load"] == 1
 end)
 
+-- a later step on the same tile replaces an earlier one (as on the ground)
+each_dir("a planned inserter replaced by a later step is no feeder", function(F)
+  F.belts(-2, 3) F.add("burner-inserter", 0, -1, 0) F.add("steel-chest", 0, -1, 0) return F.run(0, 0)
+end, function(r)
+  for _, x in ipairs(r.results) do if x.kind == "inserter" then return false end end
+  return true
+end)
+
+each_dir("the dry run leaves replaced steps out and says so", function(F)
+  F.belts(-2, 3) F.add("burner-inserter", 0, -1, 0) F.add("steel-chest", 0, -1, 0)
+  F.add("burner-inserter", 1, -1, 0) return F.dry()
+end, function(r)
+  local note = table.concat(r.notes, " | ")
+  return #r.results == 1 and note:find("step 7", 1, true) ~= nil and note:find("step 8", 1, true) ~= nil
+end)
+
+-- more answers than fit: the reply says how many were left out
+each_dir("results past the limit are counted as omitted", function(F)
+  F.belts(0, 69)
+  for x = 0, 69 do F.add("burner-inserter", x, -1, 0) end
+  return F.dry()
+end, function(r) return #r.results == 60 and r.omitted == 10 end)
+
 -- real entities: the drop point comes from the entity, the belt from the map
 do
   local belt = { valid = true, name = "transport-belt", type = "transport-belt", direction = 4, position = { x = 10.5, y = 10.5 } }
@@ -220,6 +250,23 @@ do
   -- a planned belt over the ground: the planned side-load makes the real belt a target
   r = lanes.predict({ position = { x = 10.5, y = 9.5 }, planned = { { item = "transport-belt", position = { x = 10.5, y = 9.5 }, direction = 8 } } })
   check(first(r).how == "side-load" and first(r).left == "left", "planned belt side-loading onto a real belt")
+  ground = {}
+end
+
+-- real entities the force cannot perceive are neither feeders nor targets
+do
+  local belt = { valid = true, name = "transport-belt", type = "transport-belt", direction = 4, position = { x = 20.5, y = 20.5 } }
+  local back = { valid = true, name = "transport-belt", type = "transport-belt", direction = 4, position = { x = 19.5, y = 20.5 } }
+  local ins = { valid = true, name = "inserter", type = "inserter", direction = 8, position = { x = 20.5, y = 21.5 },
+    drop_position = { x = 20.5, y = 20.3 }, hidden = true }
+  ground = { belt, back, ins }
+  local r = lanes.predict({ position = { x = 20.5, y = 20.5 } })
+  local found
+  for _, x in ipairs(r.results) do if x.feeds_here and x.kind == "inserter" then found = true end end
+  check(not found, "an imperceptible real inserter is not listed as a feeder")
+  belt.hidden, ins.hidden = true, nil
+  local ok, err = pcall(lanes.predict, { position = { x = 20.5, y = 20.5 } })
+  check(not ok and tostring(err):find("nothing to predict", 1, true) ~= nil, "an imperceptible real belt is not read")
   ground = {}
 end
 
