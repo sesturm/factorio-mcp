@@ -92,9 +92,11 @@ end
 -- since this character's last response, as digest parts: "POWER <signal>:
 -- <detail>" / "POWER <signal> cleared". Same baseline rule as the counts: the
 -- first response on a surface takes the current state silently. The details
--- never contain ", " (the digest's separator).
+-- never contain ", " (the digest's separator). Returns the parts and a
+-- function that saves the new baseline: called only once the digest is built,
+-- so a digest that fails later does not swallow a transition.
 local function power_parts(name, c)
-  local parts = {}
+  local parts, commit = {}, function() end
   local ok = pcall(function()
     local now = {}
     local details = {}
@@ -102,14 +104,14 @@ local function power_parts(name, c)
       now[w.signal] = true
       details[w.signal] = (w.detail or ""):gsub(", ", "; ")
     end
-    storage.alert_power_seen = storage.alert_power_seen or {}
-    local mine = storage.alert_power_seen[name]
-    if not mine then
-      mine = {}
-      storage.alert_power_seen[name] = mine
+    local seen = storage.alert_power_seen
+    local mine = seen and seen[name]
+    local before = mine and mine[c.surface.name]
+    commit = function()
+      storage.alert_power_seen = storage.alert_power_seen or {}
+      storage.alert_power_seen[name] = storage.alert_power_seen[name] or {}
+      storage.alert_power_seen[name][c.surface.name] = now
     end
-    local before = mine[c.surface.name]
-    mine[c.surface.name] = now
     if not before then return end
     for _, sig in ipairs(power_watch.ORDER) do
       if now[sig] and not before[sig] then
@@ -119,8 +121,8 @@ local function power_parts(name, c)
       end
     end
   end)
-  if not ok then return {} end
-  return parts
+  if not ok then return {}, function() end end
+  return parts, commit
 end
 
 -- The digest line for this character, or nil when nothing changed (or on any
@@ -128,7 +130,7 @@ end
 function M.line(name)
   local ok, line = pcall(function()
     local c = companion.require_companion(name)
-    local parts = power_parts(name, c)
+    local parts, commit_power = power_parts(name, c)
     local counts = current_counts(c.surface, c.force)
     local seen = storage.alert_seen
     if not seen then
@@ -146,6 +148,7 @@ function M.line(name)
       -- baseline, silently. A standing problem is the round reads' job; the
       -- digest reports CHANGE since the last call.
       mine[c.surface.name] = copy(counts)
+      commit_power()
       if #parts == 0 then return nil end
       return "ALERTS: " .. table.concat(parts, ", ")
     end
@@ -162,6 +165,7 @@ function M.line(name)
       end
     end
     mine[c.surface.name] = copy(counts)
+    commit_power()
     if #items == 0 and #parts == 0 then return nil end
     table.sort(items, function(a, b)
       if math.abs(a.d) ~= math.abs(b.d) then return math.abs(a.d) > math.abs(b.d) end

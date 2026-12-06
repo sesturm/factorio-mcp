@@ -60,7 +60,7 @@ You control ONE Factorio character, "{character}"; every tool acts as it.
 - Job tools queue in order (wait_s default {wait:g}); a failed job cancels every job queued after it, you are told on \
 your next call.
 - Queries show the game now, not after your queued jobs; job_wait first.
-- An ALERTS line means your force's warnings changed; map_warnings lists them.
+- An ALERTS line means your force's warnings changed; map_warnings lists them, status the active POWER warnings.
 - Normal player mechanics: walking, reach, crafting time, own inventory.
 """
 

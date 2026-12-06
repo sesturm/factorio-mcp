@@ -243,6 +243,21 @@ check(captured:find('"ok":false', 1, true) and captured:find("kaput", 1, true),
 check(captured:find('"alerts":"ALERTS: no-power 11 (+2 since your last call)"', 1, true),
   "an error response carries the digest too")
 
+-- a session that does not hold the character gets no digest and moves no baseline
+local comp = package.loaded["scripts.companion"]
+local real_touch = comp.touch
+comp.touch = function() error("this MCP session does not hold character 'agent'") end
+found = many(S.no_power, 13)
+advance()
+rpc.dispatch("walk", '{"companion":"agent","session":"intruder"}')
+check(captured:find('"ok":false', 1, true) and not captured:find('"alerts"', 1, true),
+  "a refused session gets the error without the character's digest")
+check(storage.alert_seen.agent.nauvis.no_power == 11, "a refused session does not advance the character's baseline")
+comp.touch = real_touch
+found = many(S.no_power, 11)
+advance()
+rpc.dispatch("walk", '{"companion":"agent","session":"s1"}')
+
 -- unscoped methods never carry it
 rpc.dispatch("echo", '{"size":0}')
 check(not captured:find('"alerts"', 1, true), "unscoped (ping/echo/get_chunk/bind) responses carry no digest")

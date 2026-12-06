@@ -72,7 +72,12 @@ package.loaded["scripts.companion"] = {
   set_context = function() end,
   context = function() return "agent" end,
 }
-package.loaded["scripts.vision"] = { filter_known = function(entities) return entities end }
+-- fog of war: entities flagged hidden stand on ground the force never saw
+package.loaded["scripts.vision"] = { filter_known = function(entities)
+  local out = {}
+  for _, e in ipairs(entities) do if not e.hidden then out[#out + 1] = e end end
+  return out
+end }
 package.loaded["scripts.perceive"] = {}
 
 local power_watch = require("scripts.power_watch")
@@ -334,17 +339,120 @@ check(l and l:match("^ALERTS: POWER fuel%-low: .-, no%-power 1 %(%+1 since your 
 
 -- 11: a broken power scan never breaks the digest ------------------------------
 local saved = nauvis.find_entities_filtered
-nauvis.find_entities_filtered = function(f)
-  if f.type then error("boom") end
+local booms = 0
+local function failing(f)
+  if f.type then
+    booms = booms + 1
+    error("boom")
+  end
   return saved(f)
 end
-advance(31)
+nauvis.find_entities_filtered = failing
+advance(power_watch.SAMPLE_TICKS + 1) -- past both the count cache and the power sample
 world.other[2] = { valid = true, name = "assembling-machine-1", type = "assembling-machine", status = S.no_power,
   position = { x = 0, y = 0 } }
 l = line()
+check(booms > 0, "the power scan really raised")
 check(l and l:find("no-power 2", 1, true) ~= nil, "status counts still reported when the power scan raises: " .. tostring(l))
 check(type(power_watch.active(nauvis, force)) == "table", "active() returns a list even when the scan raises")
+
+-- 12: failed readings are no all-clear ----------------------------------------
+check(active()["fuel-low"] ~= nil, "fuel-low is still active while the scan fails")
+for _ = 1, 3 do
+  advance(power_watch.EXIT_TICKS / 2 + 1)
+  active()
+end
+check(active()["fuel-low"] ~= nil, "failed scans for longer than the exit delay do not clear fuel-low")
+l = line()
+check(not (l and l:find("cleared", 1, true)), "no 'cleared' without a healthy reading: " .. tostring(l))
 nauvis.find_entities_filtered = saved
+set_boilers(4, 5, 2000000)
+advance()
+active()
+check(active()["fuel-low"] ~= nil, "the first healthy reading starts the exit delay, it does not end it")
+advance(power_watch.EXIT_TICKS + 1)
+check(active()["fuel-low"] == nil, "healthy for the whole exit delay clears it")
+line()
+
+local function settle()
+  set_boilers(4, 5, 2000000)
+  world.drills, world.engines, world.poles, world.accs, world.other = {}, {}, {}, {}, {}
+  advance()
+  active()
+  advance(power_watch.EXIT_TICKS + 1)
+  active()
+  line()
+end
+
+-- 13: a transition survives a digest that failed ----------------------------------
+set_boilers(4, 1, 2000000)
+advance()
+active()
+advance(130)
+check(active()["fuel-low"] ~= nil, "fuel-low raised")
+nauvis.find_entities_filtered = function(f)
+  if not f.type then error("count scan down") end
+  return saved(f)
+end
+check(line() == nil, "a digest whose count scan raises is dropped")
+nauvis.find_entities_filtered = saved
+advance()
+l = line()
+check(l and l:find("POWER fuel-low: ", 1, true) ~= nil, "the next digest still reports the raise: " .. tostring(l))
+settle()
+
+-- 14: an idle boiler holding one fuel item is not running low ----------------------
+set_boilers(4, 1, 0)
+advance()
+active()
+advance(130)
+check(active()["fuel-low"] == nil, "boilers with one coal that are not burning are not fuel-low")
+settle()
+
+-- 15: fog of war: generators on unseen ground are not read ---------------------
+set_boilers(4, 1, 2000000)
+for _, g in ipairs(world.gens) do g.hidden = true end
+advance()
+active()
+advance(130)
+check(active()["fuel-low"] == nil, "low boilers on ground the force never saw raise nothing")
+settle()
+
+-- 16: the death spiral needs a shortage of the drills' own fuel ----------------
+local function reactor(cells, burning)
+  return { valid = true, name = "nuclear-reactor", type = "reactor", status = S.working,
+    position = { x = 0, y = 0 }, burner = { inventory = { get_contents = function()
+      if cells > 0 then return { { name = "uranium-fuel-cell", count = cells, quality = "normal" } } end
+      return {}
+    end }, remaining_burning_fuel = burning, fuel_categories = { nuclear = true },
+      currently_burning = burning > 0 and { name = { name = "uranium-fuel-cell" } } or nil } }
+end
+set_boilers(4, 5, 2000000)
+world.gens[#world.gens + 1] = reactor(0, 0)
+world.drills = { drill(S.no_power, true) }
+advance()
+active()
+advance(130)
+check(active()["death-spiral"] == nil, "full coal boilers and an empty reactor: no spiral on coal")
+settle()
+set_boilers(4, 5, 2000000)
+world.gens[#world.gens + 1] = reactor(1, 1000000)
+world.drills = { drill(S.no_power, true) }
+advance()
+active()
+advance(130)
+check(active()["fuel-low"] ~= nil, "the reactor low on its own fuel is fuel-low")
+check(active()["death-spiral"] == nil, "a reactor low on fuel cells is no spiral on coal")
+settle()
+set_boilers(4, 1, 2000000)
+world.gens[#world.gens + 1] = reactor(1, 1000000)
+world.drills = { drill(S.no_power, true) }
+advance()
+active()
+advance(130)
+d = active()["death-spiral"]
+check(d and d:find("the boilers run low on it", 1, true) ~= nil, "low coal boilers name only the boilers: " .. tostring(d))
+settle()
 
 if failures > 0 then
   print(failures .. " failure(s)")

@@ -8,11 +8,14 @@
 --                   fuel item while still burning — the supply is not
 --                   keeping up. Inserter-fed boilers normally hold ~5 coal.
 --                   Ones that are already out are no-fuel (map_warnings).
---   fuel-balance    a mined fuel the generators burn (coal) is used faster
---                   than it is mined over ten minutes: a stock is running down.
---   death-spiral    electric drills on that fuel are short of power while the
---                   generators run low, are out, or the balance is negative:
---                   less power mines less coal, which makes less power.
+--   fuel-balance    a mined fuel the generators burn (coal): the force's whole
+--                   production of it is below its whole consumption (every
+--                   use, not only generators) over ten minutes.
+--   death-spiral    electric drills on a mined fuel are short of power while
+--                   generators burning that fuel run low (fuel-low), ones that
+--                   would burn it are out, or its balance is in deficit
+--                   (fuel-balance): less power mines less coal, which makes
+--                   less power.
 --   near-capacity   fueled generators of a network deliver >= 90% of what
 --                   the ones with steam/fuel can (five-second average): the
 --                   next load tips it.
@@ -23,8 +26,11 @@
 -- (with a hysteresis band between the two), and consumers report
 -- transitions, not levels. Samples are taken on demand (when an agent calls)
 -- at most every SAMPLE_TICKS and kept in storage, so the latch survives a
--- save/load.
+-- save/load. Only entities on ground the force has explored or charted are
+-- read (fog of war, as the ALERTS counts). A reading that fails is neither
+-- raise nor clear: it keeps an active signal and restarts both delays.
 local compat = require("scripts.compat")
+local vision = require("scripts.vision")
 
 local M = {}
 
@@ -85,31 +91,46 @@ local function burning_name(b)
   return type(n) == "string" and n or nil
 end
 
--- Raw readings: { [signal] = { raw = bool, clear = bool, detail = string? } }.
+local function known(surface, force, filter)
+  filter.force = force
+  return vision.filter_known(surface.find_entities_filtered(filter), surface, force)
+end
+
+-- Raw readings: { [signal] = { raw = bool, clear = bool, detail = string? } },
+-- or { failed = true } when the signal could not be read.
 local function measure(surface, force, st)
   local out = {}
 
   -- burner generators and their fuel
   local fuels = {}
-  local kinds = {} -- name -> { fueled = n, low = n }
+  local kinds = {} -- name -> { fueled = n, low = n, low_fuels = { item = true } }
   local empty = {} -- name -> { n = generators with no fuel at all, cats = their fuel categories }
-  pcall(function()
-    for _, e in ipairs(surface.find_entities_filtered({ force = force, type = BURNER_GENERATORS })) do
+  local scan_ok = pcall(function()
+    for _, e in ipairs(known(surface, force, { type = BURNER_GENERATORS })) do
       local okb, b = pcall(function() return e.burner end)
       if okb and b then
         local n = 0
+        local has = {}
         for _, it in ipairs(b.inventory.get_contents()) do
           n = n + (it.count or 0)
           fuels[it.name] = true
+          has[it.name] = true
         end
         local cb = burning_name(b)
-        if cb then fuels[cb] = true end
+        if cb then
+          fuels[cb] = true
+          has[cb] = true
+        end
         local burning = (b.remaining_burning_fuel or 0) > 0
         if n > 0 or burning then
-          local k = kinds[e.name] or { fueled = 0, low = 0 }
+          local k = kinds[e.name] or { fueled = 0, low = 0, low_fuels = {} }
           kinds[e.name] = k
           k.fueled = k.fueled + 1
-          if n <= FUEL_LOW_ITEMS then k.low = k.low + 1 end
+          -- an idle generator holding its last item is not using it up
+          if burning and n <= FUEL_LOW_ITEMS then
+            k.low = k.low + 1
+            for item in pairs(has) do k.low_fuels[item] = true end
+          end
         else
           local x = empty[e.name]
           if not x then
@@ -123,6 +144,7 @@ local function measure(surface, force, st)
     end
   end)
   local low_parts, fuel_raw = {}, false
+  local low_by_fuel = {} -- item -> { generator kinds over the fuel-low share that run low on it }
   local names = {}
   for name in pairs(kinds) do names[#names + 1] = name end
   table.sort(names)
@@ -130,14 +152,24 @@ local function measure(surface, force, st)
     local k = kinds[name]
     if k.low > 0 then
       low_parts[#low_parts + 1] = string.format("%d of %d %s", k.low, k.fueled, name .. (k.fueled == 1 and "" or "s"))
-      if k.low >= math.max(1, math.ceil(k.fueled * FUEL_LOW_SHARE)) then fuel_raw = true end
+      if k.low >= math.max(1, math.ceil(k.fueled * FUEL_LOW_SHARE)) then
+        fuel_raw = true
+        for item in pairs(k.low_fuels) do
+          low_by_fuel[item] = low_by_fuel[item] or {}
+          table.insert(low_by_fuel[item], name .. "s")
+        end
+      end
     end
   end
-  out["fuel-low"] = {
-    raw = fuel_raw,
-    clear = not fuel_raw,
-    detail = fuel_raw and (table.concat(low_parts, "; ") .. " down to their last fuel item") or nil,
-  }
+  if scan_ok then
+    out["fuel-low"] = {
+      raw = fuel_raw,
+      clear = not fuel_raw,
+      detail = fuel_raw and (table.concat(low_parts, "; ") .. " down to their last fuel item") or nil,
+    }
+  else
+    out["fuel-low"] = { failed = true }
+  end
 
   -- balance of the mined fuels the generators burn
   local mined = mined_items()
@@ -148,7 +180,8 @@ local function measure(surface, force, st)
     end
   end
   local bal_raw, bal_clear, bal_detail = false, true, nil
-  pcall(function()
+  local deficit_fuels = {} -- item -> true when its deficit raises fuel-balance
+  local bal_ok = scan_ok and pcall(function()
     local stats = force.get_item_production_statistics(surface)
     local prec = defines.flow_precision_index.ten_minutes
     local list = {}
@@ -161,6 +194,7 @@ local function measure(surface, force, st)
       local deficit = used - made
       if used > 0 and deficit >= math.max(BALANCE_MIN, used * BALANCE_MARGIN) then
         bal_raw = true
+        deficit_fuels[item] = true
         parts[#parts + 1] = string.format("%s %d mined vs %d used in 10 min (%+d/min)",
           item, math.floor(made + 0.5), math.floor(used + 0.5), -math.floor(deficit / 10 + 0.5))
       end
@@ -168,18 +202,16 @@ local function measure(surface, force, st)
     end
     if #parts > 0 then bal_detail = table.concat(parts, "; ") end
   end)
-  out["fuel-balance"] = { raw = bal_raw, clear = bal_clear and not bal_raw, detail = bal_detail }
+  out["fuel-balance"] = bal_ok and { raw = bal_raw, clear = bal_clear and not bal_raw, detail = bal_detail }
+    or { failed = true }
 
-  -- death spiral: electric drills on such a fuel short of power while the
-  -- generators run low on it, it is used faster than mined, or they are
-  -- already out (the spiral's end: hand-feeding is the way out).
+  -- death spiral: electric drills on a fuel short of power while the
+  -- generators burning that fuel run low on it, it is used faster than
+  -- mined, or the generators that would burn it are already out (the
+  -- spiral's end: hand-feeding is the way out). Judged per fuel.
   local enames = {}
   for name in pairs(empty) do enames[#enames + 1] = name end
   table.sort(enames)
-  local low_kinds = {}
-  for _, name in ipairs(names) do
-    if kinds[name].low > 0 then low_kinds[#low_kinds + 1] = name .. "s" end
-  end
   -- the empty generators that would burn this item
   local function out_for(item)
     local parts = {}
@@ -194,20 +226,22 @@ local function measure(surface, force, st)
     end
     return parts
   end
-  -- a fuel the generators burn now, or one an empty generator would burn
-  local function is_fuel(item)
-    return fuels[item] or #out_for(item) > 0
+  -- a fuel that is short: generators run low on it, its balance is in
+  -- deficit, or empty generators would burn it
+  local function is_short(item)
+    return low_by_fuel[item] ~= nil or deficit_fuels[item] or #out_for(item) > 0
   end
   local spiral_raw, spiral_detail = false, nil
-  if fuel_raw or bal_raw or #enames > 0 then
-    pcall(function()
+  local spiral_ok = scan_ok and bal_ok
+  if spiral_ok and (fuel_raw or bal_raw or #enames > 0) then
+    spiral_ok = pcall(function()
       local starving, total, fuel = 0, 0, nil
-      for _, e in ipairs(surface.find_entities_filtered({ force = force, type = "mining-drill" })) do
+      for _, e in ipairs(known(surface, force, { type = "mining-drill" })) do
         local okt, target = pcall(function() return e.mining_target end)
         local yields = okt and target and mined[target.name]
         local hit
         for item in pairs(yields or {}) do
-          if is_fuel(item) then hit = item end
+          if is_short(item) then hit = item end
         end
         if hit and e.burner == nil then
           total = total + 1
@@ -221,8 +255,8 @@ local function measure(surface, force, st)
       if starving > 0 then
         spiral_raw = true
         local why
-        if fuel_raw then
-          why = "the " .. table.concat(low_kinds, "/") .. " run low on it"
+        if low_by_fuel[fuel] then
+          why = "the " .. table.concat(low_by_fuel[fuel], "/") .. " run low on it"
         elseif #out_for(fuel) > 0 then
           why = table.concat(out_for(fuel), " and ") .. " out of fuel"
         else
@@ -234,16 +268,17 @@ local function measure(surface, force, st)
       end
     end)
   end
-  out["death-spiral"] = { raw = spiral_raw, clear = not spiral_raw, detail = spiral_detail }
+  out["death-spiral"] = spiral_ok and { raw = spiral_raw, clear = not spiral_raw, detail = spiral_detail }
+    or { failed = true }
 
   -- fueled generators at their capacity, per electric network
   local cap_raw, cap_clear, cap_detail = false, true, nil
-  pcall(function()
+  local cap_ok = pcall(function()
     -- Generators without steam or fuel can't deliver: they are left out of
     -- the capacity (else idle turbines hide an overload of the engines).
     local starved = { [defines.entity_status.no_input_fluid or -1] = true, [defines.entity_status.no_fuel or -1] = true }
     local nets = {} -- id -> { cap = J/tick, names = {}, idle = n }
-    for _, g in ipairs(surface.find_entities_filtered({ force = force, type = FUELED_GENERATORS })) do
+    for _, g in ipairs(known(surface, force, { type = FUELED_GENERATORS })) do
       local okid, id = pcall(function() return g.electric_network_id end)
       local okc, j = pcall(function() return g.prototype.get_max_energy_production(g.quality) end)
       if okid and id and okc and j and j > 0 then
@@ -289,13 +324,14 @@ local function measure(surface, force, st)
     end
     cap_clear = worst.ratio < CAP_OK
   end)
-  out["near-capacity"] = { raw = cap_raw, clear = cap_clear and not cap_raw, detail = cap_detail }
+  out["near-capacity"] = cap_ok and { raw = cap_raw, clear = cap_clear and not cap_raw, detail = cap_detail }
+    or { failed = true }
 
   -- accumulators
   local acc_raw, acc_clear, acc_detail = false, true, nil
-  pcall(function()
+  local acc_ok = pcall(function()
     local energy, size, n = 0, 0, 0
-    for _, a in ipairs(surface.find_entities_filtered({ force = force, type = "accumulator" })) do
+    for _, a in ipairs(known(surface, force, { type = "accumulator" })) do
       energy = energy + (a.energy or 0)
       size = size + (a.electric_buffer_size or 0)
       n = n + 1
@@ -311,7 +347,8 @@ local function measure(surface, force, st)
     end
     acc_clear = frac >= ACC_OK
   end)
-  out["accumulators-low"] = { raw = acc_raw, clear = acc_clear and not acc_raw, detail = acc_detail }
+  out["accumulators-low"] = acc_ok and { raw = acc_raw, clear = acc_clear and not acc_raw, detail = acc_detail }
+    or { failed = true }
 
   return out
 end
@@ -336,13 +373,18 @@ local function sample(surface, force)
     local r = readings[sig]
     local s = st.signals[sig] or { active = false }
     st.signals[sig] = s
-    if r.raw then
-      s.since_true = s.since_true or game.tick
-      s.detail = r.detail or s.detail
+    if r.failed then
+      -- unknown: neither a raise nor a clear; both delays start over
+      s.since_true, s.since_clear = nil, nil
     else
-      s.since_true = nil
+      if r.raw then
+        s.since_true = s.since_true or game.tick
+        s.detail = r.detail or s.detail
+      else
+        s.since_true = nil
+      end
+      if r.clear then s.since_clear = s.since_clear or game.tick else s.since_clear = nil end
     end
-    if r.clear then s.since_clear = s.since_clear or game.tick else s.since_clear = nil end
     if not s.active and s.since_true and game.tick - s.since_true >= M.ENTER_TICKS then
       s.active = true
     elseif s.active and s.since_clear and game.tick - s.since_clear >= M.EXIT_TICKS then
