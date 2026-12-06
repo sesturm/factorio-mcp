@@ -1,0 +1,516 @@
+-- Offline tests for distribute (#58): one job spreads an item over matching
+-- buildings of the character's force in an area. External behaviour only:
+-- given a stubbed world (targets, their inventories, the character's
+-- inventory and position) the job's result and what each target holds.
+local here = (arg and arg[0] or "."):match("^(.*)/[^/]+$") or "."
+package.path = here .. "/../../mod/factorio-mcp/?.lua;" .. package.path
+
+local failures = 0
+local function check(cond, what)
+  if cond then print("ok   " .. what) else failures = failures + 1 print("FAIL " .. what) end
+end
+
+_G.defines = {
+  inventory = { fuel = 1, burnt_result = 2, furnace_source = 3, furnace_result = 4, turret_ammo = 5,
+    assembling_machine_input = 6, chest = 7, lab_input = 8, artillery_turret_ammo = 9, car_ammo = 10,
+    car_trunk = 11, cargo_wagon = 12 },
+}
+_G.prototypes = {
+  item = {
+    coal = { name = "coal", type = "item", fuel_value = 4e6, fuel_category = "chemical" },
+    wood = { name = "wood", type = "item", fuel_value = 2e6, fuel_category = "chemical" },
+    ["uranium-fuel-cell"] = { name = "uranium-fuel-cell", type = "item", fuel_value = 8e9, fuel_category = "nuclear" },
+    ["iron-ore"] = { name = "iron-ore", type = "item", fuel_value = 0 },
+    ["firearm-magazine"] = { name = "firearm-magazine", type = "ammo", fuel_value = 0 },
+  },
+  entity = { boiler = {}, ["stone-furnace"] = {}, ["electric-furnace"] = {}, ["gun-turret"] = {},
+    ["nuclear-oven"] = {} },
+  quality = { normal = {} },
+}
+_G.game = { tick = 0 }
+
+-- An inventory that accepts some items up to a total capacity. take_max
+-- models the game accepting less than offered per insert.
+local function make_inv(accepts, cap, contents, take_max)
+  local inv = { items = contents or {}, cap = cap or 100, inserts = 0 }
+  local function total()
+    local n = 0
+    for _, c in pairs(inv.items) do n = n + c end
+    return n
+  end
+  local function nm(x) return type(x) == "table" and x.name or x end
+  function inv.get_item_count(x) return inv.items[nm(x)] or 0 end
+  function inv.can_insert(spec) return accepts[nm(spec)] == true and total() < inv.cap end
+  function inv.insert(spec)
+    if not inv.can_insert(spec) then return 0 end
+    local n = math.min(spec.count or 1, inv.cap - total(), take_max or math.huge)
+    inv.items[spec.name] = (inv.items[spec.name] or 0) + n
+    inv.inserts = inv.inserts + 1
+    return n
+  end
+  function inv.count_empty_stacks() return total() < inv.cap and 1 or 0 end
+  function inv.is_empty() return total() == 0 end
+  return inv
+end
+
+local PLAYER, ENEMY, NEUTRAL = { name = "player" }, { name = "enemy" }, { name = "neutral" }
+
+local function entity(o)
+  local e = { valid = true, name = o.name, type = o.type, force = o.force or PLAYER,
+    position = { x = o.x, y = o.y }, _invs = {} }
+  e.bounding_box = { left_top = { x = o.x - 1, y = o.y - 1 }, right_bottom = { x = o.x + 1, y = o.y + 1 } }
+  if o.fuel_categories then
+    e._invs[defines.inventory.fuel] = make_inv(o.fuel_accepts or {}, o.fuel_cap or 50, o.fuel, o.take_max)
+    e.burner = { fuel_categories = o.fuel_categories, inventory = e._invs[defines.inventory.fuel] }
+  end
+  if o.input then e._invs[o.input] = make_inv(o.input_accepts or {}, o.input_cap or 50, o.input_contents) end
+  function e.get_fuel_inventory() return e._invs[defines.inventory.fuel] end
+  function e.get_inventory(i) return e._invs[i] end
+  return e
+end
+
+local function boiler(x, y, coal, extra)
+  local o = { name = "boiler", type = "boiler", x = x, y = y, fuel_categories = { chemical = true },
+    fuel_accepts = { coal = true, wood = true }, fuel = coal and { coal = coal } or {} }
+  for k, v in pairs(extra or {}) do o[k] = v end
+  return entity(o)
+end
+
+local function holds(e, item) return e._invs[defines.inventory.fuel] and e._invs[defines.inventory.fuel].items[item] or 0 end
+
+-- the world -----------------------------------------------------------------
+local world = {}
+local unknown_x = 1000 -- chunks at x >= this are unexplored
+local unreachable = {} -- "x,y" -> true: the walker never gets there
+local walk_log = {}    -- every walk.begin goal, in order
+
+local function in_filter(e, f)
+  if f.force and e.force.name ~= f.force.name then return false end
+  if f.name and e.name ~= f.name then return false end
+  if f.type and e.type ~= f.type then return false end
+  if f.area then
+    local a = f.area
+    local x1, y1 = a[1][1] or a[1].x, a[1][2] or a[1].y
+    local x2, y2 = a[2][1] or a[2].x, a[2][2] or a[2].y
+    if e.position.x < x1 or e.position.x > x2 or e.position.y < y1 or e.position.y > y2 then return false end
+  end
+  if f.position and f.radius then
+    local dx, dy = e.position.x - f.position.x, e.position.y - f.position.y
+    if dx * dx + dy * dy > f.radius * f.radius then return false end
+  end
+  return true
+end
+
+local char_items = {}
+local character
+character = {
+  valid = true, name = "character", type = "character", force = PLAYER,
+  position = { x = 0, y = 0 }, reach_distance = 3,
+  surface = {
+    find_entities_filtered = function(f)
+      local out = {}
+      for _, e in ipairs(world) do if e.valid and in_filter(e, f) then out[#out + 1] = e end end
+      return out
+    end,
+  },
+  get_main_inventory = function() return nil end, -- items.move_from_character falls back to the spec path
+  get_item_count = function(x) return char_items[type(x) == "table" and x.name or x] or 0 end,
+  remove_item = function(spec)
+    local n = math.min(spec.count, char_items[spec.name] or 0)
+    char_items[spec.name] = (char_items[spec.name] or 0) - n
+    return n
+  end,
+}
+character.walking_state = {}
+
+package.loaded["scripts.companion"] = {
+  require_companion = function() return character end,
+  get = function() return character end,
+}
+package.loaded["scripts.placement"] = {}
+package.loaded["scripts.vision"] = {
+  check_walk_goal = function() end,
+  -- models the rule: entities on unexplored chunks are not known
+  filter_known = function(list)
+    local out = {}
+    for _, e in ipairs(list) do if e.valid and e.position.x < unknown_x then out[#out + 1] = e end end
+    return out
+  end,
+}
+package.loaded["scripts.actions.walk"] = {
+  begin = function(state, c, goal)
+    state.goal = { x = goal.x, y = goal.y }
+    walk_log[#walk_log + 1] = string.format("%g,%g", goal.x, goal.y)
+  end,
+  step = function(state, c)
+    if unreachable[string.format("%g,%g", state.goal.x, state.goal.y)] then return { failed = "no path" } end
+    c.position = { x = state.goal.x, y = state.goal.y }
+    return "arrived"
+  end,
+}
+
+local distribute = require("scripts.actions.distribute")
+
+local function reset(entities, items)
+  world = entities
+  char_items = items or {}
+  character.position = { x = 0, y = 0 }
+  unreachable = {}
+  walk_log = {}
+end
+
+local function run(task, between)
+  task.type = "distribute"
+  local ok, err = pcall(distribute.start, task)
+  if not ok then return { status = "refused", detail = tostring(err) } end
+  if between then between(task) end
+  for _ = 1, 2000 do
+    local r = distribute.tick(task)
+    if r then return r end
+  end
+  return { status = "hung", detail = "no result after 2000 ticks" }
+end
+
+local function area(r) return { center = { x = 0, y = 0 }, radius = r or 60 } end
+local function has(s, sub) return s and s:find(sub, 1, true) ~= nil end
+
+-- 1. even split, the remainder to the least-filled -------------------------
+do
+  local a, b, c = boiler(20, 0, 0), boiler(40, 0, 2), boiler(60, 0, 1)
+  reset({ a, b, c }, { coal = 100 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(70), count = 10 })
+  check(r.status == "done", "count: job done (" .. tostring(r.detail) .. ")")
+  check(holds(a, "coal") == 4 and holds(b, "coal") == 5 and holds(c, "coal") == 4,
+    "count: 10 split 3/3/3, the remainder to the one holding least")
+  check(char_items.coal == 90, "count: exactly 10 left the character")
+  check(has(r.detail, "inserted 10 of 10 coal") and not has(r.detail, "PARTIAL"), "count: report is complete")
+  check(has(r.detail, "boiler (20.0, 0.0) 4"), "count: report lists per target what went in")
+end
+
+-- 2. fill_to counts what each target holds ---------------------------------
+do
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 3), boiler(30, 0, 10)
+  reset({ a, b, c }, { coal = 50 })
+  local r = run({ item = "coal", entity_type = "boiler", area = area(), fill_to = 5 })
+  check(r.status == "done", "fill_to: done")
+  check(holds(a, "coal") == 5 and holds(b, "coal") == 5 and holds(c, "coal") == 10, "fill_to: tops up to 5, never takes")
+  check(char_items.coal == 43, "fill_to: 7 used")
+  check(has(r.detail, "already at fill_to (1): boiler (30.0, 0.0)"), "fill_to: target at level named")
+end
+
+-- 2b. fill_to counts at the moment of action: an inserter fed one target
+-- meanwhile, another burned some; both end at fill_to and nothing is "short"
+do
+  local a, b = boiler(10, 0, 5), boiler(20, 0, 5)
+  reset({ a, b }, { coal = 50 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = 20 }, function()
+    a._invs[defines.inventory.fuel].items.coal = 6 -- an inserter added one
+    b._invs[defines.inventory.fuel].items.coal = 4 -- one burned
+  end)
+  check(holds(a, "coal") == 20 and holds(b, "coal") == 20, "fill_to live: both end at exactly 20")
+  check(char_items.coal == 20, "fill_to live: 30 used (14 + 16)")
+  check(r.status == "done" and not has(r.detail, "PARTIAL") and not has(r.detail, "Short"),
+    "fill_to live: not reported as short (" .. tostring(r.detail) .. ")")
+  check(has(r.detail, "inserted 30 of 30 coal"), "fill_to live: the need counted at each visit")
+end
+
+-- 3. short inventory scaled evenly and reported as partial ------------------
+do
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
+  reset({ a, b, c }, { coal = 10 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 30 })
+  check(r.status == "done", "short count: done")
+  check(holds(a, "coal") + holds(b, "coal") + holds(c, "coal") == 10, "short count: all 10 handed out")
+  local mn = math.min(holds(a, "coal"), holds(b, "coal"), holds(c, "coal"))
+  local mx = math.max(holds(a, "coal"), holds(b, "coal"), holds(c, "coal"))
+  check(mn == 3 and mx == 4, "short count: spread evenly (3/3/4)")
+  check(has(r.detail, "PARTIAL") and has(r.detail, "Short by 20"), "short count: partial with the missing total")
+  check(has(r.detail, "boiler (10.0, 0.0) got 4 of 10") or has(r.detail, "boiler (10.0, 0.0) got 3 of 10"),
+    "short count: names targets that got less than asked")
+end
+do
+  -- fill_to with too little: needs 10, 10, 2 from 9 held -> 4/3/2 (equal, capped by need)
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 8)
+  reset({ a, b, c }, { coal = 9 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = 10 })
+  check(holds(a, "coal") == 4 and holds(b, "coal") == 3 and holds(c, "coal") == 10,
+    "short fill_to: equal shares capped by need (4/3/+2)")
+  check(char_items.coal == 0 and has(r.detail, "PARTIAL") and has(r.detail, "Short by 13"),
+    "short fill_to: partial, 13 missing")
+end
+
+-- 4. targets that do not accept the item are skipped with the reason --------
+do
+  local good = boiler(10, 0, 0)
+  local oven = entity({ name = "nuclear-oven", type = "furnace", x = 20, y = 0, fuel_categories = { nuclear = true },
+    fuel_accepts = { ["uranium-fuel-cell"] = true }, input = defines.inventory.furnace_source,
+    input_accepts = { ["iron-ore"] = true } })
+  local electric = entity({ name = "electric-furnace", type = "furnace", x = 30, y = 0,
+    input = defines.inventory.furnace_source, input_accepts = { ["iron-ore"] = true } })
+  local stone = entity({ name = "stone-furnace", type = "furnace", x = 40, y = 0, fuel_categories = { chemical = true },
+    fuel_accepts = { coal = true }, input = defines.inventory.furnace_source, input_accepts = { ["iron-ore"] = true } })
+  reset({ good, oven, electric, stone }, { coal = 20 })
+  local r = run({ item = "coal", entity_type = "furnace", area = area(), count = 20 })
+  check(r.status == "done" and holds(stone, "coal") == 20, "accept: the only accepting furnace gets all 20")
+  check(holds(oven, "coal") == 0 and electric._invs[defines.inventory.furnace_source].items.coal == nil,
+    "accept: nothing into the nuclear or electric furnace")
+  check(has(r.detail, "wrong fuel category (1): nuclear-oven (20.0, 0.0)"), "accept: wrong fuel category named")
+  check(has(r.detail, "does not accept (1): electric-furnace (30.0, 0.0)"), "accept: no matching slot named")
+  check(holds(good, "coal") == 0, "accept: the boiler is not a furnace, untouched")
+  -- ore into the input of every furnace
+  reset({ electric, stone }, { ["iron-ore"] = 4 })
+  r = run({ item = "iron-ore", entity_type = "furnace", area = area(), count = 4 })
+  check(electric._invs[defines.inventory.furnace_source].items["iron-ore"] == 2
+    and stone._invs[defines.inventory.furnace_source].items["iron-ore"] == 2, "accept: ore goes into the input")
+  -- none accepts: refused up front
+  reset({ boiler(10, 0, 0) }, { ["uranium-fuel-cell"] = 5 })
+  r = run({ item = "uranium-fuel-cell", entity_name = "boiler", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "none of the 1 matching") and has(r.detail, "wrong fuel category"),
+    "accept: no accepting target is refused up front (" .. tostring(r.detail) .. ")")
+end
+
+-- 5. ammunition into turrets ------------------------------------------------
+do
+  local t1 = entity({ name = "gun-turret", type = "ammo-turret", x = 10, y = 0, input = defines.inventory.turret_ammo,
+    input_accepts = { ["firearm-magazine"] = true }, input_contents = { ["firearm-magazine"] = 5 } })
+  local t2 = entity({ name = "gun-turret", type = "ammo-turret", x = 20, y = 0, input = defines.inventory.turret_ammo,
+    input_accepts = { ["firearm-magazine"] = true } })
+  reset({ t1, t2 }, { ["firearm-magazine"] = 40 })
+  local r = run({ item = "firearm-magazine", entity_type = "ammo-turret", area = area(), fill_to = 10 })
+  check(r.status == "done" and t1._invs[defines.inventory.turret_ammo].items["firearm-magazine"] == 10
+    and t2._invs[defines.inventory.turret_ammo].items["firearm-magazine"] == 10, "ammo: turrets filled to 10")
+end
+
+-- 5b. inventory indices are per entity kind: the turret ammo index of an
+-- assembler is one of its own inventories, never an ammo slot
+do
+  local asm = entity({ name = "gun-turret", type = "assembling-machine", x = 10, y = 0 })
+  asm._invs[defines.inventory.turret_ammo] = make_inv({ ["firearm-magazine"] = true }, 50) -- e.g. its output
+  reset({ asm }, { ["firearm-magazine"] = 10 })
+  local r = run({ item = "firearm-magazine", entity_type = "assembling-machine", area = area(), count = 4 })
+  check(r.status == "refused" and has(r.detail, "does not accept")
+    and asm._invs[defines.inventory.turret_ammo].items["firearm-magazine"] == nil,
+    "ammo: an assembler's same-numbered inventory is not an ammo slot (" .. tostring(r.detail) .. ")")
+end
+
+-- 5c. Factorio 2.1 names the crafter input crafter_input (furnace_source and
+-- assembling_machine_input are gone)
+do
+  local inv = defines.inventory
+  local saved = { inv.furnace_source, inv.assembling_machine_input }
+  inv.crafter_input, inv.furnace_source, inv.assembling_machine_input = 20, nil, nil
+  local f = entity({ name = "electric-furnace", type = "furnace", x = 10, y = 0, input = 20,
+    input_accepts = { ["iron-ore"] = true } })
+  local m = entity({ name = "electric-furnace", type = "assembling-machine", x = 20, y = 0, input = 20,
+    input_accepts = { ["iron-ore"] = true } })
+  reset({ f, m }, { ["iron-ore"] = 6 })
+  local r = run({ item = "iron-ore", entity_name = "electric-furnace", area = area(), count = 6 })
+  check(r.status == "done" and f._invs[20].items["iron-ore"] == 3 and m._invs[20].items["iron-ore"] == 3,
+    "2.1: ore goes into crafter_input (" .. tostring(r.detail) .. ")")
+  inv.crafter_input, inv.furnace_source, inv.assembling_machine_input = nil, saved[1], saved[2]
+end
+
+-- 6. recheck at the moment of action ----------------------------------------
+do
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
+  reset({ a, b, c }, { coal = 30 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 30 }, function()
+    b.valid = false -- removed after the plan, before the visit
+  end)
+  check(r.status == "done" and holds(a, "coal") == 10 and holds(c, "coal") == 10, "recheck: the others still served")
+  check(has(r.detail, "gone (1): boiler (20.0, 0.0)"), "recheck: removed target skipped as gone")
+  check(char_items.coal == 10 and has(r.detail, "PARTIAL"), "recheck: its share stays with me, reported partial")
+  check(walk_log[2] ~= "20,0", "recheck: no walk to a removed target")
+end
+do
+  local a, b = boiler(10, 0, 0), boiler(20, 0, 0)
+  reset({ a, b }, { coal = 20 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(), count = 20 }
+  distribute.start(task)
+  local r
+  for _ = 1, 50 do
+    -- change the second boiler while the character stands at the first
+    if character.position.x == 10 then b.force = ENEMY end
+    r = distribute.tick(task)
+    if r then break end
+  end
+  check(r and r.status == "done" and holds(b, "coal") == 0 and has(r.detail, "not ours (1): boiler (20.0, 0.0)"),
+    "recheck: a target that changed force mid-job is skipped as not ours")
+end
+do
+  local a, b = boiler(10, 0, 0), boiler(20, 0, 0, { fuel_cap = 50 })
+  reset({ a, b }, { coal = 20, wood = 0 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(), count = 20 }
+  distribute.start(task)
+  local r
+  for _ = 1, 50 do
+    if character.position.x == 10 then b._invs[defines.inventory.fuel].items.wood = 50 end -- filled meanwhile
+    r = distribute.tick(task)
+    if r then break end
+  end
+  check(r and holds(b, "coal") == 0 and has(r.detail, "full (1): boiler (20.0, 0.0)"),
+    "recheck: a target that filled up meanwhile is skipped as full")
+end
+
+-- 7. unreachable target: bounded attempts, the job still ends --------------
+do
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
+  reset({ a, b, c }, { coal = 30 })
+  unreachable["20,0"] = true
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 30 })
+  local tries = 0
+  for _, g in ipairs(walk_log) do if g == "20,0" then tries = tries + 1 end end
+  check(r.status == "done", "unreachable: the job ends (" .. r.status .. ")")
+  check(tries == distribute.APPROACH_ATTEMPTS and tries >= 1, "unreachable: tried a bounded number of times")
+  check(has(r.detail, "unreachable (1): boiler (20.0, 0.0)"), "unreachable: skipped with the reason")
+  check(holds(a, "coal") == 10 and holds(c, "coal") == 10, "unreachable: the others served")
+end
+do
+  -- every target unreachable: the job still ends, failed, with the reasons
+  local a = boiler(10, 0, 0)
+  reset({ a }, { coal = 5 })
+  unreachable["10,0"] = true
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5 })
+  check(r.status == "failed" and has(r.detail, "unreachable (1)") and has(r.detail, "inserted 0 of 5 coal"),
+    "all skipped: the job fails with one result naming the reasons")
+end
+
+-- 8. only our own force ------------------------------------------------------
+do
+  local mine_b = boiler(10, 0, 0)
+  local enemy_b = boiler(20, 0, 0) enemy_b.force = ENEMY
+  local neutral_b = boiler(30, 0, 0) neutral_b.force = NEUTRAL
+  reset({ mine_b, enemy_b, neutral_b }, { coal = 9 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 9 })
+  check(holds(mine_b, "coal") == 9 and holds(enemy_b, "coal") == 0 and holds(neutral_b, "coal") == 0,
+    "force: only our boiler gets coal")
+  check(not has(r.detail, "20.0, 0.0") and not has(r.detail, "30.0, 0.0"), "force: others never even named")
+  reset({ enemy_b }, { coal = 9 })
+  r = run({ item = "coal", entity_name = "boiler", area = area(), count = 9 })
+  check(r.status == "refused" and has(r.detail, "no boiler of your force"), "force: only foreign ones = refused")
+end
+
+-- 9. vision: unexplored ground is not searched --------------------------------
+do
+  local near, far = boiler(10, 0, 0), boiler(1500, 0, 0)
+  reset({ near, far }, { coal = 10 })
+  local r = run({ item = "coal", entity_name = "boiler", area = { center = { x = 0, y = 0 }, radius = 100 }, count = 10 })
+  check(holds(near, "coal") == 10 and holds(far, "coal") == 0, "vision: unexplored targets are not targets")
+end
+
+-- 10. the cap of 100 targets ---------------------------------------------------
+do
+  local many = {}
+  for i = 1, 101 do many[i] = boiler(i, 0, 0) end
+  reset(many, { coal = 500 })
+  local r = run({ item = "coal", entity_name = "boiler", area = { x1 = 0, y1 = -1, x2 = 200, y2 = 1 }, count = 101 })
+  check(r.status == "refused" and has(r.detail, "101 matching") and has(r.detail, "at most 100"),
+    "cap: 101 targets refused (" .. tostring(r.detail) .. ")")
+  check(char_items.coal == 500 and #walk_log == 0, "cap: nothing moved, no walk")
+  many[101] = nil
+  reset(many, { coal = 500 })
+  r = run({ item = "coal", entity_name = "boiler", area = { x1 = 0, y1 = -1, x2 = 200, y2 = 1 }, count = 100 })
+  check(r.status == "done" and char_items.coal == 400, "cap: exactly 100 are served")
+end
+
+-- 11. the game accepting less than offered is reported truthfully -------------
+do
+  local a = boiler(10, 0, 0, { take_max = 2 })
+  reset({ a }, { coal = 5 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5 })
+  check(holds(a, "coal") == 2 and char_items.coal == 3, "accepts less: only what went in left the character")
+  check(has(r.detail, "inserted 2 of 5 coal") and has(r.detail, "PARTIAL") and has(r.detail, "got 2 of 5"),
+    "accepts less: the report says 2, not 5")
+end
+
+-- 12. up-front refusals --------------------------------------------------------
+do
+  reset({ boiler(10, 0, 0) }, { coal = 0 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "you hold no coal"), "refuse: nothing held")
+  reset({ boiler(10, 0, 0) }, { coal = 5 })
+  r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5, fill_to = 5 })
+  check(r.status == "refused" and has(r.detail, "exactly one of count or fill_to"), "refuse: both modes")
+  r = run({ item = "coal", entity_name = "boiler", area = area() })
+  check(r.status == "refused" and has(r.detail, "exactly one of count or fill_to"), "refuse: no mode")
+  r = run({ item = "coal", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "entity_name or entity_type"), "refuse: no building filter")
+  r = run({ item = "coal", entity_name = "boiler", entity_type = "boiler", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "entity_name or entity_type"), "refuse: both filters")
+  r = run({ item = "coal", entity_name = "boiler", count = 5 })
+  check(r.status == "refused" and has(r.detail, "area"), "refuse: no area")
+  r = run({ item = "coal", entity_name = "boiler", area = { radius = distribute.MAX_RADIUS + 1 }, count = 5 })
+  check(r.status == "refused" and has(r.detail, "radius"), "refuse: radius above the limit")
+  r = run({ item = "coal", entity_name = "boiler", area = { x1 = 0, y1 = 0, x2 = distribute.MAX_SIDE + 1, y2 = 1 }, count = 5 })
+  check(r.status == "refused" and has(r.detail, "side"), "refuse: rectangle above the limit")
+  r = run({ item = "nope", entity_name = "boiler", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "no item called 'nope'"), "refuse: unknown item")
+  r = run({ item = "coal", entity_name = "nope", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "no entity called 'nope'"), "refuse: unknown entity name")
+  reset({}, { coal = 5 })
+  r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5 })
+  check(r.status == "refused" and has(r.detail, "no boiler of your force"), "refuse: no target in the area")
+end
+
+-- 13. nearest-next order ---------------------------------------------------------
+do
+  local a, b, c, d = boiler(30, 0, 0), boiler(10, 0, 0), boiler(-20, 0, 0), boiler(20, 0, 0)
+  reset({ a, b, c, d }, { coal = 4 })
+  run({ item = "coal", entity_name = "boiler", area = area(), count = 4 })
+  check(table.concat(walk_log, " ") == "10,0 20,0 30,0 -20,0", "order: nearest-next from the character ("
+    .. table.concat(walk_log, " ") .. ")")
+end
+
+-- 14. running out mid-job ----------------------------------------------------------
+do
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
+  reset({ a, b, c }, { coal = 30 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(), count = 30 }
+  distribute.start(task)
+  local r
+  for _ = 1, 50 do
+    if character.position.x == 10 and holds(a, "coal") == 10 then char_items.coal = 0 end -- used elsewhere
+    r = distribute.tick(task)
+    if r then break end
+  end
+  check(r and r.status == "done" and has(r.detail, "out of items (2)") and has(r.detail, "PARTIAL"),
+    "out of items: the rest is reported, the job ends")
+  check(#walk_log == 1, "out of items: no walk with empty hands")
+end
+
+-- 14b. holding fewer than there are targets: no walk to the ones with no share
+do
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
+  reset({ a, b, c }, { coal = 2 })
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 3 })
+  check(r.status == "done" and char_items.coal == 0 and #walk_log == 2, "few items: two served, no walk to the third")
+  check(has(r.detail, "out of items (1)") and has(r.detail, "Short by 1"), "few items: the third reported")
+end
+do
+  -- fill_to where nothing accepts the item: refused up front like count
+  reset({ boiler(10, 0, 0) }, { ["uranium-fuel-cell"] = 5 })
+  local r = run({ item = "uranium-fuel-cell", entity_name = "boiler", area = area(), fill_to = 5 })
+  check(r.status == "refused" and has(r.detail, "wrong fuel category"), "fill_to: nothing accepting is refused")
+  -- every target already at fill_to: nothing to do, done without a walk
+  reset({ boiler(10, 0, 9) }, { coal = 5 })
+  r = run({ item = "coal", entity_name = "boiler", area = area(), fill_to = 5 })
+  check(r.status == "done" and #walk_log == 0 and has(r.detail, "inserted 0 of 0 coal")
+    and has(r.detail, "already at fill_to (1)"), "fill_to: all at level is done at once")
+end
+
+-- 15. the plan query: same plan, nothing moved, serializable ----------------------
+do
+  local a, b = boiler(10, 0, 1), boiler(20, 0, 0)
+  reset({ a, b }, { coal = 3 })
+  local p = distribute.plan({ item = "coal", entity_name = "boiler", area = area(), count = 5 })
+  check(p.held == 3 and p.requested == 5 and p.planned == 3 and p.shortfall == 2, "plan: totals")
+  check(#p.targets == 2 and p.targets[1].x == 10 and p.targets[1].share == 1 and p.targets[2].share == 2,
+    "plan: shares in visiting order, the remainder to the least-filled")
+  check(p.targets[1].entity == nil and type(p.targets[1].name) == "string", "plan: plain data only")
+  check(char_items.coal == 3 and holds(b, "coal") == 0 and #walk_log == 0, "plan: nothing moved")
+  local ok, err = pcall(distribute.plan, { item = "coal", entity_name = "boiler", area = area() })
+  check(not ok and has(tostring(err), "exactly one of count or fill_to"), "plan: same refusals as the job")
+end
+
+print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
+os.exit(failures == 0 and 0 or 1)

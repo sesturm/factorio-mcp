@@ -1,0 +1,253 @@
+"""Offline tests for distribute_items (#58): parameter validation (exactly one
+mode, building filter required, one area), the version gate on the direct
+call and through run_plan, the plan reply and the terminal report."""
+
+from __future__ import annotations
+
+import pytest
+from mcp.server.mcpserver.exceptions import ToolError
+
+from factorio_mcp import tools as T
+from factorio_mcp.bridge import Bridge
+from test_alerts import FakeVersionGame
+from test_query_tools import sent
+from test_research_tools import FakeApp, FakeRcon, env
+from test_set_recipe import BindingGame, QueueGame, queued
+
+
+def reg(rcon, mod_version=(0, 3, 9)):
+    app = FakeApp()
+    game = QueueGame(Bridge(rcon, "agent"), inbox=False)
+    game.mod_version = mod_version
+    T.register(app, game)
+    return app.registry
+
+
+def reg_binding(rcon, bound_version):
+    app = FakeApp()
+    game = BindingGame(Bridge(rcon, "agent"), bound_version)
+    T.register(app, game)
+    return app.registry, game
+
+
+def methods(rcon) -> list[str]:
+    return [c.split('"rpc","', 1)[1].split('"', 1)[0] for c in rcon.commands]
+
+
+def task_of(rcon) -> dict:
+    method, p = sent(rcon)
+    assert method == "enqueue"
+    return p["task"]
+
+
+PLAN = {
+    "item": "coal", "label": "boiler", "count": 50, "held": 40, "requested": 50, "planned": 40, "shortfall": 10,
+    "matched": 3,
+    "targets": [
+        {"name": "boiler", "x": 10.5, "y": 2.0, "holds": 0, "want": 25, "share": 20},
+        {"name": "boiler", "x": 20.5, "y": 2.0, "holds": 3, "want": 25, "share": 20},
+    ],
+    "skipped": [{"reason": "wrong fuel category", "name": "boiler", "x": 30.5, "y": 2.0}],
+}
+
+
+def plan_reply(**over):
+    p = dict(PLAN)
+    p.update(over)
+    return env(data=p)
+
+
+BASE = {"item": "coal", "entity_name": "boiler", "radius": 20}
+
+
+# ----------------------------------------------------------------- validation
+
+@pytest.mark.parametrize("kw, msg", [
+    ({}, "exactly one of count or fill_to"),
+    ({"count": 5, "fill_to": 5}, "exactly one of count or fill_to"),
+])
+async def test_exactly_one_mode(kw, msg):
+    rcon = FakeRcon()
+    with pytest.raises(ToolError, match=msg):
+        await reg(rcon)["distribute_items"](**BASE, **kw)
+    assert rcon.commands == []
+
+
+@pytest.mark.parametrize("filt", [{}, {"entity_name": "boiler", "entity_type": "boiler"}])
+async def test_building_filter_is_required_and_single(filt):
+    rcon = FakeRcon()
+    kw = {"item": "coal", "radius": 20, "count": 5, **filt}
+    with pytest.raises(ToolError, match="entity_name or entity_type"):
+        await reg(rcon)["distribute_items"](**kw)
+    assert rcon.commands == []
+
+
+@pytest.mark.parametrize("area, msg", [
+    ({}, "radius"),
+    ({"radius": 10, "x1": 0, "y1": 0, "x2": 5, "y2": 5}, "not both"),
+    ({"x1": 0, "y1": 0, "x2": 5}, "all four"),
+    ({"x": 3, "radius": 10}, "both x and y"),
+    ({"x1": 0, "y1": 0, "x2": T.DISTRIBUTE_MAX_SIDE + 1, "y2": 5}, "at most 200"),
+])
+async def test_area_is_one_circle_or_one_rectangle(area, msg):
+    rcon = FakeRcon()
+    with pytest.raises(ToolError, match=msg):
+        await reg(rcon)["distribute_items"](item="coal", entity_name="boiler", count=5, **area)
+    assert rcon.commands == []
+
+
+def test_limits_match_the_mod():
+    # the mod refuses above the same limits (tests/mod/distribute_test.lua)
+    assert T.DISTRIBUTE_MAX_RADIUS == 100 and T.DISTRIBUTE_MAX_SIDE == 200 and T.DISTRIBUTE_MAX_TARGETS == 100
+
+
+# ---------------------------------------------------------------- version gate
+
+def test_gated_to_mod_039():
+    assert T.TOOL_MIN_MOD["distribute_items"] == (0, 3, 9)
+
+
+async def test_call_tool_gate_blocks_older_mod():
+    from factorio_mcp.server import StrictMCPServer
+
+    app = StrictMCPServer(name="t", version="0", game=FakeVersionGame((0, 3, 8)))
+    with pytest.raises(ToolError, match=r"distribute_items needs mod 0\.3\.9\+"):
+        await app.call_tool("distribute_items", {})
+
+
+async def test_tool_checks_the_version_after_bind():
+    rcon = FakeRcon(plan_reply(), queued())
+    registry, _ = reg_binding(rcon, (0, 3, 8))
+    with pytest.raises(ToolError, match=r"needs factorio-mcp mod 0\.3\.9"):
+        await registry["distribute_items"](**BASE, count=5)
+    assert rcon.commands == []
+
+
+async def test_run_plan_step_is_gated_before_anything_is_queued():
+    rcon = FakeRcon(queued(), queued())
+    registry, game = reg_binding(rcon, (0, 3, 8))
+    steps = [T.PlanStep(type="craft", recipe="wood", count=1),
+             T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=20, count=5)]
+    with pytest.raises(ToolError, match=r"needs factorio-mcp mod 0\.3\.9"):
+        await registry["run_plan"](steps=steps, wait_s=0, replace=True)
+    assert rcon.commands == [] and game.new_queues == 0
+
+
+async def test_description_names_the_minimum_mod():
+    app = FakeApp()
+    descs = {}
+
+    def tool(name=None, description=None):
+        def deco(fn):
+            descs[name] = description
+            return fn
+        return deco
+
+    app.tool = tool
+    T.register(app, QueueGame(Bridge(FakeRcon(), "agent"), inbox=False))
+    assert "0.3.9" in descs["distribute_items"]
+
+
+# ------------------------------------------------------------ plan and queue
+
+async def test_plan_first_then_the_job():
+    rcon = FakeRcon(plan_reply(), queued(7))
+    out = await reg(rcon)["distribute_items"](**BASE, count=50, optional=True)
+    assert methods(rcon) == ["plan_distribution", "enqueue"]
+    t = task_of(rcon)
+    assert t == {"type": "distribute", "item": "coal", "entity_name": "boiler", "count": 50,
+                 "area": {"radius": 20}}
+    _, p = sent(rcon)
+    assert p.get("optional") is True
+    assert out.startswith("Plan: coal over 2 boiler target(s)")
+    assert "you hold 40, requested 50, planned 40 — 10 short" in out
+    assert "boiler (10.5, 2.0) 20" in out and "boiler (20.5, 2.0) 20 (holds 3)" in out
+    assert "wrong fuel category (1): boiler (30.5, 2.0)" in out
+    assert "Job #7 (distribute) queued" in out
+
+
+async def test_rectangle_and_center_are_sent():
+    rcon = FakeRcon(plan_reply(), queued())
+    await reg(rcon)["distribute_items"](item="coal", entity_type="furnace", fill_to=10,
+                                        x1=5, y1=-3, x2=-5, y2=3)
+    t = task_of(rcon)
+    assert t["area"] == {"x1": 5, "y1": -3, "x2": -5, "y2": 3} and t["entity_type"] == "furnace"
+    assert t["fill_to"] == 10 and "count" not in t
+    rcon = FakeRcon(plan_reply(), queued())
+    await reg(rcon)["distribute_items"](item="coal", entity_name="boiler", count=3, x=1, y=2, radius=8)
+    assert task_of(rcon)["area"] == {"center": {"x": 1, "y": 2}, "radius": 8}
+
+
+async def test_dry_run_only_plans():
+    rcon = FakeRcon(plan_reply())
+    out = await reg(rcon)["distribute_items"](**BASE, count=50, dry_run=True)
+    assert methods(rcon) == ["plan_distribution"]
+    assert "Dry run: nothing queued" in out and "10 short" in out
+
+
+async def test_refusal_queues_nothing():
+    rcon = FakeRcon(env(error="you hold no coal"))
+    with pytest.raises(ToolError, match="you hold no coal"):
+        await reg(rcon)["distribute_items"](**BASE, count=5)
+    assert methods(rcon) == ["plan_distribution"]
+
+
+async def test_nothing_to_do_queues_nothing():
+    rcon = FakeRcon(plan_reply(count=None, fill_to=5, requested=0, planned=0, shortfall=0, targets=[],
+                               skipped=[{"reason": "already at fill_to", "name": "boiler", "x": 1, "y": 1}]))
+    out = await reg(rcon)["distribute_items"](**BASE, fill_to=5)
+    assert methods(rcon) == ["plan_distribution"]
+    assert out.startswith("Nothing to do") and "already at fill_to (1)" in out
+
+
+# ------------------------------------------------------------ terminal report
+
+async def test_terminal_report_is_passed_on_as_partial():
+    detail = ("PARTIAL: inserted 40 of 50 coal requested into 2 of 3 boiler target(s); you held 40 at the start. "
+              "Inserted: boiler (10.5, 2.0) 20; boiler (20.5, 2.0) 20. Short by 10: boiler (10.5, 2.0) got 20 of 25")
+    rcon = FakeRcon(plan_reply(), queued(9), env(data={"status": "done", "type": "distribute", "detail": detail}))
+    out = await reg(rcon)["distribute_items"](**BASE, count=50, wait_s=5)
+    assert f"Job #9 (distribute) done: {detail}" in out
+
+
+async def test_terminal_failure_is_an_error_with_the_reasons():
+    detail = "inserted 0 of 5 coal requested into 0 of 1 boiler target(s); you held 5 at the start. " \
+             "Skipped: unreachable (1): boiler (10.5, 2.0)"
+    rcon = FakeRcon(plan_reply(), queued(9), env(data={"status": "failed", "type": "distribute", "detail": detail}))
+    with pytest.raises(ToolError, match=r"unreachable \(1\): boiler \(10\.5, 2\.0\)"):
+        await reg(rcon)["distribute_items"](**BASE, count=5, wait_s=5)
+
+
+# ------------------------------------------------------------------ run_plan
+
+async def test_run_plan_distribute_step():
+    rcon = FakeRcon(queued(4))
+    await reg(rcon)["run_plan"](steps=[T.PlanStep(type="distribute", item="coal", entity_type="boiler", x=1, y=2,
+                                                  radius=30, fill_to=5, optional=True)], wait_s=0)
+    _, p = sent(rcon)
+    assert p["task"] == {"type": "distribute", "item": "coal", "entity_type": "boiler", "fill_to": 5,
+                         "area": {"center": {"x": 1, "y": 2}, "radius": 30}}
+    assert p.get("optional") is True
+
+
+@pytest.mark.parametrize("kw, msg", [
+    ({"item": "coal", "radius": 10, "count": 1}, "entity_name or entity_type"),
+    ({"item": "coal", "entity_name": "boiler", "radius": 10}, "exactly one of count or fill_to"),
+    ({"item": "coal", "entity_name": "boiler", "count": 1}, "radius"),
+])
+async def test_run_plan_distribute_step_is_validated(kw, msg):
+    rcon = FakeRcon(queued())
+    with pytest.raises((ToolError, ValueError), match=msg):
+        await reg(rcon)["run_plan"](steps=[T.PlanStep(type="distribute", **kw)], wait_s=0)
+    assert rcon.commands == []
+
+
+def test_pick_up_step_keeps_its_radius_limit():
+    with pytest.raises(ValueError, match="25"):
+        T.PlanStep(type="pick_up", radius=30)
+
+
+async def test_fill_to_plan_names_the_missing_amount():
+    rcon = FakeRcon(plan_reply(count=None, fill_to=20, requested=30, planned=30, shortfall=0))
+    out = await reg(rcon)["distribute_items"](**BASE, fill_to=20, dry_run=True)
+    assert "fill_to 20" in out and "missing up to fill_to 30, planned 30." in out and "short" not in out

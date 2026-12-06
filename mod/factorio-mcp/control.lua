@@ -33,6 +33,7 @@ local logistics = require("scripts.logistics")
 local find_items = require("scripts.find_items")
 local rail_trace = require("scripts.rail_trace")
 local rail_signal = require("scripts.rail_signal")
+local distribute = require("scripts.actions.distribute")
 
 local PROTOCOL_VERSION = 6
 
@@ -119,6 +120,7 @@ rpc.register("logistic_network", logistics.logistic_network)
 rpc.register("find_items", find_items.find_items)
 rpc.register("trace_rail", rail_trace.trace_rail)
 rpc.register("plan_rail_signal", rail_signal.plan_rail_signal) -- 0.3.7
+rpc.register("plan_distribution", distribute.plan) -- 0.3.9
 
 -- instant actions
 rpc.register("start_research", research.start_research)
