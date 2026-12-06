@@ -552,6 +552,44 @@ do -- a unit in range, the shot unsafe, no worm-safe firing point elsewhere: lef
   u.valid = false
 end
 
+do -- a visible spawner (seen from afar) whose stand-off points lie on unexplored ground far away: not driven to
+  clear_world()
+  cannon_tank(1800, 200)
+  local sp = enemy("biter-spawner", "unit-spawner", 1800, 0)
+  shown[pkey(sp.position)] = true
+  unknown = function(p) return (p.x - 1800) ^ 2 + p.y ^ 2 > 9 end -- only the spawner's spot is known
+  local task = { radius = 20, target = { x = 1800, y = 0 } }
+  game.tick = 9800
+  fight.start(task)
+  local r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "unexplored") and has(r.detail, "biter-spawner"),
+    "standoff: visible building, stand-off on unexplored ground out of reach -> reported ('" .. tostring(r and r.detail) .. "')")
+  unknown = nil
+  shown = {}
+end
+
+do -- a "hold fire" verdict cached between scans does not become a permanent skip once the obstacle is gone
+  clear_world()
+  cannon_tank(1900, 0)
+  local u = enemy("small-biter", "unit", 1916, 0)
+  enemy("behemoth-worm-turret", "turret", 1916, -1, 45) -- no worm-safe firing point elsewhere
+  local task = { radius = 20, target = { x = 1916, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 12000
+  fight.start(task)
+  fight.tick(task)
+  check(aimed_at(u.position), "hold cache: the unit is shot while the way is clear")
+  local turret = own("gun-turret", 1917, 2, 2, 2)
+  game.tick = 12029 -- between scans: the hold verdict is cached until 12059
+  fight.tick(task)
+  check(c.shooting_state.state == defines.shooting.not_shooting, "hold cache: a turret beside it -> holds fire")
+  turret.valid = false
+  game.tick = 12030 -- next scan, the cached hold still unexpired
+  local r = fight.tick(task)
+  check(r == nil and not task._vfight.skipped[u.unit_number] and aimed_at(u.position),
+    "hold cache: turret gone -> not skipped, fires again ('" .. tostring(r and r.detail) .. "')")
+  u.valid = false
+end
+
 do -- defend_area, parked, cannon only: skip the enemy beside an own turret, shoot the clear one
   clear_world()
   local tank = cannon_tank(1400, 0)

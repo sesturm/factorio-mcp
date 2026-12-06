@@ -576,9 +576,9 @@ local function goal_allowed(c, car, p)
 end
 
 -- A gun and a stand-off point for the building `e`: no own entity in the
--- blast around it, outside the worms, a clear line of fire; for a building
--- out of sight (`hidden`) also a point the vehicle may drive to. Returns
--- gun, point — or nil, why, note.
+-- blast around it, outside the worms, a clear line of fire, a point the
+-- vehicle may drive to (a building can be seen from afar: radar, other
+-- characters). Returns gun, point — or nil, why, note.
 local function plan_static(c, car, f, guns, e, worms, hidden)
   local pos = car.position
   local why, note = nil, nil
@@ -590,7 +590,7 @@ local function plan_static(c, car, f, guns, e, worms, hidden)
       local standoff = standoff_range(g, f, e, hidden)
       local fire_blocked = false
       local p = M.standoff(pos, e.position, standoff, worms, e, function(q)
-        if hidden and not goal_allowed(c, car, q) then return false end
+        if not goal_allowed(c, car, q) then return false end
         local h = M.fire_hazard(c, car, g, e.position, q)
         if h then
           fire_blocked = true
@@ -636,6 +636,9 @@ local function pick(task, c, car, f, guns)
   local enemies = visible_enemies(c, f.anchor, task.radius)
   local worms = known_worms(c, f.anchor, task.radius + 60)
   f.worms = worms
+  -- plan on fresh verdicts: a "hold fire" cached between scans must not turn
+  -- into a lasting skip once the own entity in the way is gone
+  f.hz = nil
   local pos = car.position
   -- 1) units a loaded gun can safely hit from here: shoot where they are
   local units = {}
@@ -857,6 +860,7 @@ function M.tick(task, c)
       f.shrink[k] = (f.shrink[k] or 0) + 1
       f.goal, f.drv, f.next_scan = nil, nil, 0
       if f.shrink[k] > 6 then
+        f.hz = nil -- a lasting skip is decided on a fresh verdict
         local _, hz = safe_gun(c, car, guns, f.want, target, f.tgun, f, 0)
         if hz then skip(f, target, "own", hz) else skip(f, target, "range") end
         f.target = nil
