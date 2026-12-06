@@ -9,7 +9,9 @@
 -- of every known worm (+ margin) and reached on a straight line that stays
 -- outside them too; a worm that outranges the weapon is left alone and
 -- reported. Units are shot where they are. Below flee_below vehicle health
--- the vehicle drives back to where the fight started.
+-- the vehicle drives back to where the fight started. Every move goes
+-- through drive.steer, which never rams the force's own buildings: it brakes
+-- and backs off, and a retreat blocked by one fails naming it.
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local drive = require("scripts.actions.drive")
@@ -400,7 +402,13 @@ function M.tick(task, c)
     end
     if f.kite_goal then
       local r = drive.steer(c, car, f.kite_goal, KITE_ARRIVE, f.kite_drv)
-      if r == "arrived" then f.kite_goal = nil end
+      if r == "arrived" then
+        f.kite_goal = nil
+      elseif type(r) == "table" then
+        -- an own building behind us (drive.steer won't ram it): stand and fight
+        drive.brake(c)
+        f.kite_goal = nil
+      end
     else
       drive.brake(c) -- at the end of the leash: stand and fight
     end

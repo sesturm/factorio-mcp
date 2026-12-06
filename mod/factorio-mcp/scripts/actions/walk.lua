@@ -85,6 +85,18 @@ local function request_path(state, c, task_id)
   state.phase = "waiting"
 end
 
+-- A path request for something other than the walking character (drive_to
+-- asks with the vehicle's size and collision mask). Same bookkeeping as the
+-- walker's: the answer lands in path_results under the request id.
+function M.request_custom(state, c, spec, task_id)
+  if state.request_id then storage.path_requests[state.request_id] = nil end
+  local id = c.surface.request_path(spec)
+  storage.path_requests[id] = { name = companion.context(), task_id = task_id, tick = game.tick }
+  state.request_id = id
+  state.request_tick = game.tick
+  return id
+end
+
 -- The answer to THIS walker's request, if it has arrived (results are kept by
 -- request id, so walkers never take or overwrite each other's answers).
 local function take_path_result(state)
@@ -92,6 +104,8 @@ local function take_path_result(state)
   if r then results()[state.request_id] = nil end
   return r
 end
+
+M.take_path_result = take_path_result
 
 -- Forget answers nobody collected (their walker finished or was cancelled).
 local function prune_results()

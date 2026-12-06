@@ -1,0 +1,37 @@
+"""drive_to never rams own buildings (#5): the tool says so, and the task
+it queues is unchanged (the route and the guard live in the mod)."""
+
+from __future__ import annotations
+
+from factorio_mcp import tools as T
+from factorio_mcp.bridge import Bridge
+from test_paket_w import QueueGame, queued, task_of
+from test_research_tools import FakeApp, FakeRcon
+
+
+class DescApp(FakeApp):
+    def __init__(self):
+        super().__init__()
+        self.descriptions = {}
+
+    def tool(self, name=None, description=None):
+        self.descriptions[name] = description
+        return super().tool(name=name, description=description)
+
+
+def reg(rcon):
+    app = DescApp()
+    T.register(app, QueueGame(Bridge(rcon, "agent"), inbox=False))
+    return app
+
+
+async def test_drive_to_task():
+    rcon = FakeRcon(queued())
+    await reg(rcon).registry["drive_to"](x=10, y=-20, arrive_within=4)
+    assert task_of(rcon) == {"type": "drive_to", "target": {"x": 10, "y": -20}, "arrive_within": 4}
+
+
+def test_drive_to_description_promises_no_ramming():
+    app = reg(FakeRcon())
+    desc = app.descriptions["drive_to"]
+    assert "keeps clear of your buildings" in desc and "Never rams your own buildings" in desc
