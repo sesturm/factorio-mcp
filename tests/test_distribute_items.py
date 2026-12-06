@@ -366,3 +366,43 @@ def test_fixed_limits(kw, ok):
     else:
         with pytest.raises(ValueError):
             T.distribute_task(**args)
+
+
+# ------------------------------------------------------- CodeRabbit round 4
+
+@pytest.mark.parametrize("step", [
+    T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=20, count=5),
+    T.PlanStep(type="pick_up", x=1, y=2),
+])
+async def test_run_plan_replace_with_unknown_version_refuses_gated_steps(step):
+    rcon = FakeRcon(queued(), queued())
+    registry, game = reg_binding(rcon, None)  # the bind learned no version
+    steps = [T.PlanStep(type="craft", recipe="wood", count=1), step]
+    with pytest.raises(ToolError, match=r"mod version unknown; can't confirm .* refusing to replace your queue"):
+        await registry["run_plan"](steps=steps, wait_s=0, replace=True)
+    assert rcon.commands == [] and game.new_queues == 0
+
+
+async def test_run_plan_unknown_version_without_replace_still_queues():
+    rcon = FakeRcon(queued(1), queued(2))
+    registry, _ = reg_binding(rcon, None)
+    steps = [T.PlanStep(type="craft", recipe="wood", count=1),
+             T.PlanStep(type="distribute", item="coal", entity_name="boiler", radius=20, count=5)]
+    await registry["run_plan"](steps=steps, wait_s=0)
+    assert methods(rcon) == ["enqueue", "enqueue"]
+
+
+async def test_run_plan_replace_with_unknown_version_and_only_old_steps_still_replaces():
+    rcon = FakeRcon(queued())
+    registry, game = reg_binding(rcon, None)
+    await registry["run_plan"](steps=[T.PlanStep(type="craft", recipe="wood", count=1)], wait_s=0, replace=True)
+    assert methods(rcon) == ["enqueue"] and game.new_queues == 1
+
+
+async def test_direct_call_replace_with_unknown_version_on_old_mod_keeps_the_queue():
+    # the plan query comes first: an old mod rejects it before any cancel or enqueue
+    rcon = FakeRcon(env(error="unknown method: plan_distribution"))
+    registry, game = reg_binding(rcon, None)
+    with pytest.raises(ToolError, match="unknown method"):
+        await registry["distribute_items"](**BASE, count=5, replace=True)
+    assert methods(rcon) == ["plan_distribution"] and game.new_queues == 0

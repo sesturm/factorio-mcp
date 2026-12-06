@@ -1923,7 +1923,8 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Queue a sequence of actions (craft, insert, extract, mine, place, set_recipe, rotate, walk_to, pick_up, "
           "distribute = distribute_items) as chained jobs. Step minimums: pick_up needs mod 0.2.18, distribute needs "
           "mod 0.4.0; against an older mod an unsupported step refuses the whole plan before anything is queued or "
-          "replaced. If one fails, the rest is cancelled, except that a step marked optional only reports its "
+          "replaced, and with replace=true while the mod version is unknown such a step refuses it too (the old "
+          "queue stays). If one fails, the rest is cancelled, except that a step marked optional only reports its "
           "failure. Place steps for inserters can give drop_to / pickup_from instead of a direction (an inserter's "
           "direction is the side it PICKS UP FROM — facing north it picks from the north tile and drops south, not "
           "where it drops). Waits for the last one up to wait_s and then lists every step's outcome.")
@@ -1951,6 +1952,13 @@ def register(app: MCPServer, game: Game) -> None:
         for s in steps:
             if s.type in STEP_TOOL:
                 mod_gate(STEP_TOOL[s.type])  # before replace drops the queue or any step runs
+        if replace and getattr(game, "mod_version", None) is None:
+            # unknown version = allowed, except when replace would drop the queue
+            # first: an older mod refusing a later step would lose the old jobs
+            gated = sorted({s.type for s in steps if s.type in STEP_TOOL})
+            if gated:
+                raise ToolError(f"mod version unknown; can't confirm {', '.join(gated)} is supported, refusing to "
+                                "replace your queue — retry without replace or after reconnect")
         distribute: dict[int, dict[str, Any]] = {}
         for i, s in enumerate(steps):
             if s.type == "distribute":
