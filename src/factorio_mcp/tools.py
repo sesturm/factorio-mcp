@@ -1367,7 +1367,10 @@ def register(app: MCPServer, game: Game) -> None:
           "along a pathfinder route that keeps clear of your buildings, water and cliffs. Never rams your own "
           "buildings: among them it drives slowly, brakes and backs off, and if the way stays blocked it stops and "
           "names the building; with no route it drives a goal within 12 tiles directly (still guarded) and "
-          "refuses longer trips (walk instead). Route and guard need mod 0.3.7; older mods steer straight.")
+          "refuses longer trips (walk instead). Parked tight among buildings it first takes a short guarded leg out "
+          "(backing up if the way lies behind), a built-over goal becomes the nearest open spot by it, and wedged "
+          "right beside a building it won't move at all (mod 0.3.8). "
+          "Route and guard need mod 0.3.7; older mods steer straight.")
     async def drive_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=2, le=15)] = 3,
                        wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "drive_to", "target": {"x": x, "y": y}, "arrive_within": arrive_within}, wait_s, replace)
