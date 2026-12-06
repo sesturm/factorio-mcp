@@ -1,0 +1,147 @@
+name: Release
+
+# yeet (https://github.com/monkescience/yeet) keeps one release PR "chore: release vX.Y.Z"
+# up to date on every push to main. Merging that PR makes the next run create the tag
+# vX.Y.Z and the GitHub release; the mod-zip job then attaches factorio-mcp_X.Y.Z.zip.
+# Setup (GitHub App, YEET_APP_ID, YEET_APP_PRIVATE_KEY): docs/RELEASING.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: yeet release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.YEET_APP_ID }}
+          private-key: ${{ secrets.YEET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Run yeet
+        uses: docker://ghcr.io/monkescience/yeet:v0.18.5@sha256:476a44ca9f8417dd67b3245469251eee7425ed1f45d1e18333a0f00a591d0b37 # v0.18.5
+        with:
+          args: release
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          DO_NOT_TRACK: "1"
+
+  # yeet sets no step outputs, and the tag it creates points at the merge commit of the
+  # release PR, which is not HEAD when a newer push superseded that run. So this job asks
+  # GitHub instead: if a release exists for the manifest version on this commit and has no
+  # mod zip yet, build the zip from the release tag and attach it. Any later run (or a
+  # manual workflow_dispatch) repairs a failed upload; a release that has the zip is left alone.
+  mod-zip:
+    name: Attach mod zip to the release
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the release for the manifest version
+        id: find
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import json; print(json.load(open("mod/factorio-mcp/info.json"))["version"])')
+          tag="v${version}"
+          asset="factorio-mcp_${version}.zip"
+          code=$(curl -sS -o release.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}")
+          case "$code" in
+            200) ;;
+            404)
+              echo "No GitHub release ${tag} yet; nothing to attach."
+              echo "upload=false" >> "$GITHUB_OUTPUT"
+              exit 0 ;;
+            *)
+              echo "::error::Looking up release ${tag} failed with HTTP ${code}."
+              exit 1 ;;
+          esac
+          if python3 -c 'import json, sys; sys.exit(0 if any(a["name"] == sys.argv[1] for a in json.load(open("release.json"))["assets"]) else 1)' "$asset"; then
+            echo "Release ${tag} already has ${asset}."
+            echo "upload=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release ${tag} has no ${asset}; building it."
+            echo "upload=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "asset=${asset}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the release tag
+        if: steps.find.outputs.upload == 'true'
+        env:
+          TAG: ${{ steps.find.outputs.tag }}
+        run: git checkout --detach "refs/tags/${TAG}"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: steps.find.outputs.upload == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Build and check the mod zip
+        if: steps.find.outputs.upload == 'true'
+        env:
+          VERSION: ${{ steps.find.outputs.version }}
+          ASSET: ${{ steps.find.outputs.asset }}
+        run: |
+          set -euo pipefail
+          tagged=$(python3 -c 'import json; print(json.load(open("mod/factorio-mcp/info.json"))["version"])')
+          if [ "$tagged" != "$VERSION" ]; then
+            echo "::error::Manifest at the release tag says ${tagged}, expected ${VERSION}."
+            exit 1
+          fi
+          rm -rf dist
+          uv run --locked factorio-mcp package-mod --out dist
+          built=$(cd dist && ls factorio-mcp_*.zip)
+          if [ "$built" != "$ASSET" ]; then
+            echo "::error::Built ${built}, but the release needs ${ASSET}."
+            exit 1
+          fi
+          python3 - "dist/${ASSET}" "$VERSION" <<'EOF'
+          import json, sys, zipfile
+          zip_path, version = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zip_path) as z:
+              found = json.loads(z.read(f"factorio-mcp_{version}/info.json"))["version"]
+          if found != version:
+              sys.exit(f"::error::{zip_path} contains manifest version {found}, expected {version}.")
+          print(f"{zip_path}: manifest version {found}")
+          EOF
+
+      - name: Upload the mod zip
+        if: steps.find.outputs.upload == 'true'
+        env:
+          TAG: ${{ steps.find.outputs.tag }}
+          ASSET: ${{ steps.find.outputs.asset }}
+        run: gh release upload "$TAG" "dist/${ASSET}" --repo "$GITHUB_REPOSITORY"

@@ -23,8 +23,9 @@ reviews:
         Review against CODING_STANDARDS.md. Report everything you find in the first round,
         including the same pattern in sibling code paths, instead of one instance per round.
         Do not ask for a mod version bump in mod/factorio-mcp/info.json: the manifest changes
-        only in a dedicated "Release mod x.y.z" PR (standards rule 14); feature PRs set
-        TOOL_MIN_MOD to the coming release.
+        only in the yeet release PR "chore: release vX.Y.Z" (standards rule 14); feature PRs
+        set TOOL_MIN_MOD to the coming release. The PR title must be a Conventional Commit
+        (standards rule 13).
     - path: "mod/factorio-mcp/scripts/**/*.lua"
       instructions: |
         This code drives characters in a live multiplayer game. Focus on rules 1-6:
@@ -63,8 +64,8 @@ reviews:
         mode: warning
         instructions: |
           Pass if the "version" field of mod/factorio-mcp/info.json is unchanged by this PR.
-          If it changed, pass only if the whole PR title is exactly "Release mod X.Y.Z"
-          (X, Y, Z are integers) and X.Y.Z equals the new "version" value.
+          If it changed, pass only if the whole PR title is exactly "chore: release vX.Y.Z"
+          (X, Y, Z are integers; the yeet release PR) and X.Y.Z equals the new "version" value.
           Fail in every other case.
       - name: "Docs follow tool changes"
         mode: warning

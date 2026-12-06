@@ -1,0 +1,90 @@
+# Releasing
+
+How releases work is described in [README.md, "Releases"](../README.md#releases). This page is the
+one-time setup of the release workflow (`.github/workflows/release.yml`) and what a maintainer does
+per release.
+
+## One-time setup (repository owner)
+
+The workflow authenticates as a GitHub App with a short-lived token, so that the release pull
+request it opens triggers CI (pull requests opened with the default `GITHUB_TOKEN` do not) and no
+long-lived personal token is stored.
+
+1. **Create the App**: GitHub → Settings → Developer settings → GitHub Apps → New GitHub App.
+   - Name: any free name, e.g. `<owner>-yeet-release`. Homepage URL: the repository URL.
+   - Webhook: untick "Active" (the App receives no events).
+   - Repository permissions (as [yeet documents for GitHub](https://github.com/monkescience/yeet/blob/main/docs/authentication.md#github)):
+     - Contents: **Read and write** (release branch, tags, releases)
+     - Pull requests: **Read and write** (release pull request and its labels)
+     - Metadata: Read-only (mandatory, preselected)
+     - Nothing else. Workflows permission is not needed, because yeet only changes
+       `mod/factorio-mcp/info.json` and `CHANGELOG.md`. Issues permission is not needed, because
+       yeet's labels (`autorelease: pending`, `autorelease: tagged`, `yeet`) are set through the
+       pull request permission.
+   - Organization and account permissions: none.
+   - Where can this App be installed: **Only on this account**.
+2. **Generate a private key** on the App page (Private keys → Generate). A `.pem` file downloads.
+3. **Install the App** (App page → Install App) on your account with **Only select repositories**
+   → this repository only.
+4. **Store the credentials** in this repository (Settings → Secrets and variables → Actions):
+   - Variables tab: `YEET_APP_ID` = the App's **Client ID** (App page, "About"; it starts with `Iv`).
+   - Secrets tab: `YEET_APP_PRIVATE_KEY` = the whole content of the `.pem` file. Then delete the
+     local `.pem` file.
+5. **Repository settings** (Settings → General → Pull Requests):
+   - Allow squash merging, with the default commit message **"Pull request title"** (or "Pull
+     request title and description", which also puts `Closes #N` into the commit, so the changelog
+     line names the issue). yeet reads only the commits on `main`.
+   - Settings → Actions → General → Workflow permissions: keep **"Read repository contents and
+     packages permissions"**. Each job asks for more only where needed.
+   - If branch protection or rulesets cover `main`, `yeet/release-*` branches or `v*` tags: the
+     App must be allowed to create and force-push `yeet/release-main` and to create `v*` tags.
+6. **Bootstrap tag**: tag the last manual release once, before the workflow first runs on `main`,
+   so that yeet starts from it:
+
+   ```bash
+   git tag v0.3.8 a948536716a54b349e198c5d100e5ae2e87b04e0   # "Release mod 0.3.8 (#54) (#55)"
+   git push <remote> v0.3.8
+   ```
+
+   Without it yeet would read the whole history. Commits whose subject is not a Conventional
+   Commit (everything before the title check) are ignored.
+
+If the variable or the secret is missing, the release job fails at "Generate GitHub App token"
+on every push to `main`; nothing else is affected.
+
+## Per release (maintainer)
+
+1. Merge feature and fix pull requests as usual (Conventional Commit titles). The workflow keeps the
+   release pull request `chore: release vX.Y.Z` up to date; its diff is the manifest version and the
+   new `CHANGELOG.md` entry. Text above the generated sections of that entry is kept and can be
+   edited on the release branch.
+2. Before merging it: CI green, every review comment answered, and behaviour changes tried on a copy
+   of a save with the zip from the `package` CI artifact of that pull request (CODING_STANDARDS.md
+   rules 14 and 16). There is no auto-merge.
+3. Merge it (squash). The next run tags `vX.Y.Z`, creates the GitHub release with the changelog
+   entry as notes, and the `mod-zip` job attaches `factorio-mcp_X.Y.Z.zip`, built from the tag.
+4. Deploy: download that zip from the release, install it on the server and give it to players.
+
+### How the zip job knows a release was created
+
+yeet sets no step outputs, and the tag it creates points at the merge commit of the release pull
+request, which is not the workflow's commit when a newer push superseded that run. So after yeet
+the `mod-zip` job reads the manifest version on the pushed commit and asks the GitHub API for the
+release `v<version>`:
+
+- no such release (the release pull request is still open, or the version was never released):
+  nothing to do;
+- release exists and already has `factorio-mcp_<version>.zip`: nothing to do;
+- release exists without the zip: check out the tag, check that its manifest has the same version,
+  build with `factorio-mcp package-mod`, check the zip name and the manifest inside the zip, upload.
+  Any mismatch fails the job.
+
+A failed upload is therefore repaired by the next push to `main` or a manual run (Actions →
+Release → Run workflow). The job uses the default token with `contents: write` only; the App
+token stays in the yeet job.
+
+### Upgrading yeet
+
+`.github/workflows/release.yml` pins the image by tag and digest. Update both together: take the
+new tag from the [yeet releases](https://github.com/monkescience/yeet/releases) and its digest
+(`docker buildx imagetools inspect ghcr.io/monkescience/yeet:<tag>`, the index digest).

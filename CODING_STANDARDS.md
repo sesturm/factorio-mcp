@@ -63,9 +63,13 @@ destroys a building, cuts power to half the base, or blocks a character's job qu
 
 ## D. Process
 
-13. **One concern per PR**, linked to its issue with `Closes #N`. Two features mean two PRs.
-14. **The mod version (`mod/factorio-mcp/info.json`) changes only in a release PR** titled exactly
-    "Release mod x.y.z" with x.y.z equal to the new version. Feature PRs gate new code with `TOOL_MIN_MOD` set to the coming release.
+13. **One concern per PR**, linked to its issue with `Closes #N`. Two features mean two PRs. The
+    PR title is a Conventional Commit (`type(scope)!: description`, checked by CI), because it
+    becomes the squash commit that the release tool reads.
+14. **The version changes only in the yeet release pull request; no other pull request touches the
+    mod manifest version** (`mod/factorio-mcp/info.json`). That PR is titled `chore: release vX.Y.Z`.
+    Feature PRs gate new code with `TOOL_MIN_MOD` set to the coming release (the version the open
+    release PR shows, see "Releases" in `README.md`).
 15. **No local traces.** No local paths, user or host names, e-mail addresses or secrets in code,
     tests, docs or commit messages. Test-only paths come from environment variables.
 16. **Behaviour changes get a live check before release.** Changes to how characters act in the game

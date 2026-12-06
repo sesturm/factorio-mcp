@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/monkescience/yeet/main/yeet.schema.json
+# Release configuration for yeet (https://github.com/monkescience/yeet), run by
+# .github/workflows/release.yml on every push to main. See "Releases" in README.md.
+
+versioning: semver
+branch: main
+
+# Before 1.0: feat bumps the minor version (0.3.8 -> 0.4.0), fix/perf the patch
+# version, and a breaking change (`!` or a BREAKING CHANGE footer) the minor version.
+pre_major_features_bump_patch: false
+pre_major_breaking_bumps_minor: true
+
+telemetry:
+  enabled: false
+
+# The mod manifest is the only version file. The Python package reads its
+# version from it (pyproject.toml, [tool.hatch.version]); calc/ keeps its own.
+version_files:
+  - path: mod/factorio-mcp/info.json
+    format: json
+    json_pointer: /version
+
+changelog:
+  file: CHANGELOG.md
+  references:
+    # Squash commits carry the pull request as "(#N)" in the subject; "Closes #N"
+    # footers are appended to the changelog line. yeet keeps the "#" in {value},
+    # which cannot form an issue URL, so they stay as text: GitHub links them in
+    # the release notes, which are the changelog entry.
+    footers:
+      Closes: ""
+      Fixes: ""
+      Resolves: ""
+      Refs: ""
+
+release:
+  pr_title: "chore: release {{ .Tag }}"
+  commit_subject: "chore: release {{ .Tag }}"
+  # A maintainer merges the release PR after CI, review and a live check (CODING_STANDARDS.md 14, 16).
+  auto_merge: false
+
+targets:
+  factorio-mcp:
+    type: path
+    path: .
+    tag_prefix: v

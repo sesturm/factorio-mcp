@@ -45,11 +45,11 @@ PUBLISH_DIR=/srv/site/factorio PUBLISH_SERVER_ADDRESS=your-host:34197 \
 SERVER_REPO=/path/to/factorio-mcp scripts/deploy_mod.sh cc@your-host /path/to/compose-dir factorio
 ```
 
-Otherwise run `uv run factorio-mcp package-mod`, copy `dist/factorio-mcp_<version>.zip` into the server's `mods/` folder, enable it in `mod-list.json`, and restart.
+Otherwise download `factorio-mcp_<version>.zip` from the [GitHub releases](https://github.com/sesturm/factorio-mcp/releases), copy it into the server's `mods/` folder, enable it in `mod-list.json`, and restart. For an unreleased checkout, `uv run factorio-mcp package-mod` builds the same zip in `dist/`.
 
-Humans who join the server need the same mod version installed, because it isn't on the mod portal.
+Humans who join the server need the same mod version installed, because it isn't on the mod portal: they download the same zip from the release into their own `mods/` folder.
 
-The release version is the mod's (`mod/factorio-mcp/info.json`); the Python package version in `pyproject.toml` stays at 0.1.0 and is not bumped per release.
+The mod and the MCP server share one version: the Python package reads it from the mod manifest (`mod/factorio-mcp/info.json`). See [Releases](#releases).
 
 **Mod settings** (runtime, map settings):
 
@@ -183,7 +183,7 @@ Any player can type these in chat. They're a viewing aid for people; agents neve
 
 Before opening a pull request, check the change against [CODING_STANDARDS.md](CODING_STANDARDS.md); the PR template carries the same checklist, and CodeRabbit (`.coderabbit.yaml`) reviews against it.
 
-CI (GitHub Actions, `.github/workflows/ci.yml`) runs on every push to `main` and every pull request: pytest on Python 3.11–3.14 with a lockfile check, the offline mod tests, the calculator tests, and packages the mod zip as a build artifact.
+CI (GitHub Actions, `.github/workflows/ci.yml`) runs on every push to `main` and every pull request: pytest on Python 3.11–3.14 with a lockfile check, the offline mod tests, the calculator tests, and packages the mod zip as a build artifact. `.github/workflows/pr-title.yml` checks that the pull request title is a Conventional Commit (see [Releases](#releases)).
 
 ```bash
 for t in tests/mod/*.lua; do lua $t; done        # mod unit tests (stubbed game API)
@@ -199,6 +199,25 @@ FACTORIO_LIVE=1 FACTORIO_RCON_HOST=… FACTORIO_RCON_PASSWORD=… uv run pytest 
 - fog of war on scans, placement checks and walks;
 - vanilla mining time, reflected in `production_stats`;
 - it retires its characters afterwards.
+
+## Releases
+
+Every release is a GitHub release with the tag `vX.Y.Z`, notes grouped by type, and the mod zip `factorio-mcp_X.Y.Z.zip` built by CI. Download the zip from the [releases page](https://github.com/sesturm/factorio-mcp/releases) for the server and every player; [`CHANGELOG.md`](CHANGELOG.md) collects the same notes.
+
+**How versions are chosen.** Pull request titles are [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) (`type(scope)!: description`; types `feat`, `fix`, `perf`, `docs`, `test`, `ci`, `chore`, `refactor`, `build`, `revert`), checked by CI, and become the squash commit on `main`. On every push to `main`, [yeet](https://github.com/monkescience/yeet) (`.github/workflows/release.yml`, `.yeet.yaml`) computes the next version from the commits since the last tag and keeps one release pull request `chore: release vX.Y.Z` up to date with the manifest bump and the changelog entry. Before 1.0:
+
+| Commits since the last release | Next version |
+|---|---|
+| any `feat` | minor, e.g. 0.3.8 → 0.4.0 |
+| a breaking change (`!` or a `BREAKING CHANGE:` footer) | minor |
+| only `fix` / `perf` | patch, e.g. 0.4.0 → 0.4.1 |
+| only `docs`, `test`, `ci`, `chore`, `refactor`, `build` | no release |
+
+A maintainer merges the release pull request after CI is green, every review comment is answered and the changes were tried on a copy of a save ([CODING_STANDARDS.md](CODING_STANDARDS.md) rules 14 and 16). The next workflow run creates the tag and the GitHub release and attaches the mod zip. Deployment to a server stays manual.
+
+**Preview.** With the [yeet CLI](https://github.com/monkescience/yeet) and a token that can read this repository (`GITHUB_TOKEN`, e.g. a fine-grained token with read access), `yeet release --dry-run` in a checkout shows the next version and changelog without changing anything. It plans from the remote `main`, so local commits are not part of it. Set `DO_NOT_TRACK=1` as CI does; `.yeet.yaml` already turns telemetry off.
+
+Setting up the release workflow (GitHub App, repository settings): [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Known limitations
 
