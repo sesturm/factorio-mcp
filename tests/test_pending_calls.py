@@ -641,42 +641,74 @@ def add_note(mod, nid, who="coal", **kw):
 
 
 async def test_parallel_calls_never_show_the_same_note():
-    """The second call starts while the first still waits for take_pending."""
+    """The second call starts while the first still waits for take_pending,
+    and reads while the first is still showing the note (explicit events)."""
     mod = FakeMod()
+    mod.jobs[9] = {"status": "running", "type": "walk_to", "detail": ""}
     reg, game, rcon = session(mod)
     await game.bridge()
     add_note(mod, "lost")
-    hold = asyncio.Event()
-    rcon.hold_once["take_pending"] = hold
-    first = asyncio.create_task(reg["check_inventory"]())
+    hold_read, hold_work = asyncio.Event(), asyncio.Event()
+    rcon.hold_once["take_pending"] = hold_read
+    rcon.hold_once["get_task"] = hold_work
+    first = asyncio.create_task(reg["job_status"](job_id=9))
     await asyncio.wait_for(rcon.seen("take_pending").wait(), 5)
     second = asyncio.create_task(reg["check_inventory"]())
-    await asyncio.sleep(0.05)
-    hold.set()
-    outs = await asyncio.wait_for(asyncio.gather(first, second), 5)
-    assert sum("Interrupted" in o for o in outs) == 1, outs
+    hold_read.set()
+    await asyncio.wait_for(rcon.seen("get_task").wait(), 5)  # first has read and is showing the note
+    out2 = await asyncio.wait_for(second, 5)
+    hold_work.set()
+    out1 = await asyncio.wait_for(first, 5)
+    assert "Interrupted" in out1 and "Interrupted" not in out2, (out1, out2)
     assert mod.notes["coal"] == []
 
 
 async def test_only_one_parallel_call_owns_the_dropped_count():
+    """Deterministic order (explicit events, no sleeps): the second call
+    reads while the first still owns the dropped count, a drop happens in
+    between. Each drop is shown exactly once: the first shows the 2 it
+    read, the second none, and the later drop waits for the next call."""
     mod = FakeMod()
+    mod.jobs[9] = {"status": "running", "type": "walk_to", "detail": ""}
     reg, game, rcon = session(mod)
     await game.bridge()
     for i in range(22):
         add_note(mod, f"n{i}")
     assert mod.dropped["coal"] == 2
-    hold = asyncio.Event()
-    rcon.hold_once["take_pending"] = hold
-    first = asyncio.create_task(reg["check_inventory"]())
+    hold_read, hold_work = asyncio.Event(), asyncio.Event()
+    rcon.hold_once["take_pending"] = hold_read
+    rcon.hold_once["get_task"] = hold_work  # the first call, after its read, still running
+    first = asyncio.create_task(reg["job_status"](job_id=9))
     await asyncio.wait_for(rcon.seen("take_pending").wait(), 5)
     second = asyncio.create_task(reg["check_inventory"]())
-    await asyncio.sleep(0.05)
     add_note(mod, "n22")  # one more drop while the first report is on its way
-    hold.set()
-    outs = await asyncio.wait_for(asyncio.gather(first, second), 5)
-    shown = [int(m) for o in outs for m in re.findall(r"(\d+) older interrupted call\(s\) were dropped", o)]
-    assert sum(shown) == 3, outs  # each drop shown once: none twice, none lost
+    hold_read.set()
+    await asyncio.wait_for(rcon.seen("get_task").wait(), 5)  # first has read and owns the count
+    out2 = await asyncio.wait_for(second, 5)  # reads while the first owns the count
+    hold_work.set()
+    out1 = await asyncio.wait_for(first, 5)
+    out3 = await reg["check_inventory"]()
+
+    def dropped(o):
+        return [int(m) for m in re.findall(r"(\d+) older interrupted call\(s\) were dropped", o)]
+
+    assert dropped(out1) == [2] and dropped(out2) == [] and dropped(out3) == [1], (out1, out2, out3)
     assert mod.dropped["coal"] == 0
+
+
+async def test_a_later_call_shows_only_the_drops_since_the_last_report():
+    """The other order: the first call has acked before the next one reads."""
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await game.bridge()
+    for i in range(22):
+        add_note(mod, f"n{i}")
+    out1 = await reg["check_inventory"]()
+    for i in range(22, 43):
+        add_note(mod, f"n{i}")  # 21 new notes: one more drop
+    out2 = await reg["check_inventory"]()
+    assert "2 older interrupted call(s) were dropped" in out1
+    assert "1 older interrupted call(s) were dropped" in out2 and mod.dropped["coal"] == 0
 
 
 async def test_a_note_of_a_call_still_in_flight_is_never_shown():
