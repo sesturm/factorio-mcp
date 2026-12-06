@@ -6,6 +6,7 @@ Commits with one of the allowed types (scripts/check_pr_title.py, run by
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -65,16 +66,22 @@ def test_rejects_other_titles(title):
     assert "type(scope)!: description" in msg
 
 
+def _env(title: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("PR_TITLE", None)
+    if title is not None:
+        env["PR_TITLE"] = title
+    return env
+
+
 def test_cli_reads_title_from_environment():
-    env = {"PR_TITLE": "Release mod 0.3.8", "PATH": "/usr/bin:/bin"}
-    bad = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+    bad = subprocess.run([sys.executable, str(SCRIPT)], env=_env("Release mod 0.3.8"), capture_output=True, text=True)
     assert bad.returncode == 1
     assert "feat, fix, perf" in bad.stdout + bad.stderr
-    env["PR_TITLE"] = "ci: check pull request titles"
-    good = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True)
+    good = subprocess.run([sys.executable, str(SCRIPT)], env=_env("ci: check pull request titles"), capture_output=True, text=True)
     assert good.returncode == 0, good.stdout + good.stderr
 
 
 def test_cli_fails_without_title():
-    res = subprocess.run([sys.executable, str(SCRIPT)], env={"PATH": "/usr/bin:/bin"}, capture_output=True, text=True)
+    res = subprocess.run([sys.executable, str(SCRIPT)], env=_env(None), capture_output=True, text=True)
     assert res.returncode == 1

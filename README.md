@@ -209,9 +209,9 @@ Every release is a GitHub release with the tag `vX.Y.Z`, notes grouped by type, 
 | Commits since the last release | Next version |
 |---|---|
 | any `feat` | minor, e.g. 0.3.8 → 0.4.0 |
-| a breaking change (`!` or a `BREAKING CHANGE:` footer) | minor |
+| a breaking change (`!` or a `BREAKING CHANGE:` footer), any type | minor |
 | only `fix` / `perf` | patch, e.g. 0.4.0 → 0.4.1 |
-| only other types (`docs`, `ci`, `chore`, …) | no release |
+| only other non-breaking types (`docs`, `ci`, `chore`, …) | no release |
 
 A maintainer merges the release pull request after CI is green, every review comment is answered and the changes were tried on a copy of a save ([CODING_STANDARDS.md](CODING_STANDARDS.md) rules 14 and 16). The next workflow run creates the tag and the GitHub release and attaches the mod zip. Deployment to a server stays manual.
 

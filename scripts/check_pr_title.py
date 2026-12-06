@@ -37,8 +37,9 @@ Examples:
   feat(drive): stop before buildings in the way
   fix: count partial crafts as partial
   docs: explain the release flow
-feat bumps the minor version, fix and perf the patch version; the other types
-cause no release on their own."""
+feat bumps the minor version, fix and perf the patch version, a breaking change
+("!" or a BREAKING CHANGE: footer) of any type the minor version (before 1.0);
+other non-breaking types cause no release on their own."""
 
 
 def problem(title: str) -> str | None:

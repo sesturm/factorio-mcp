@@ -68,28 +68,41 @@ on every push to `main`; nothing else is affected.
    of a save with the zip from the `package` CI artifact of that pull request (CODING_STANDARDS.md
    rules 14 and 16). There is no auto-merge.
 3. Merge it (squash). The next run tags `vX.Y.Z`, creates the GitHub release with the changelog
-   entry as notes, and the `mod-zip` job attaches `factorio-mcp_X.Y.Z.zip`, built from the tag.
+   entry as notes, and the zip jobs attach `factorio-mcp_X.Y.Z.zip`, built from the tag.
 4. Deploy: download that zip from the release, install it on the server and give it to players.
 
-### How the zip job knows a release was created
+### How the zip jobs work
 
 yeet sets no step outputs, and the tag it creates points at the merge commit of the release pull
 request, which is not the workflow's commit when a newer push superseded that run. So after yeet
-the `mod-zip` job reads the manifest version on the pushed commit and asks the GitHub API for the
-release `v<version>`:
+three jobs take over (logic in `scripts/release_asset.py`, tested in `tests/test_release_asset.py`):
 
-- no such release (the release pull request is still open, or the version was never released):
-  nothing to do;
-- release exists and already has `factorio-mcp_<version>.zip`: nothing to do;
-- release exists without the zip: check out the tag, build with `factorio-mcp package-mod` (which
-  names the zip after the tag's manifest), check the zip name and the manifest inside the zip,
-  upload. Any mismatch fails the job. The write token is set only on the lookup and upload steps;
-  the build step, which runs repository code, has none.
+1. `plan-zip` (read-only token) picks the release: `v<manifest version>` of the pushed commit, or
+   the tag given to a repair run (below). It asks the GitHub API for that release:
+   - no such release (release pull request still open, or the version was never released):
+     nothing to do; in a repair run this is an error;
+   - the release has `factorio-mcp_<version>.zip` with state `uploaded` and a size above 0:
+     nothing to do;
+   - otherwise the zip is built; same-named assets that are incomplete (for example state
+     `starter`, left by a failed upload) are marked for deletion. Any other API answer fails the job.
+2. `build-zip` (read-only, no token in any step) checks out the tag, builds with
+   `factorio-mcp package-mod` (which names the zip after the tag's manifest), checks the zip name
+   and the manifest inside the zip, and hands the zip on as a workflow artifact.
+3. `publish-zip` (`contents: write`, default token, no repository checkout) takes the artifact on a
+   fresh runner, checks name and manifest version again, deletes the incomplete assets and
+   uploads. It never overwrites a complete asset. The App token stays in the yeet job.
 
-The job runs even when the yeet job failed (only a cancelled run skips it), so a failed upload is
-repaired by the next push to `main` or a manual run (Actions → Release → Run workflow on `main`;
-both jobs are skipped on other branches). The job uses the default token with `contents: write` only; the App
-token stays in the yeet job.
+The zip jobs run even when the yeet job failed (only a cancelled run skips them). Every push to
+`main` therefore repairs the release of the **current manifest version**. Once `main` has moved on
+to a newer version, that is no longer checked automatically.
+
+### Repairing a release without its zip
+
+Actions → Release → Run workflow on `main`, with `tag` set to the release, e.g. `v0.4.0`. A repair
+run skips yeet and does exactly the steps above for that release: it fails if the tag is not of
+the form `vX.Y.Z` or has no GitHub release, does nothing if a complete zip is attached, and
+otherwise builds from that tag and uploads (replacing an incomplete asset). Runs on other branches
+skip every job. Without `tag`, a manual run behaves like a push.
 
 ### Upgrading yeet
 
