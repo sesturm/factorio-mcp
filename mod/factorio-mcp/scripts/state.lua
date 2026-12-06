@@ -36,6 +36,9 @@ function M.init()
   -- last change per entity (unit_number) for the inspect_entity audit note
   -- (see scripts/provenance.lua): { by_unit = {}, order = {} }
   storage.provenance = storage.provenance or { by_unit = {}, order = {} }
+  -- "reply pending" notes of interrupted tool calls, per character (see
+  -- scripts/pending.lua): { by_companion = { [name] = { notes = {...}, dropped = n } } }
+  storage.pending = storage.pending or { by_companion = {} }
 end
 
 return M

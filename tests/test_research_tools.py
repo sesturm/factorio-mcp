@@ -12,11 +12,22 @@ from factorio_mcp.game import Config
 
 
 class FakeRcon:
+    """Scripted replies in order. The pending-call bookkeeping a 0.4.0 game
+    gets around every tool call (#62, tests/test_pending_calls.py) is answered
+    here as "no open notes" and kept out of `commands`."""
+
+    BOOKKEEPING = {"take_pending": {"notes": [], "dropped": 0}, "ack_pending": {"removed": 0}}
+
     def __init__(self, *replies):
         self.replies = list(replies)
         self.commands = []
+        self.bookkeeping = []
 
     async def exec(self, cmd):
+        for method, data in self.BOOKKEEPING.items():
+            if f'"rpc","{method}"' in cmd:
+                self.bookkeeping.append(cmd)
+                return json.dumps({"ok": True, "data": data})
         self.commands.append(cmd)
         if not self.replies:
             raise AssertionError("unexpected RCON command: " + cmd)

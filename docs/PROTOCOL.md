@@ -100,7 +100,7 @@ Robot orders (0.3.3), like a player with a deconstruction planner in map view â€
 
 | Method | Params | Result |
 |---|---|---|
-| `enqueue` | `{task, replace?, quiet?, chain?}` | `{task_id, cancelled?}` |
+| `enqueue` | `{task, replace?, quiet?, chain?}` | `{task_id, cancelled?, replaced?}` (`replaced`: how many running/queued jobs `replace` cancelled; 0.4.0) |
 | `get_task` | `{task_id}` | `{status, detail, type}` for **own** jobs only. Status is one of queued, running, done, failed, cancelled |
 | `list_tasks` | `{limit?}` | Own `active`, `queued`, and `recent` (finished within 5 minutes) |
 | `cancel` | `{task_id}` or `{all: true}` | Own jobs only; cancelling another character's job raises an error |
@@ -168,6 +168,18 @@ The server combines it with the plan's own entities (`checks.py`):
 ### Idempotent enqueue
 
 `enqueue {â€¦, request_id}`: the mod remembers each `request_id` for 5 minutes. A repeat (the client retrying after a lost reply) returns the job the first attempt created, with `duplicate: true`. The server sends a fresh `request_id` with every enqueue.
+
+### Interrupted calls: reply-pending notes (0.4.0+)
+
+A tool call whose reply never reaches the agent (the client cancels it, the agent process is stopped, the connection drops) still did whatever reached the game. So that the next call learns about it (`scripts/pending.lua`, `storage.pending`):
+
+- **Note with the action.** Every scoped request of a tool call that changes the game carries `pending: {id, tool, args}` (one `id` per tool call, `args` a short summary of at most 200 bytes, cut on whole UTF-8 characters on both sides). `rpc.dispatch` writes the note after the binding check and before the handler, in the same request, so no action runs without its note, and records what the request did: the job number an `enqueue` created (repeats of one `request_id` are not counted twice), how many jobs `replace` or `cancel` took down, a direct action the handler finished, or the error it refused with. Several requests of one call (`run_plan`, route builds) gather on one note. A refused session writes nothing.
+- **Which requests.** The server classifies every mod method once (`bridge.py`: `READ_METHODS`, `SESSION_METHODS`, `ACTION_METHODS`; a test checks the three against the mod's registrations). Read methods never carry a note; `route_rail` does only when it lays ghosts (`mode` other than `plan`); a method the server does not know counts as an action.
+- **Ack.** `ack_pending {ids, dropped}` removes the listed notes of the character and lowers its dropped count by `dropped` (drops after the report stay counted). The server sends it right before the reply goes out, for the call's own note and the notes the reply showed; once, without retries; a failure only leaves a stale note that a later call reports. It neither carries nor consumes the ALERTS digest (like `heartbeat`).
+- **Report.** At the start of every tool call (after binding, so a new session's first call too) the server reads `take_pending {exclude}`: the character's open notes oldest first, except `exclude` (this process's calls still running and notes another of its calls is showing), each with `tool`, `args`, `age_s`, the first 10 jobs with their live state (`queued`, `running`, `done`/`failed`/`cancelled` with the detail, `unknown` once the record is forgotten after 5 minutes), the other job numbers (`more_ids`), `jobs_total`, `cancelled`, `done` (methods carried out) and `errors`; plus `dropped`. Reading changes nothing, so a report whose own reply is lost is shown again. The server puts it at the top of the reply (also of an error reply) under "Interrupted calls" and acks what it showed.
+- **Bounds.** At most 20 notes per character (the oldest dropped and counted), 50 job numbers per note, 10 methods, 5 errors of 300 bytes, job details of 300 bytes.
+- Interrupted jobs keep running; nothing is cancelled or retried for the agent.
+- Against mods before 0.4.0 the server sends no notes, reads no report and sends no ack.
 
 ### wait_until
 

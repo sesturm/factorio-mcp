@@ -28,6 +28,7 @@ def sent(rcon) -> tuple[str, dict]:
     p = json.loads(raw.replace('\\"', '"'))
     p.pop("companion", None)
     p.pop("session", None)
+    p.pop("pending", None)  # the call's reply-pending note (#62, tests/test_pending_calls.py)
     return method, p
 
 

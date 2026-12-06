@@ -12,6 +12,7 @@ import json
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,11 +28,65 @@ RETRY_SAFE = {
     "get_state", "check_inventory", "inspect", "analyze_factory", "scan_area", "can_place",
     "find_buildable_area", "describe_prototype", "production_stats", "list_trains", "list_blueprints",
     "read_blueprint", "import_blueprint", "export_blueprint", "route_belt", "route_pipe", "get_task",
-    "list_tasks", "layout_context", "map_overview", "plan_rail_signal",
+    "list_tasks", "layout_context", "map_overview", "plan_rail_signal", "take_pending",
 }
+# Never sent twice: the ack is the last step before a reply goes out, and a
+# lost one only leaves a stale note behind (reported once later), so it must
+# not hold the reply up with the retry waits below.
+NO_RETRY = {"ack_pending"}
 # Waits between attempts after a connection failure: covers a server restart (~15 s).
 RETRY_DELAYS_S = (0.5, 2.0, 5.0, 10.0)
 TERMINAL = {"done", "failed", "cancelled"}
+
+
+# Interrupted calls (#62, mod 0.4.0+): every RPC method of the mod is in
+# exactly one of these classes (tests/test_pending_calls.py checks them
+# against the mod's registrations). A tool call sends its "reply pending"
+# note with each ACTION request; the mod writes it in that same request.
+# The set of world-changing tools is not kept anywhere else: a tool call is
+# one as soon as it sends an action.
+READ_METHODS = frozenset({
+    "get_chat", "get_events", "get_state", "check_inventory", "inspect", "analyze_factory", "factory_overview",
+    "area_report", "map_warnings", "alerts", "battle_report", "scan_area", "can_place", "layout_context",
+    "map_overview", "trace_belt", "predict_lane", "find_buildable_area", "describe_prototype", "production_stats",
+    "list_trains", "import_blueprint", "list_blueprints", "read_blueprint", "export_blueprint", "route_belt",
+    "route_pipe", "resource_report", "enemy_overview", "logistic_network", "find_items", "trace_rail",
+    "plan_rail_signal", "plan_distribution", "list_technologies", "get_task", "list_tasks",
+})
+# transport and binding: never part of what a tool did
+SESSION_METHODS = frozenset(UNSCOPED | {"heartbeat", "unbind", "retire", "take_pending", "ack_pending"})
+ACTION_METHODS = frozenset({
+    "enqueue", "cancel", "say", "set_status", "start_research", "cancel_research", "reorder_research", "equip",
+    "exit_vehicle", "set_train_schedule", "respawn", "place_blueprint_ghosts", "order_deconstruction",
+    "cancel_deconstruction", "route_rail",
+})
+
+
+def carries_note(method: str, params: dict[str, Any] | None) -> bool:
+    """Whether this request changes the game, so a tool call sends its note
+    with it. Unclassified methods count as actions (a note too many is
+    harmless; a missing one hides an action)."""
+    if method in READ_METHODS or method in SESSION_METHODS:
+        return False
+    if method == "route_rail":
+        return (params or {}).get("mode") != "plan"  # plan = only computes the line
+    return True
+
+
+@dataclass
+class PendingCall:
+    """The note of one tool call: sent with each of its action requests."""
+    id: str
+    tool: str
+    args: str
+    sent: bool = False  # an action request carried it (the mod may hold the note)
+
+    def payload(self) -> dict[str, str]:
+        return {"id": self.id, "tool": self.tool, "args": self.args}
+
+
+# The tool call running in this task (set by the tools layer, per call).
+CURRENT_CALL: ContextVar[PendingCall | None] = ContextVar("factorio_mcp_current_call", default=None)
 
 
 class ModError(Exception):
@@ -95,7 +150,7 @@ class Bridge:
             try:
                 return (await self.rcon.exec(cmd)).strip()
             except RconError as e:
-                safe = (not e.sent) or method in RETRY_SAFE
+                safe = ((not e.sent) or method in RETRY_SAFE) and method not in NO_RETRY
                 if not safe or attempt >= len(RETRY_DELAYS_S):
                     if e.sent:
                         raise ModError(f"{e} — the connection dropped after the command was sent, so it may or may "
@@ -109,6 +164,10 @@ class Bridge:
         if method not in UNSCOPED:
             body["companion"] = self.character
             body["session"] = self.session
+            call = CURRENT_CALL.get()
+            if call is not None and carries_note(method, body):
+                body["pending"] = call.payload()
+                call.sent = True  # from here on the mod may hold the note
         payload = escape_lua_string(json.dumps(body, separators=(",", ":")))
         cmd = f'/silent-command remote.call("factorio_mcp","rpc","{method}","{payload}")'
         raw = await self._exec(method, cmd)

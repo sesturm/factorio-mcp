@@ -34,6 +34,7 @@ local find_items = require("scripts.find_items")
 local rail_trace = require("scripts.rail_trace")
 local rail_signal = require("scripts.rail_signal")
 local distribute = require("scripts.actions.distribute")
+local pending = require("scripts.pending")
 
 local PROTOCOL_VERSION = 6
 
@@ -57,6 +58,7 @@ rpc.register("respawn", companion.spawn)
 rpc.register("retire", function()
   tasks.cancel({ all = true })
   storage.tasks.by_companion[companion.context()] = nil
+  storage.pending.by_companion[companion.context()] = nil
   return companion.retire()
 end)
 
@@ -136,6 +138,13 @@ rpc.register("enqueue", tasks.enqueue)
 rpc.register("get_task", tasks.get)
 rpc.register("list_tasks", tasks.list)
 rpc.register("cancel", tasks.cancel)
+-- "reply pending" notes of interrupted tool calls (0.4.0, scripts/pending.lua)
+rpc.register("take_pending", function(params)
+  return pending.take(companion.context(), params.exclude, tasks.state)
+end)
+rpc.register("ack_pending", function(params)
+  return pending.ack(companion.context(), params.ids, params.dropped)
+end)
 -- get_chunk and echo are registered inside rpc.lua itself.
 
 remote.add_interface("factorio_mcp", {

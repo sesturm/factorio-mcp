@@ -10,6 +10,7 @@
 -- instances driving one character — not coordination policy.
 local companion = require("scripts.companion")
 local alerts = require("scripts.alerts")
+local pending = require("scripts.pending")
 
 local M = {}
 
@@ -77,15 +78,23 @@ function M.dispatch(method, params_json)
   -- sees — and updating the delta baseline there would silently swallow the
   -- very alerts this exists to surface.
   -- Only a session that holds the character gets (and consumes) its digest.
+  -- ack_pending is sent after the reply's ALERTS were shown: like heartbeat
+  -- it must not consume (and so hide) the next delta.
   local alert_line, held
-  local scoped = not UNSCOPED[method] and method ~= "heartbeat"
+  local scoped = not UNSCOPED[method] and method ~= "heartbeat" and method ~= "ack_pending"
+  -- A tool call that changes the game sends its "reply pending" note with
+  -- each action request; it is written here, in the same request as the
+  -- action (scripts/pending.lua). Bookkeeping never blocks the action.
+  local note = (not UNSCOPED[method]) and type(params.pending) == "table" and params.pending or nil
   local ok, result = pcall(function()
     if not UNSCOPED[method] then
       companion.touch(params.companion, params.session)
       held = true
       companion.set_context(params.companion)
+      if note then pcall(pending.before, params.companion, note) end
     end
     local r = handler(params)
+    if note then pcall(pending.after, params.companion, note, method, r) end
     if scoped then
       alert_line = alerts.line(params.companion)
     end
@@ -98,6 +107,7 @@ function M.dispatch(method, params_json)
     respond(env, method == "get_chunk")
   else
     local env = { ok = false, error = M.clean_error(result) }
+    if note and held then pcall(pending.failed, params.companion, note, method, env.error) end
     if scoped and held then
       pcall(function()
         companion.set_context(params.companion)

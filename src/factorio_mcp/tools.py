@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import inspect
+import json
 import math
 import time
+import uuid
 from collections import Counter
 from typing import Annotated, Any, Literal
 
@@ -17,7 +20,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from . import checks
 from . import format as fmt
-from .bridge import JobResult, ModError, as_list
+from .bridge import CURRENT_CALL, JobResult, ModError, PendingCall, as_list
 from .game import Game
 
 Coord = Annotated[float, Field(description="map coordinate in tiles (x grows east, y grows south)")]
@@ -319,6 +322,63 @@ def warn_group_name(group: str) -> str:
 # Parameters that need a newer mod than their tool (older mods ignore them).
 SET_RECIPE_DIRECTION_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe(direction=...), issue #24
 
+# Interrupted calls (#62): every tool call that changes the game leaves a
+# "reply pending" note in the mod, acked right before its reply goes out; the
+# next call reports the open ones at the top. Older mods: none of it.
+PENDING_NOTES_MIN_MOD: tuple[int, ...] = (0, 4, 0)
+PENDING_ARGS_MAX = 200  # bytes of the argument summary; the mod cuts at the same (scripts/pending.lua ARGS_MAX)
+PENDING_STR_MAX = 40  # characters of one string argument in the summary
+PENDING_DICT_MAX = 60  # characters of one dict argument in the summary
+
+
+def cut_utf8(s: str, n: int) -> str:
+    """At most n UTF-8 bytes, whole characters only (as the mod cuts)."""
+    return s.encode("utf-8")[:n].decode("utf-8", "ignore")
+
+
+def _arg_text(v: Any) -> str:
+    if isinstance(v, BaseModel):
+        v = v.model_dump(exclude_none=True)
+    if isinstance(v, str):
+        return repr(v if len(v) <= PENDING_STR_MAX else v[:PENDING_STR_MAX] + "…")
+    if isinstance(v, bool):
+        return str(v)
+    if isinstance(v, float):
+        return str(int(v)) if v.is_integer() else repr(v)
+    if isinstance(v, (list, tuple)):
+        return f"[{len(v)} item{'' if len(v) == 1 else 's'}]"
+    if isinstance(v, dict):
+        t = json.dumps(v, separators=(",", ":"), ensure_ascii=False, default=str)
+        return t if len(t) <= PENDING_DICT_MAX else t[:PENDING_DICT_MAX] + "…"
+    return str(v)
+
+
+def args_summary(fn: Any, kwargs: dict[str, Any]) -> str:
+    """The short form of a call's arguments for its note: in signature order,
+    leaving out None and defaults; cut to PENDING_ARGS_MAX bytes."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    order = [n for n in params if n in kwargs] + [n for n in kwargs if n not in params]
+    parts = []
+    for name in order:
+        v = kwargs[name]
+        p = params.get(name)
+        if v is None or (p is not None and p.default is not inspect.Parameter.empty and _same(v, p.default)):
+            continue
+        parts.append(f"{name}={_arg_text(v)}")
+    return cut_utf8(", ".join(parts), PENDING_ARGS_MAX)
+
+
+def _same(a: Any, b: Any) -> bool:
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
 
 def fmt_version(v: tuple[int, ...]) -> str:
     return ".".join(map(str, v))
@@ -426,12 +486,92 @@ def register(app: MCPServer, game: Game) -> None:
 
         return wrapper
 
+    # Interrupted calls (#62). This process's calls that are still running,
+    # and the notes a running call is showing: a concurrent call leaves both
+    # out of its report (neither was interrupted or is unreported).
+    inflight: set[str] = set()
+    showing: set[str] = set()
+
+    def notes_on() -> bool:
+        v = getattr(game, "mod_version", None)
+        return v is not None and tuple(v) >= PENDING_NOTES_MIN_MOD
+
+    async def read_report() -> tuple[str, list[str], int]:
+        """The open notes of this character's interrupted calls, as the
+        reply's first lines. Reading changes nothing: the ack after the reply
+        clears what it showed, so a report that is itself cut off is shown
+        again. Unavailable (older mod, read failed) -> nothing, notes stay."""
+        if not notes_on():
+            return "", [], 0
+        try:
+            r = await game.call("take_pending", {"exclude": sorted(inflight | showing)})
+        except Exception:
+            return "", [], 0
+        ids = [str(n["id"]) for n in as_list(r.get("notes")) if isinstance(n, dict) and n.get("id") is not None]
+        return fmt.pending_report(r), ids, int(r.get("dropped") or 0)
+
+    async def ack(ids: list[str], dropped: int) -> None:
+        """Right before the reply goes out. A failure only leaves the notes
+        to be reported (once) later; it never costs the reply."""
+        if not ids and not dropped:
+            return
+        try:
+            await game.call("ack_pending", {"ids": ids, "dropped": dropped})
+        except Exception:
+            pass
+
+    def own_note(call: PendingCall | None) -> list[str]:
+        # only a call whose action request went out can have a note in the mod
+        return [call.id] if call is not None and call.sent else []
+
+    def with_pending(fn, original):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            try:
+                await game.bridge()  # binds first, so a new session's first call reports too
+            except ModError as e:
+                raise ToolError(str(e)) from e
+            report, shown, dropped = await read_report()
+            call = None
+            if notes_on():
+                call = PendingCall(uuid.uuid4().hex, original.__name__, args_summary(original, kwargs))
+                inflight.add(call.id)
+            showing.update(shown)
+            token = CURRENT_CALL.set(call)
+            prefix = (report + "\n\n") if report else ""
+            try:
+                try:
+                    out = await fn(*args, **kwargs)
+                except ToolError as e:
+                    msg = prefix + str(e)
+                    await ack(own_note(call) + shown, dropped)
+                    raise ToolError(msg) from e
+                except Exception:
+                    # an unexpected error: its reply does not carry the report,
+                    # so the shown notes stay for the next call
+                    await ack(own_note(call), 0)
+                    raise
+                if not isinstance(out, str):
+                    await ack(own_note(call), 0)
+                    return out
+                await ack(own_note(call) + shown, dropped)
+                return prefix + out
+            finally:
+                CURRENT_CALL.reset(token)
+                if call is not None:
+                    inflight.discard(call.id)
+                showing.difference_update(shown)
+
+        wrapper.reports_interrupted_calls = True  # type: ignore[attr-defined]  # checked by the tests
+        return wrapper
+
     def tool(description: str):
         def deco(fn):
             wrapped = _tool_errors(fn)
             wrapped = with_alerts(wrapped)  # every tool surfaces ALERTS, inbox or not
             if game.cfg.inbox and fn.__name__ not in NO_INBOX:
                 wrapped = with_inbox(wrapped)
+            wrapped = with_pending(wrapped, fn)  # outermost: report first, ack last
             app.tool(name=fn.__name__, description=description)(wrapped)
             return fn
 
