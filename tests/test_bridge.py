@@ -21,14 +21,19 @@ class FakeFactorio:
         self.drop_first = drop_first  # close the connection on the first N commands, without replying
         self.commands: list[str] = []
         self.server = None
+        self.writers: set = set()
 
     async def start(self):
         self.server = await asyncio.start_server(self._client, "127.0.0.1", 0)
         return self.server.sockets[0].getsockname()[1]
 
     async def stop(self):
+        # Python 3.12+ Server.wait_closed() also waits for open client
+        # connections, so close them first or teardown hangs.
         self.server.close()
-        await self.server.wait_closed()
+        for w in list(self.writers):
+            w.close()
+        await asyncio.wait_for(self.server.wait_closed(), timeout=5)
 
     @staticmethod
     def _packet(req_id, kind, body: bytes):
@@ -36,6 +41,7 @@ class FakeFactorio:
         return struct.pack("<i", len(payload)) + payload
 
     async def _client(self, reader, writer):
+        self.writers.add(writer)
         try:
             while True:
                 (size,) = struct.unpack("<i", await reader.readexactly(4))
