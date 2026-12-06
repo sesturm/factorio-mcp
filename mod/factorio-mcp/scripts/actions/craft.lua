@@ -79,9 +79,14 @@ function M.start(task)
   local product_names, product_amounts, before, inv_before = {}, {}, {}, nil
   for _, p in ipairs(r.products or {}) do
     if p.type == "item" then
-      product_names[#product_names + 1] = p.name
-      product_amounts[p.name] = p.amount or 1
-      before[p.name] = c.get_item_count(p.name)
+      -- per-craft yield: the same rule describe_prototype reports (amount,
+      -- else amount_max, summed over repeated entries), so the server's
+      -- craft count for item_count and this one agree
+      if not product_amounts[p.name] then
+        product_names[#product_names + 1] = p.name
+        before[p.name] = c.get_item_count(p.name)
+      end
+      product_amounts[p.name] = (product_amounts[p.name] or 0) + (p.amount or p.amount_max or 1)
     end
   end
 
@@ -97,6 +102,10 @@ function M.start(task)
     local per = product_amounts[main]
     if not per or per <= 0 then per = 1 end
     task.count = math.ceil(want_items / per)
+    if task.count > MAX_COUNT then
+      error(string.format("craft: %d %s needs %d crafts; a craft job takes at most %d crafts — split it into "
+        .. "several jobs", want_items, main, task.count, MAX_COUNT))
+    end
   end
 
   local count = math.floor(tonumber(task.count) or 1)

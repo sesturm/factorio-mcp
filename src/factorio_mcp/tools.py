@@ -1601,11 +1601,22 @@ def register(app: MCPServer, game: Game) -> None:
                        wait_s: WaitS = None, replace: Replace = False) -> str:
         # piece counts -> recipe runs, all resolved before anything is queued
         craft_counts: dict[int, int] = {}
+        craft_lines: list[str] = []
         for i, s in enumerate(steps):
             if s.type == "craft" and s.item_count is not None:
                 if not s.recipe:
                     raise ValueError(f"step {i + 1}: a craft step needs a recipe")
-                craft_counts[i], _ = await craft_plan(s.recipe, None, s.item_count)
+                craft_counts[i], line = await craft_plan(s.recipe, None, s.item_count)
+                craft_lines.append(f"Step {i + 1} plan: {line}")
+        try:
+            out = await queue_plan(steps, craft_counts, wait_s, replace)
+        except (ToolError, ModError) as e:
+            if not craft_lines:
+                raise
+            raise ToolError(f"{e}\n" + "\n".join(ln.replace(" plan: ", " plan was: ", 1) for ln in craft_lines)) from e
+        return "\n".join(craft_lines + [out])
+
+    async def queue_plan(steps: list[PlanStep], craft_counts: dict[int, int], wait_s: WaitS, replace: Replace) -> str:
         b = await game.bridge()
         if any(s.clear for s in steps):
             await need_recipe_clear_mod()  # before replace drops the queue or any step runs

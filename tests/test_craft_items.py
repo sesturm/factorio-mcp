@@ -140,3 +140,17 @@ async def test_reply_puts_the_plan_first_and_keeps_it_on_failure():
 def test_plan_step_rejects_both():
     with pytest.raises(ValueError):
         T.PlanStep(type="craft", recipe="transport-belt", count=2, item_count=4)
+
+
+async def test_run_plan_reply_keeps_the_craft_plan():
+    rcon = FakeRcon(env(data=BELT), queued(7))
+    out = await reg(rcon)["run_plan"](steps=[T.PlanStep(type="craft", recipe="transport-belt", item_count=5)], wait_s=0)
+    assert out.startswith("Step 1 plan: 3 crafts of transport-belt -> 6 transport-belt")
+    assert "1 extra" in out and "3 iron-plate" in out
+    assert "Plan queued: #7 craft" in out
+
+
+async def test_run_plan_keeps_the_craft_plan_on_enqueue_failure():
+    rcon = FakeRcon(env(data=BELT), env(error="the queue is busy"))
+    out = await call(reg(rcon), "run_plan", steps=[T.PlanStep(type="craft", recipe="transport-belt", item_count=5)])
+    assert out.startswith("ERROR") and "Step 1 plan was: 3 crafts of transport-belt" in out

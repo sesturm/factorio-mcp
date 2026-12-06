@@ -283,4 +283,34 @@ c.force.recipes["two-things"] = {
 ok, err = pcall(craft.start, { recipe = "two-things", item_count = 3 })
 check(not ok and has(tostring(err), "use count"), "craft: item_count= without a main product asks for count")
 
+-- 16. an item_count past the per-job cap is refused BEFORE begin_crafting
+-- (a count is still capped as before); exactly MAX_COUNT crafts stays valid
+reset()
+c.started_return = 1000
+ok, err = pcall(craft.start, { recipe = "stone-wall", item_count = 1500 })
+check(not ok and has(tostring(err), "1000 crafts") and c.last_begin == nil,
+  "craft: item_count over the cap is refused before anything is consumed")
+reset()
+c.started_return = 1000
+task = { recipe = "stone-wall", item_count = 1000 }
+craft.start(task)
+check(task.count == 1000 and c.last_begin.count == 1000, "craft: item_count of exactly 1000 crafts is accepted")
+reset()
+c.started_return = 2001
+ok, err = pcall(craft.start, { recipe = "small-electric-pole", item_count = 2001 })
+check(not ok and c.last_begin == nil, "craft: 2001 poles = 1001 crafts is refused")
+
+-- 17. a ranged product without amount counts amount_max per craft, the same
+-- rule describe_prototype reports (so server and mod agree on the crafts)
+reset()
+c.force.recipes["ranged"] = {
+  enabled = true, category = "crafting", name = "ranged",
+  ingredients = {},
+  products = { { type = "item", name = "ranged", amount_min = 1, amount_max = 3 } },
+}
+c.started_return = 2
+task = { recipe = "ranged", item_count = 5, count = 2 }
+craft.start(task)
+check(task.count == 2 and c.last_begin.count == 2, "craft: amount_min=1/amount_max=3, item_count=5 -> 2 crafts")
+
 os.exit(failures == 0 and 0 or 1)
