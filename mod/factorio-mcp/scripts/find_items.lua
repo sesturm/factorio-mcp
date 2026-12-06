@@ -54,7 +54,8 @@ local function stack_count(stack, name, quality)
   pcall(function()
     if stack and stack.valid_for_read and stack.name == name then
       local q = stack.quality
-      q = type(q) == "table" and q.name or q or "normal"
+      if q ~= nil and type(q) ~= "string" then q = q.name end -- LuaQualityPrototype is userdata
+      q = q or "normal"
       if q == quality then n = stack.count end
     end
   end)

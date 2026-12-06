@@ -91,10 +91,9 @@ end
 -- move up to n of key from the character into inv; returns how many
 local function move(c, inv, key, n)
   if not inv then return 0 end
-  local name, quality = items.parse(key)
   local put = 0
-  pcall(function() put = inv.insert({ name = name, quality = quality, count = n }) end)
-  if put > 0 then c.remove_item({ name = name, quality = quality, count = put }) end
+  -- stack by stack: a magazine keeps its remaining rounds
+  pcall(function() put = items.move_from_character(c, inv, key, n) end)
   return put
 end
 

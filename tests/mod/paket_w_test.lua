@@ -32,7 +32,9 @@ local function inventory(size, accepts)
   local slots = {}
   local inv = {}
   for i = 1, size do
-    slots[i] = { valid_for_read = false }
+    local s = { valid_for_read = false }
+    s.clear = function() s.valid_for_read, s.name, s.count = false, nil, nil end
+    slots[i] = s
   end
   setmetatable(inv, { __index = function(_, k) if type(k) == "number" then return slots[k] end end, __len = function() return size end })
   inv.insert = function(st)

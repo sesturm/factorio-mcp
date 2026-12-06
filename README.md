@@ -48,6 +48,8 @@ Otherwise run `uv run factorio-mcp package-mod`, copy `dist/factorio-mcp_<versio
 
 Humans who join the server need the same mod version installed, because it isn't on the mod portal.
 
+The release version is the mod's (`mod/factorio-mcp/info.json`); the Python package version in `pyproject.toml` stays at 0.1.0 and is not bumped per release.
+
 **Mod settings** (runtime, map settings):
 
 | Setting | Default | Meaning |

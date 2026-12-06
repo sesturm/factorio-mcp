@@ -10,11 +10,24 @@ local M = {}
 local TYPE_PHRASE = { gun = "a gun", ammo = "ammo", armor = "armor" }
 
 -- Return leftovers to the main inventory; anything that doesn't fit spills.
-local function give_back(c, main, name, count)
-  local inserted = main.insert({ name = name, count = count })
+local function give_back(c, main, name, count, quality)
+  local inserted = main.insert({ name = name, count = count, quality = quality })
   if inserted < count then
-    items.give(c, { name = name, count = count - inserted }) -- on the ground, never onto a belt
+    items.give(c, { name = name, count = count - inserted, quality = quality }) -- on the ground, never onto a belt
   end
+end
+
+-- The first main-inventory stack holding `name` (any quality), or nil.
+-- Equipping swaps this very stack into the slot (swap_stack / transfer_stack)
+-- instead of removing and re-creating it by name: an armor keeps its
+-- equipment grid, a magazine its rounds, every item its quality
+-- (WERKZEUG-TODO 33: re-created armor came out with an empty grid).
+local function main_stack(main, name)
+  for i = 1, #main do
+    local st = main[i]
+    if st.valid_for_read and st.name == name then return st end
+  end
+  return nil
 end
 
 local function checked_item(name, wanted_type)
@@ -53,24 +66,20 @@ local function equip_gun(c, main, name)
       break
     end
   end
-  local old
   if not target then
     target = 1
     pcall(function()
       local idx = c.selected_gun_index
       if type(idx) == "number" and idx >= 1 and idx <= #gun_inv then target = idx end
     end)
-    local s = gun_inv[target]
-    old = { name = s.name, count = s.count }
   end
-  main.remove({ name = name, count = 1 })
+  -- the old gun (if any) lands in the main slot the new one came from
+  local src = main_stack(main, name)
   local placed = false
-  pcall(function() placed = gun_inv[target].set_stack({ name = name, count = 1 }) end)
+  pcall(function() placed = src and gun_inv[target].swap_stack(src) end)
   if not placed then
-    main.insert({ name = name, count = 1 })
     error("couldn't put the " .. name .. " into a gun slot — the slot refused it")
   end
-  if old then give_back(c, main, old.name, old.count) end
   return target
 end
 
@@ -99,28 +108,29 @@ local function equip_ammo(c, main, name, stack_size, gun_slot)
     error("I don't have any " .. name .. " in my inventory — craft some first")
   end
 
-  local old
+  if current >= stack_size then return end -- already holding a full stack of this ammo
+  local refused = "the " .. name .. " wouldn't go into the ammo slot — is it the right ammo for your gun?"
   if stack.valid_for_read and stack.name ~= name then
-    old = { name = stack.name, count = stack.count }
+    -- different ammo loaded: swap it out (it lands in the main slot the new
+    -- magazines came from)
+    local src = main_stack(main, name)
+    local ok = false
+    pcall(function() ok = src and stack.swap_stack(src) end)
+    if not ok then error(refused) end
   end
-
-  local n = math.min(have, stack_size - current)
-  if n <= 0 then return end -- already holding a full stack of this ammo
-  main.remove({ name = name, count = n })
-  local placed = false
-  pcall(function()
-    if current > 0 then
-      stack.count = current + n
-      placed = true
-    else
-      placed = stack.set_stack({ name = name, count = n })
-    end
-  end)
-  if not placed then
-    main.insert({ name = name, count = n })
-    error("the " .. name .. " wouldn't go into the ammo slot — is it the right ammo for your gun?")
+  -- top up from the main inventory, stack by stack (rounds and quality kept)
+  local loaded_any = stack.valid_for_read and stack.name == name and stack.count > current
+  for _ = 1, #main do
+    if stack.valid_for_read and stack.count >= stack_size then break end
+    local src = main_stack(main, name)
+    if not src then break end
+    local before = stack.valid_for_read and stack.count or 0
+    pcall(function() stack.transfer_stack(src) end)
+    local after = stack.valid_for_read and stack.count or 0
+    if after <= before then break end
+    loaded_any = true
   end
-  if old then give_back(c, main, old.name, old.count) end
+  if not loaded_any then error(refused) end
 end
 
 local function equip_armor(c, main, name)
@@ -133,19 +143,15 @@ local function equip_armor(c, main, name)
   if main.get_item_count(name) == 0 then
     error("I don't have a " .. name .. " in my inventory — craft or pick one up first")
   end
-  local old
-  if stack.valid_for_read then
-    old = { name = stack.name, count = stack.count }
-  end
-  main.remove({ name = name, count = 1 })
+  -- Swap, don't re-create: the armor keeps its equipment grid, and the old
+  -- armor (with its own grid) lands in the main slot the new one came from.
+  -- Swapping armor can shrink the main inventory; the game spills overflow.
+  local src = main_stack(main, name)
   local placed = false
-  pcall(function() placed = stack.set_stack({ name = name, count = 1 }) end)
+  pcall(function() placed = src and stack.swap_stack(src) end)
   if not placed then
-    main.insert({ name = name, count = 1 })
     error("couldn't put the " .. name .. " into the armor slot — the slot refused it")
   end
-  -- Swapping armor can shrink the main inventory; overflow spills next to me.
-  if old then give_back(c, main, old.name, old.count) end
 end
 
 
@@ -212,7 +218,7 @@ local function take_equipment(c, main)
     if type(v) == "table" then name, quality, count = v.name, v.quality, v.count
     else name, count = k, v end
     if name and count and count > 0 then
-      give_back(c, main, name, count)
+      give_back(c, main, name, count, quality)
       moved[#moved + 1] = string.format("%d %s", count, items.key(name, quality))
     end
   end

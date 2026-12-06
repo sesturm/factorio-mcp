@@ -1,5 +1,7 @@
 [project]
 name = "factorio-mcp"
+# Python package version, not bumped per release: the release version is the
+# mod's (mod/factorio-mcp/info.json), which the server checks via TOOL_MIN_MOD.
 version = "0.1.0"
 description = "Policy-free MCP server that lets one AI agent control one Factorio character, fairly (no cheats), over RCON"
 readme = "README.md"

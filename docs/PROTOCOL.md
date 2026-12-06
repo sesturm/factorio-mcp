@@ -111,7 +111,7 @@ Task types:
 - movement: `walk_to`, `drive_to`, `follow_player`
 - resources and crafting: `mine`, `craft`
 - placing and configuring: `place`, `rotate`, `set_recipe`
-- inventory transfers: `insert`, `extract`
+- inventory transfers: `insert`, `extract` (0.3.6: inventories move stack by stack — the LuaItemStack itself is inserted, so an armor keeps its equipment grid, a blueprint its contents, a magazine its rounds, every item its quality; only what the destination accepts leaves the source. `equip` swaps the stack into the slot the same way. Belt items still move by name and count.)
 - ground: `pick_up` — collect item-entities within a `radius` (≤25) of a `target` (default: where the character stands), walking over them into the inventory; characters do not collect by walking past
 - building: `build_plan`, `build_blueprint`, `deconstruct`
 - combat and upkeep: `fight`, `defend_area`, `keep_fueled`, `service_vehicle` (0.3.5)

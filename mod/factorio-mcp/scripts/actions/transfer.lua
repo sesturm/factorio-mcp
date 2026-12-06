@@ -183,9 +183,14 @@ function M.insert.tick(task)
     local n = math.min(it.count, have)
     local inserted = 0
     if n > 0 then
-      inserted = entity_insert(e, items.spec(it.name, n))
-      if inserted > 0 then
-        c.remove_item(items.spec(it.name, inserted))
+      if BELTS[e.type] then
+        inserted = belt_insert(e, items.spec(it.name, n))
+        if inserted > 0 then
+          c.remove_item(items.spec(it.name, inserted))
+        end
+      else
+        -- stack by stack, so an armor keeps its grid, a blueprint its contents
+        inserted = items.move_from_character(c, e, it.name, n)
       end
     end
     total = total + inserted
@@ -230,30 +235,62 @@ function M.extract.start(task)
   end
 end
 
--- Move `count` of `name` from an entity/inventory into the companion;
--- overflow that doesn't fit goes straight back. Returns kept, removed.
+-- Every inventory of the entity, module slots included (a named extract may
+-- ask for modules); a corpse has one, a car several.
+local function entity_inventories(e)
+  local out = {}
+  pcall(function()
+    for i = 1, e.get_max_inventory_index() do
+      local inv = e.get_inventory(i)
+      if inv then out[#out + 1] = inv end
+    end
+  end)
+  return out
+end
+
+-- How many of `key` the inventories hold, capped at `count`.
+local function available(invs, key, count)
+  local n = 0
+  for _, inv in ipairs(invs) do n = n + items.count(inv, key) end
+  return math.min(n, count)
+end
+
+-- Move `count` of `name` from an entity/inventory into the companion.
+-- Returns kept, removed — removed is what the source had of it (up to
+-- `count`), so removed > kept means my inventory ran full. Inventories move
+-- stack by stack (items.move): an armor keeps its equipment grid, a
+-- blueprint its contents, a magazine its rounds. Only belt items are taken
+-- off and the overflow put back.
 -- (LuaObjects error on unknown members, so the source kind is explicit.)
 local function pull(c, source, is_inventory, key, count)
-  local removed
-  if is_inventory then
-    removed = source.remove(items.spec(key, count))
-  elseif BELTS[source.type] then
-    removed = belt_extract(source, key, count)
-  else
-    removed = source.remove_item(items.spec(key, count))
-  end
-  if removed == 0 then return 0, 0 end
   -- into the main inventory: the character's own insert would load ammo
   -- straight into the gun's ammo slot
   local main = c.get_main_inventory()
-  local kept = (main or c).insert(items.spec(key, removed))
+  local dst = main or c
+  if is_inventory or not BELTS[source.type] then
+    local invs = is_inventory and { source } or entity_inventories(source)
+    if #invs > 0 then
+      local had = available(invs, key, count)
+      local kept = 0
+      for _, inv in ipairs(invs) do
+        if kept >= had then break end
+        kept = kept + items.move(inv, dst, key, had - kept)
+      end
+      return kept, had
+    end
+    -- no inventory to walk: the entity's own remove_item, by spec
+    local removed = source.remove_item(items.spec(key, count))
+    if removed == 0 then return 0, 0 end
+    local kept = dst.insert(items.spec(key, removed))
+    if kept < removed then entity_insert(source, items.spec(key, removed - kept)) end
+    return kept, removed
+  end
+  local removed = belt_extract(source, key, count)
+  if removed == 0 then return 0, 0 end
+  local kept = dst.insert(items.spec(key, removed))
   if kept < removed then
     -- give back what didn't fit (belts refuse LuaEntity.insert: use their lanes)
-    if is_inventory then
-      source.insert(items.spec(key, removed - kept))
-    else
-      entity_insert(source, items.spec(key, removed - kept))
-    end
+    entity_insert(source, items.spec(key, removed - kept))
   end
   return kept, removed
 end
@@ -380,7 +417,7 @@ function M.extract.tick(task)
         if st and st.valid_for_read and (not want or want[st.name]) then
           matched = matched + 1
           local name, count = st.name, st.count
-          local put = main.insert({ name = name, count = count, quality = st.quality })
+          local put = main.insert(st) -- the stack itself: an armor keeps its grid
           if put >= count then g.destroy() elseif put > 0 then st.count = count - put end
           if put > 0 then got[name] = (got[name] or 0) + put total = total + put end
         end
