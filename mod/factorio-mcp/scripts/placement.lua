@@ -119,6 +119,20 @@ local RAIL = { ["straight-rail"] = true, ["curved-rail-a"] = true, ["curved-rail
   ["elevated-curved-rail-a"] = true, ["elevated-curved-rail-b"] = true, ["elevated-half-diagonal-rail"] = true }
 M.RAIL_TYPES = RAIL
 
+-- The first entity in `list` that `accept` takes, rails last: rails are the
+-- floor under rolling stock, so "what stands at this point" is the wagon an
+-- inserter loads, not the straight-rail under it.
+function M.first_off_rails(list, accept)
+  local rail
+  for _, e in ipairs(list) do
+    if (not accept or accept(e)) then
+      if not RAIL[e.type] then return e end
+      rail = rail or e
+    end
+  end
+  return rail
+end
+
 function M.occupant(c, entity_name, pos, direction)
   local proto = prototypes.entity[entity_name]
   if not proto then return nil end

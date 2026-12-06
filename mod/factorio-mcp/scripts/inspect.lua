@@ -253,10 +253,11 @@ local function locate(params)
   vision.require_known(surface, c.force, target, "what is there")
 
   -- Preference order: buildings/machines > resources > characters. A chest
-  -- standing on an ore tile must resolve to the chest, not the ore under it.
+  -- standing on an ore tile must resolve to the chest, not the ore under it,
+  -- and a locomotive or wagon on rails to the train, not the rail under it.
   local candidates = vision.filter_perceivable(
     surface.find_entities_filtered({ position = target, radius = SEARCH_RADIUS }), surface, c.force)
-  local best, note = approach.pick_entity(candidates, target,
+  local best, note = approach.pick_on_rails(candidates, target,
     function(e) return e.type ~= "character" and e.type ~= "resource" end)
   local best_res = approach.pick_entity(candidates, target, function(e) return e.type == "resource" end)
   local best_char = approach.pick_entity(candidates, target, function(e) return e.type == "character" end)
@@ -267,6 +268,36 @@ local function locate(params)
       SEARCH_RADIUS, target.x, target.y))
   end
   return entity, best and note or nil
+end
+
+local function train_state_name(state)
+  for name, value in pairs(defines.train_state or {}) do
+    if value == state then return name end
+  end
+  return state ~= nil and tostring(state) or nil
+end
+
+-- Rolling stock: which train it belongs to, how many cars that train has and
+-- where this one sits in it (1 = front). Two cars with the same train id are
+-- coupled; a wagon that is car 1 of 1 stands alone.
+local function collect_train(e)
+  local info
+  pcall(function()
+    local t = e.train
+    if not t then return end
+    local cars = t.carriages or {}
+    local index
+    for i, car in ipairs(cars) do
+      if car == e or (e.unit_number and car.unit_number == e.unit_number) then
+        index = i
+        break
+      end
+    end
+    info = { id = t.id, carriages = #cars, position = index }
+    pcall(function() info.state = train_state_name(t.state) end)
+    pcall(function() info.manual = t.manual_mode end)
+  end)
+  return info
 end
 
 local function inspect_one(params)
@@ -323,6 +354,17 @@ local function inspect_one(params)
   end)
 
   if e.type == "resource" then out.amount = e.amount end
+
+  local train = collect_train(e)
+  if train then
+    out.train = train
+    -- rolling stock reports direction 0 whichever way it points; its
+    -- orientation (0 = north, 0.25 = east) is the truth
+    pcall(function()
+      local o = e.orientation
+      if type(o) == "number" then out.direction = math.floor(o * 16 + 0.5) % 16 end
+    end)
+  end
 
   -- Mining drills: the resource under the drill and how much is left in its
   -- mining area.

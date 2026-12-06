@@ -159,7 +159,7 @@ function M.start(task)
     -- point names): demolishing the nearest neighbour of an empty tile
     -- destroyed good belts one after another.
     local candidates = c.surface.find_entities_filtered({ position = task.target, radius = 2, force = c.force })
-    local best, note, inside = approach.pick_entity(candidates, task.target, function(e) return M.is_demolishable(e, c) end)
+    local best, note, inside = approach.pick_on_rails(candidates, task.target, function(e) return M.is_demolishable(e, c) end)
     if not best then
       error(string.format("no building of ours within 2 tiles of (%.1f, %.1f)",
         task.target.x, task.target.y))

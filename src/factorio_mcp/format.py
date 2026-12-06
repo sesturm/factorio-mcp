@@ -113,6 +113,18 @@ def inspect(e: dict[str, Any]) -> str:
     parts.append(f"{e['name']} ({e.get('type')}) at ({e['position']['x']}, {e['position']['y']}){facing}.")
     if e.get("note"):
         parts.append(f"NOTE: {e['note']}.")
+    tr = e.get("train")
+    if isinstance(tr, dict):
+        n = tr.get("carriages")
+        where = f"car {tr['position']} of {n}" if tr.get("position") is not None else f"{n} car(s)"
+        if n == 1:
+            where += " (not coupled to anything)"
+        bits = [where]
+        if tr.get("state"):
+            bits.append(f"state {str(tr['state']).replace('_', ' ')}")
+        if tr.get("manual") is not None:
+            bits.append("manual" if tr["manual"] else "automatic")
+        parts.append(f"Train {tr.get('id')}: " + ", ".join(bits) + ".")
     if e.get("health") is not None:
         parts.append(f"Health {e['health']}.")
     if e.get("status"):

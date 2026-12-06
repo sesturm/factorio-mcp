@@ -125,3 +125,28 @@ def test_splitter_inspect_shows_filter():
                     splitter={"input_priority": "left", "output_priority": "left", "filter": "coal", "direction": 4})
     out = fmt_inspect(e)
     assert "input priority left (north), output priority left (north), filter coal." in out
+
+
+def rolling_stock(**over):
+    e = {"name": "cargo-wagon", "type": "cargo-wagon", "position": {"x": 38.4, "y": -123}, "direction": 4,
+         "train": {"id": 7, "carriages": 2, "position": 2, "state": "wait_station", "manual": False}}
+    e.update(over)
+    return e
+
+
+def test_rolling_stock_inspect_names_its_train():
+    # #18: inspect on a wagon says which train it belongs to and where it sits,
+    # so coupling can be checked (same train id = coupled)
+    out = fmt_inspect(rolling_stock())
+    assert "Train 7: car 2 of 2, state wait station, automatic." in out
+
+
+def test_lone_wagon_inspect_says_it_is_not_coupled():
+    out = fmt_inspect(rolling_stock(train={"id": 8, "carriages": 1, "position": 1, "state": "manual_control",
+                                            "manual": True}))
+    assert "Train 8: car 1 of 1 (not coupled to anything), state manual control, manual." in out
+
+
+def test_inspect_without_train_has_no_train_line():
+    out = fmt_inspect(rolling_stock(train=None))
+    assert "Train" not in out

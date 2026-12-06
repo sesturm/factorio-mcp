@@ -149,18 +149,22 @@ function M.pick_entity(candidates, pos, accept)
   return inside or near, note, inside ~= nil
 end
 
-function M.find_entity_near(c, pos, radius)
-  local candidates = c.surface.find_entities_filtered({ position = pos, radius = radius or 1.5 })
-  local function accept(e) return e ~= c and not SKIP_TYPES[e.type] end
-  -- Rails are floor: a locomotive or wagon standing on them is what a point
-  -- on the train means (inserting fuel used to hit "the straight-rail
-  -- wouldn't accept coal"). Rails still win where nothing else covers the point.
+-- pick_entity with rails as floor: a locomotive, wagon or car standing on
+-- rails is what a point on it means (inserting fuel used to hit "the
+-- straight-rail wouldn't accept coal", inspect reported the rail with
+-- "took the first"). Rails still win where nothing else covers the point.
+function M.pick_on_rails(candidates, pos, accept)
   local rails = placement.RAIL_TYPES or {}
   local e, note, inside = M.pick_entity(candidates, pos, function(x)
-    return accept(x) and not rails[x.type]
+    return (not accept or accept(x)) and not rails[x.type]
   end)
   if inside then return e, note, inside end
   return M.pick_entity(candidates, pos, accept)
+end
+
+function M.find_entity_near(c, pos, radius)
+  local candidates = c.surface.find_entities_filtered({ position = pos, radius = radius or 1.5 })
+  return M.pick_on_rails(candidates, pos, function(e) return e ~= c and not SKIP_TYPES[e.type] end)
 end
 
 return M

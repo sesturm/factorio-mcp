@@ -367,7 +367,9 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Details of entities near map positions (searched within 1.5 tiles; explored ground only; other forces only "
           "while visible): type, status, recipe, crafting progress, inventories, fuel burning, energy buffer (kJ), belt "
-          "contents, fluids, and for mining drills the ore left in their mining area. Up to 16 per call.")
+          "contents, fluids, for mining drills the ore left in their mining area, and for locomotives and wagons their "
+          "train (id, car count, place in the train: same id = coupled). A train standing on rails wins over the rails. "
+          "Up to 16 per call.")
     async def inspect_entity(
         x: float | None = None,
         y: float | None = None,
