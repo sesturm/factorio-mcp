@@ -278,6 +278,35 @@ def test_summary_notes_cut_digests():
         "ALERTS (2 changes during this call, net): a-b 2 (+2 since your last call), smaller changes not itemized"]
 
 
+def test_summary_hidden_middle_change_keeps_true_net():
+    # no-power 0 -> 1 -> 2 -> 1, the middle step hidden by '+N more':
+    # summing the shown deltas would give 0; the boundary counts give +1.
+    lines = [
+        "ALERTS: no-power 1 (+1 since your last call)",
+        "ALERTS: a-b 50 (+50 since your last call), +1 more",
+        "ALERTS: no-power 1 (-1 since your last call)",
+    ]
+    line = summarize_alerts(lines)[0]
+    assert "no-power 1 (≈+1)" in line
+    assert "back where they were" not in line
+
+
+def test_summary_threshold_hidden_step_not_called_a_return():
+    # threshold 5: 0 -> 5 -> 8 (hidden, +3) -> 3; shown deltas +5 and -5
+    lines = ["ALERTS: no-power 5 (+5 since your last call)", "ALERTS: no-power 3 (-5 since your last call)"]
+    line = summarize_alerts(lines)[0]
+    assert "no-power 3 (≈+3 since your last call)" in line
+    assert "back where they were" not in line
+    assert "report threshold" in line
+
+
+def test_summary_cancelled_but_cut_is_not_claimed_exact():
+    lines = ["ALERTS: a-b 4 (+4 since your last call), +3 more", "ALERTS: a-b 0 (-4 since your last call)"]
+    line = summarize_alerts(lines)[0]
+    assert "back where they were at your last call" not in line
+    assert "not itemized" in line
+
+
 def test_summary_unknown_format_falls_back_to_last_line():
     lines = [LINE, "ALERTS: something new and strange"]
     assert summarize_alerts(lines) == ["ALERTS: something new and strange"]

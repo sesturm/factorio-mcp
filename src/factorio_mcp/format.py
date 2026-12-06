@@ -487,12 +487,22 @@ ALERT_MAX_ITEMS = 5
 
 def summarize_alerts(lines: list[str]) -> list[str]:
     """One ALERTS line for the digests one tool call collected. A single
-    digest passes through unchanged; several become 'final count (net change
-    since your last call)' per category, largest movers first. A digest in an
-    unknown format makes it fall back to the last line rather than guess."""
+    digest passes through unchanged; several become 'final count (net change)'
+    per category, largest movers first. A digest in an unknown format makes it
+    fall back to the last line rather than guess.
+
+    Digests are not a complete history: the mod advances every category's
+    baseline on each response but only itemizes changes at or above a
+    threshold, and cuts the list after a few items ('+N more'). So the net is
+    taken from boundary counts — final count minus the count before the
+    category's first reported change — not from summing the reported deltas.
+    Where the reported deltas don't add up to that (a change was hidden), the
+    net is marked '≈', and 'back where they were' is only claimed when nothing
+    was hidden."""
     if len(lines) <= 1:
         return list(lines)
-    net: dict[str, int] = {}
+    start: dict[str, int] = {}
+    deltas: dict[str, int] = {}
     final: dict[str, int] = {}
     order: list[str] = []
     trailer: str | None = None
@@ -504,11 +514,12 @@ def summarize_alerts(lines: list[str]) -> list[str]:
         for part in line[len("ALERTS: "):].split(", "):
             m = _ALERT_ITEM.match(part)
             if m:
-                cat = m["cat"]
-                if cat not in net:
+                cat, n, d = m["cat"], int(m["n"]), int(m["d"])
+                if cat not in start:
                     order.append(cat)
-                net[cat] = net.get(cat, 0) + int(m["d"])
-                final[cat] = int(m["n"])
+                    start[cat] = n - d
+                deltas[cat] = deltas.get(cat, 0) + d
+                final[cat] = n
                 continue
             if _ALERT_MORE.match(part):
                 cut = True
@@ -518,17 +529,25 @@ def summarize_alerts(lines: list[str]) -> list[str]:
                 continue
             return [lines[-1]]
         trailer = trailer_here  # the back-pressure count as of the latest digest
+    net = {c: final[c] - start[c] for c in order}
+    approx = {c for c in order if deltas[c] != net[c]}
     moved = sorted((c for c in order if net[c] != 0), key=lambda c: (-abs(net[c]), c))
     parts = []
     for i, cat in enumerate(moved):
         if i == ALERT_MAX_ITEMS:
             parts.append(f"+{len(moved) - ALERT_MAX_ITEMS} more")
             break
-        parts.append(f"{cat} {final[cat]} ({net[cat]:+d}{' since your last call' if i == 0 else ''})")
+        mark = "≈" if cat in approx else ""
+        parts.append(f"{cat} {final[cat]} ({mark}{net[cat]:+d}{' since your last call' if i == 0 else ''})")
     if not parts:
-        parts.append("back where they were at your last call")
-    if cut:
+        if cut or approx:
+            parts.append("reported counts are back where they started, but some changes were not itemized")
+        else:
+            parts.append("back where they were at your last call")
+    elif cut:
         parts.append("smaller changes not itemized")
+    if approx and parts and not parts[0].startswith("reported counts"):
+        parts.append("≈ = some intermediate changes were below the report threshold")
     if trailer:
         parts.append(trailer)
     return [f"ALERTS ({len(lines)} changes during this call, net): " + ", ".join(parts)]
