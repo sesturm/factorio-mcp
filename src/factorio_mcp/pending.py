@@ -36,7 +36,7 @@ from pydantic import BaseModel
 
 from . import format as fmt
 from .bridge import CURRENT_CALL, NOTES_MIN_MOD, ModError, PendingCall, as_list
-from .rcon import EXCHANGE_STARTED
+from .rcon import EXCHANGE_STARTED, REQUIRE_CONNECTION
 
 MIN_MOD: tuple[int, ...] = NOTES_MIN_MOD
 ARGS_MAX = 200  # bytes of the argument summary; the mod cuts at the same (scripts/pending.lua ARGS_MAX)
@@ -115,6 +115,7 @@ class Ticket:
     shown: list[str] = field(default_factory=list)
     dropped: int = 0  # >0 only for the call that owns the dropped count
     generation: int | None = None  # the binding that read it (only that one acks the dropped count)
+    connection: int | None = None  # the RCON connection it was read on (likewise)
 
     def prefix(self) -> str:
         return (self.report + "\n\n") if self.report else ""
@@ -174,6 +175,7 @@ class Notes:
             return
         t.report, t.shown, t.dropped = report, shown, dropped
         t.generation = b.bind_generation if b is not None else None
+        t.connection = getattr(getattr(b, "rcon", None), "generation", None)
 
     def bound(self) -> Any:
         getter = getattr(self.game, "bound_bridge", None)
@@ -206,14 +208,21 @@ class Notes:
         dropped = 0
         if shown:
             ids += t.shown
+            # The count is only known for the save and connection that read
+            # it: after a rebind or a reconnect (a restored save may still
+            # know this session) it may be another history. Then it stays,
+            # to be shown again (at least once).
             if t.generation is not None and t.generation == b.bind_generation:
                 dropped = t.dropped
         if not ids and not dropped:
             return
         started = asyncio.Event()  # set by RconClient.exec when the ack goes on the wire
+        same_connection = t.connection if dropped else None
 
         async def send() -> Any:
             EXCHANGE_STARTED.set(started)
+            if same_connection is not None:
+                REQUIRE_CONNECTION.set(same_connection)  # else exec refuses: nothing acked, all shown again
             return await b.call_once("ack_pending", {"ids": ids, "dropped": dropped})
 
         task = asyncio.ensure_future(send())

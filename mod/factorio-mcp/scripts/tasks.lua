@@ -184,7 +184,11 @@ function M.enqueue(params)
   if rid then
     storage.tasks.request_ids = storage.tasks.request_ids or {}
     local prev = storage.tasks.request_ids[rid]
-    if prev then return { task_id = prev.task_id, companion = name, cancelled = prev.cancelled, duplicate = true } end
+    if prev then
+      -- replaced: the first attempt's count (its reply was lost, the client never saw it)
+      return { task_id = prev.task_id, companion = name, cancelled = prev.cancelled, replaced = prev.replaced,
+        duplicate = true }
+    end
   end
   local replaced
   if params.replace then
@@ -207,13 +211,15 @@ function M.enqueue(params)
   local fc = storage.tasks.failed_chains
   if task.chain and fc and fc[task.chain] then
     record(task, "cancelled", "skipped: an earlier step of the same plan failed")
-    if rid then storage.tasks.request_ids[rid] = { task_id = task.id, cancelled = true, tick = game.tick } end
+    if rid then
+      storage.tasks.request_ids[rid] = { task_id = task.id, cancelled = true, replaced = replaced, tick = game.tick }
+    end
     return { task_id = task.id, companion = name, cancelled = true, replaced = replaced }
   end
 
   local l = lane(name)
   l.queue[#l.queue + 1] = task
-  if rid then storage.tasks.request_ids[rid] = { task_id = task.id, tick = game.tick } end
+  if rid then storage.tasks.request_ids[rid] = { task_id = task.id, replaced = replaced, tick = game.tick } end
   -- replaced: how many running/queued jobs replace=true cancelled (0.4.0)
   return { task_id = task.id, companion = name, replaced = replaced }
 end

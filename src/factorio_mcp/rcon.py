@@ -23,6 +23,9 @@ MAX_PACKET = 8 * 1024 * 1024
 # Set by a caller that must know whether its command went on the wire (the
 # reply-pending ack, src/factorio_mcp/pending.py): exec sets the event right
 # before it writes the command, after it got the connection.
+# REQUIRE_CONNECTION: the command may only go out on the connection of that
+# generation; on any other (or none) exec refuses before sending (sent=False).
+REQUIRE_CONNECTION: ContextVar[int | None] = ContextVar("factorio_mcp_require_connection", default=None)
 EXCHANGE_STARTED: ContextVar[asyncio.Event | None] = ContextVar("factorio_mcp_exchange_started", default=None)
 
 
@@ -46,6 +49,9 @@ class RconClient:
         self._writer: asyncio.StreamWriter | None = None
         self._lock = asyncio.Lock()
         self._next_id = 1
+        # Bumped by every new connection: a caller can tell whether two
+        # exchanges ran on the same one (the reply-pending dropped count).
+        self.generation = 0
 
     @property
     def connected(self) -> bool:
@@ -87,6 +93,7 @@ class RconClient:
                     continue  # some servers send an empty RESPONSE_VALUE first
                 if req_id == -1:
                     raise RconError("RCON auth failed — wrong password?")
+                self.generation += 1
                 return
         except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError) as e:
             self.close()
@@ -102,6 +109,9 @@ class RconClient:
         connection, so the next command never reads that reply's rest."""
         async with self._lock:
             try:
+                need = REQUIRE_CONNECTION.get()
+                if need is not None and (need != self.generation or not self.connected):
+                    raise RconError("the RCON connection changed", sent=False)
                 if not self.connected:
                     await self.connect()
                 assert self._writer is not None

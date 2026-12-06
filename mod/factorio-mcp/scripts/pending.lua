@@ -133,7 +133,9 @@ function M.after(name, p, method, result)
         if #n.jobs < M.MAX_JOBS then n.jobs[#n.jobs + 1] = id end
       end
     end
-    n.cancelled = n.cancelled + (tonumber(result.replaced) or 0)
+    if not result.duplicate then -- a duplicate repeats the count the first attempt recorded here
+      n.cancelled = n.cancelled + (tonumber(result.replaced) or 0)
+    end
     return
   elseif method == "cancel" then
     n.cancelled = n.cancelled + (tonumber(result.cancelled) or 0)

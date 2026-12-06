@@ -56,6 +56,7 @@ class FakeMod:
         self.refuse_once: set[str] = set()  # binding check fails once (the session lost the character)
         self.binds = 0
         self.tick = 1000
+        self.request_ids: dict[str, dict] = {}
 
     def _note(self, who, p):
         if not self.has_notes or not isinstance(p, dict) or not p.get("id"):
@@ -91,7 +92,9 @@ class FakeMod:
         except KeyError as e:
             return {"ok": False, "error": f"unknown job #{e}"}
         if note is not None:
-            if method == "enqueue":
+            if method == "enqueue" and data.get("duplicate"):
+                pass  # the first attempt recorded it
+            elif method == "enqueue":
                 if data["task_id"] not in note["jobs"]:
                     note["jobs"].append(data["task_id"])
                     note["jobs_total"] += 1
@@ -117,6 +120,15 @@ class FakeMod:
         return {"events": [], "last_id": 0}
 
     def m_enqueue(self, p):
+        rid = p.get("request_id")
+        if rid and rid in self.request_ids:  # a re-sent request: the first attempt's answer
+            return dict(self.request_ids[rid], duplicate=True)
+        out = self._enqueue(p)
+        if rid:
+            self.request_ids[rid] = out
+        return out
+
+    def _enqueue(self, p):
         replaced = None
         if p.get("replace"):
             replaced = 0
@@ -196,6 +208,7 @@ class ModRcon:
         self.hold_at: dict[str, tuple[int, asyncio.Event]] = {}  # the n-th call's reply (1-based) waits
         self.empty: set[str] = set()  # the game ran it but the reply is empty
         self.queued: dict[str, asyncio.Event] = {}  # the request waits for the connection until the event
+        self.lose_once: set[str] = set()  # the game runs it, the reply is lost (the connection drops)
 
     def seen(self, method) -> asyncio.Event:
         return self.arrived.setdefault(method, asyncio.Event())
@@ -215,6 +228,10 @@ class ModRcon:
             raise RconError("cannot connect to RCON", sent=False)
         reply = self.mod.handle(method, params)
         self.seen(method).set()
+        if method in self.lose_once:
+            self.lose_once.discard(method)
+            from factorio_mcp.rcon import RconError
+            raise RconError("connection reset", sent=True)
         gate = self.gates.get(method) or self.hold_once.pop(method, None)
         nth = self.hold_at.get(method)
         if gate is None and nth is not None and self.methods().count(method) == nth[0]:
@@ -1146,3 +1163,62 @@ async def test_an_error_after_a_replace_keeps_the_note():
         await reg["walk_to"](x=3, y=4, wait_s=5, replace=True)
     head = (await reg["check_inventory"]()).split("\n\n")[0]
     assert "replace=True" in head and "cancelled 1 of your running/queued job(s)" in head
+
+
+# ----------------------------------------------------- review round 3 (#70)
+
+async def test_a_replayed_replace_still_keeps_the_note_on_error(monkeypatch):
+    """The reply to an enqueue with replace=true is lost; the re-sent request
+    is answered as duplicate. Its replaced count still reaches the bridge,
+    so the error reply does not ack the note."""
+    monkeypatch.setattr(B, "RETRY_DELAYS_S", (0,))
+    mod = FakeMod()
+    reg, game, rcon = session(mod)
+    await reg["walk_to"](x=1, y=1)  # job #1 running
+    orig = mod._enqueue
+
+    def failing(p):
+        out = orig(p)
+        mod.jobs[out["task_id"]].update(status="failed", detail="no path")
+        return out
+
+    mod._enqueue = failing
+    rcon.lose_once.add("enqueue")
+    with pytest.raises(ToolError, match="Job #2"):
+        await reg["walk_to"](x=3, y=4, wait_s=5, replace=True)
+    assert rcon.methods().count("enqueue") == 3  # the first walk_to, the lost one, its replay
+    head = (await reg["check_inventory"]()).split("\n\n")[0]
+    assert "replace=True" in head and "cancelled 1 of your running/queued job(s)" in head
+
+
+async def test_the_dropped_count_is_not_acked_over_another_connection():
+    """take_pending and the ack must use the same RCON connection for the
+    dropped part: after a reconnect in between (e.g. a restored save that
+    still knows the session, so no rebind) the count may be another one."""
+    mod = FakeMod()
+    mod.jobs[9] = {"status": "running", "type": "walk_to", "detail": ""}
+    fake = FakeFactorio(mod.handle, noise=False)
+    port = await fake.start()
+    game = Game(Config(port=port, password="pw", character="coal"))
+    app = FakeApp()
+    T.register(app, game)
+    try:
+        await game.bridge()
+        for i in range(22):
+            add_note(mod, f"n{i}")
+        orig = mod.m_get_task
+
+        def reconnecting(p):
+            game._bridge.rcon.close()  # the connection drops between the read and the ack
+            mod.m_get_task = orig
+            return orig(p)
+
+        mod.m_get_task = reconnecting
+        out = await asyncio.wait_for(app.registry["job_status"](job_id=9), 10)
+        assert "2 older interrupted call(s) were dropped" in out
+        assert mod.dropped["coal"] == 2  # not subtracted: shown again later (at least once)
+        out2 = await app.registry["check_inventory"]()
+        assert "2 older interrupted call(s) were dropped" in out2 and mod.dropped["coal"] == 0
+    finally:
+        await game.close()
+        await fake.stop()

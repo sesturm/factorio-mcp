@@ -217,6 +217,15 @@ do
   call("enqueue", { task = { type = "walk_to", hold = true }, replace = true,
     pending = { id = "rep", tool = "walk_to", args = "replace=true" } })
   check(note("rep").cancelled == 2, "replace=true records how many jobs it cancelled")
+  -- the reply was lost: the same request again answers with the first attempt's count
+  call("enqueue", { task = { type = "walk_to", hold = true } })
+  local r1 = call("enqueue", { task = { type = "walk_to", hold = true }, replace = true, request_id = "rr1",
+    pending = { id = "rep2", tool = "walk_to", args = "replace=true" } })
+  local r2 = call("enqueue", { task = { type = "walk_to", hold = true }, replace = true, request_id = "rr1",
+    pending = { id = "rep2", tool = "walk_to", args = "replace=true" } })
+  check(r1:find('"replaced":2', 1, true) and r2:find('"replaced":2', 1, true) and r2:find('"duplicate":true', 1, true),
+    "a replayed enqueue carries the replaced count of the first attempt")
+  check(note("rep2").cancelled == 2 and note("rep2").jobs_total == 1, "the note counts that replace once")
   call("cancel", { all = true, pending = { id = "ca", tool = "distribute_items", args = "replace=true" } })
   check(note("ca").cancelled == 1 and #note("ca").jobs == 0, "a cancel-all records its count (no job)")
 end
