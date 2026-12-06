@@ -3,6 +3,7 @@ TypeScript formatters). Compact, token-friendly, no advice."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .bridge import as_list
@@ -469,3 +470,65 @@ def tech_tree(r: dict[str, Any]) -> str:
             tags.append(f"{num(t['unit_time_s'])}s/unit at one lab (speed 1)")
         lines.append("  " + t["name"] + f" ({t.get('label')})" + (": " + "; ".join(tags) if tags else ""))
     return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ alerts
+# The mod attaches an ALERTS digest to every scoped response whose warning
+# counts moved since the character's previous response. A long wait polls the
+# game many times, so one tool call could collect dozens of digests — in a busy
+# base the reply outgrew the client's token limit. summarize_alerts folds them
+# into one line: the final counts and the net change since the call started.
+
+_ALERT_ITEM = re.compile(r"^(?P<cat>[a-z][a-z0-9-]*) (?P<n>\d+) \((?P<d>[+-]\d+)(?: since your last call)?\)$")
+_ALERT_MORE = re.compile(r"^\+(?P<k>\d+) more$")
+_ALERT_TRAILER = re.compile(r"^(?P<cat>[a-z][a-z0-9-]*) (?P<n>\d+)$")
+ALERT_MAX_ITEMS = 5
+
+
+def summarize_alerts(lines: list[str]) -> list[str]:
+    """One ALERTS line for the digests one tool call collected. A single
+    digest passes through unchanged; several become 'final count (net change
+    since your last call)' per category, largest movers first. A digest in an
+    unknown format makes it fall back to the last line rather than guess."""
+    if len(lines) <= 1:
+        return list(lines)
+    net: dict[str, int] = {}
+    final: dict[str, int] = {}
+    order: list[str] = []
+    trailer: str | None = None
+    cut = False
+    for line in lines:
+        if not line.startswith("ALERTS: "):
+            return [lines[-1]]
+        trailer_here = None
+        for part in line[len("ALERTS: "):].split(", "):
+            m = _ALERT_ITEM.match(part)
+            if m:
+                cat = m["cat"]
+                if cat not in net:
+                    order.append(cat)
+                net[cat] = net.get(cat, 0) + int(m["d"])
+                final[cat] = int(m["n"])
+                continue
+            if _ALERT_MORE.match(part):
+                cut = True
+                continue
+            if _ALERT_TRAILER.match(part):
+                trailer_here = part
+                continue
+            return [lines[-1]]
+        trailer = trailer_here  # the back-pressure count as of the latest digest
+    moved = sorted((c for c in order if net[c] != 0), key=lambda c: (-abs(net[c]), c))
+    parts = []
+    for i, cat in enumerate(moved):
+        if i == ALERT_MAX_ITEMS:
+            parts.append(f"+{len(moved) - ALERT_MAX_ITEMS} more")
+            break
+        parts.append(f"{cat} {final[cat]} ({net[cat]:+d}{' since your last call' if i == 0 else ''})")
+    if not parts:
+        parts.append("back where they were at your last call")
+    if cut:
+        parts.append("smaller changes not itemized")
+    if trailer:
+        parts.append(trailer)
+    return [f"ALERTS ({len(lines)} changes during this call, net): " + ", ".join(parts)]

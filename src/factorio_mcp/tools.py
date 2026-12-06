@@ -206,8 +206,9 @@ def register(app: MCPServer, game: Game) -> None:
         """The mod's ambient ALERTS lines from the calls this tool made: a
         one-line digest of the force's warning counts when they changed since
         this character's last call (mod 0.2.19+; nothing against older mods,
-        and steady state is silent by design)."""
-        lines = game.drain_alerts()
+        and steady state is silent by design). Several digests from one tool
+        call (a long wait polls many times) fold into one summary line."""
+        lines = fmt.summarize_alerts(game.drain_alerts())
         return ("\n\n" + "\n".join(lines)) if lines else ""
 
     def with_alerts(fn):
