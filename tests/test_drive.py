@@ -41,3 +41,9 @@ def test_drive_to_description_qualifies_mod_version_and_short_hops():
     desc = reg(FakeRcon()).descriptions["drive_to"]
     assert "mod 0.3.7" in desc  # older mods steer straight without the guard
     assert "within 12 tiles" in desc  # no route: a short hop is still driven directly
+
+
+def test_drive_to_description_explains_the_way_out_of_a_base():
+    desc = reg(FakeRcon()).descriptions["drive_to"]
+    assert "nearest open spot" in desc  # #47: a short leg out of a built-up area first
+    assert "mod 0.3.8" in desc
