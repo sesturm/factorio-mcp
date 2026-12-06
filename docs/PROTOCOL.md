@@ -108,7 +108,7 @@ Each character has one lane, a FIFO queue plus the active job, and lanes tick in
 - **`quiet`** suppresses the `job_done` event.
 
 Task types:
-- movement: `walk_to`, `drive_to`, `follow_player`
+- movement: `walk_to`, `drive_to`, `follow_player` (0.3.7: `drive_to` follows an engine-pathfinder route requested with the vehicle's collision mask and a box of its length + 0.5 tiles; every steering tick — also in vehicle combat — checks the lane the vehicle sweeps within stopping distance for own entities it would collide with: brake, back off straight up to twice, else fail, the detail naming the building and its position (fully open own gates are passages); among buildings and in tight turns the speed is capped to what the vehicle can turn at; no route → a goal within 12 tiles is steered at directly, still guarded, longer trips are refused; older mods steer straight without route or guard)
 - resources and crafting: `mine`, `craft`
 - placing and configuring: `place`, `rotate`, `set_recipe`
 - inventory transfers: `insert`, `extract` (0.3.6: inventories move stack by stack — the LuaItemStack itself is inserted, so an armor keeps its equipment grid, a blueprint its contents, a magazine its rounds, every item its quality; only what the destination accepts leaves the source. `equip` swaps the stack into the slot the same way. Belt items still move by name and count.)

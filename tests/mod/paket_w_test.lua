@@ -306,6 +306,34 @@ do -- units closing in: back off away from them while firing
   check(r and r.status == "done" and has(r.detail, "1 kill"), "fight: a unit shot while kiting counts as a kill")
 end
 
+do -- #5: the retreat never rams an own building; blocked, it stops and names it
+  local t2 = make_tank(400, 50)
+  t2.prototype.collision_mask = { layers = { object = true } }
+  t2.prototype.collision_box = { left_top = { x = -0.9, y = -1.3 }, right_bottom = { x = 0.9, y = 1.3 } }
+  t2._ammo.insert({ name = "piercing-rounds-magazine", count = 50 })
+  c.vehicle = t2
+  local task = { radius = 40, target = { x = 400, y = 30 }, flee_below = 0.4 }
+  fight.start(task) -- home = (400, 50)
+  local u = enemy("big-biter", "unit", 400, 20)
+  t2.position = { x = 400, y = 40 }
+  t2.orientation = 0.5 -- facing south, toward home
+  t2.health = 500
+  local pole = add { name = "small-electric-pole", type = "electric-pole", force = pf, position = { x = 400, y = 42 },
+    bounding_box = { left_top = { x = 399.85, y = 41.85 }, right_bottom = { x = 400.15, y = 42.15 } },
+    prototype = { collision_mask = { layers = { object = true } } } }
+  local r
+  for i = 1, 4 do
+    game.tick = 20000 + i * 60
+    r = fight.tick(task)
+    if r then break end
+  end
+  check(r and r.status == "failed" and has(r.detail, "small-electric-pole at (400.0, 42.0)"),
+    "fight: a retreat blocked by an own pole stops and names it ('" .. tostring(r and r.detail) .. "')")
+  check(c.riding_state.acceleration ~= defines.riding.acceleration.accelerating, "fight: never accelerates into it")
+  pole.valid, u.valid, t2.valid = false, false, false
+  c.vehicle = tank
+end
+
 do -- no ammo refused at start
   local empty = make_tank(50, 50)
   c.vehicle = empty
