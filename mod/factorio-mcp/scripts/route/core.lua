@@ -65,6 +65,8 @@ end
 --   touch[i]     a foreign inserter picks/drops here, or a drill drops here
 --   belt[i]      a foreign belt-like entity occupies the tile
 --   fluid_src[i] list of tile indices whose foreign fluid connection targets i
+--   fluid_src_fluid[i] parallel list: the fluid each of those connections holds
+--                (or is filtered to), false when empty/unknown; optional
 --   ug[i]        name of a foreign underground (belt or pipe-to-ground) on i
 -- } with i = y*W + x (0-based local coordinates).
 
@@ -112,6 +114,9 @@ end
 --   endpoint = {[i]=true},                   -- start/goal tiles exempt from touch/feed/fluid rules
 --   endpoint_src = {[i]=true},               -- fluid sources that belong to endpoint entities
 --   allow_ug, ug_name, ug_max,               -- underground item name and max distance (entrance..exit)
+--   fluid = name|nil,                        -- pipes: the route's fluid; foreign connections holding
+--                                            -- exactly this fluid may be joined (same network), all
+--                                            -- others (other fluid, empty/unknown) are never touched
 --   cost = {step, turn, ug, soft, near_belt},
 --   max_expansions, weight,
 --   banned = {[state]=true},                 -- states excluded (validator feedback)
@@ -158,13 +163,25 @@ function M.search(g, opts)
     return true
   end
 
+  -- May our pipe on tile i connect to the k-th foreign connection pointing at
+  -- it? Only an endpoint's own connection, or one holding the route's fluid.
+  local route_fluid = opts.fluid
+  local fluid_refused = {}
+  local function joinable(i, k, s)
+    if ep_src[s] then return true end
+    local fl = g.fluid_src_fluid and g.fluid_src_fluid[i]
+    if route_fluid and fl and fl[k] == route_fluid then return true end
+    fluid_refused[i] = true
+    return false
+  end
+
   -- pipe at tile i (all four sides connect)
   local function pipe_ok(i)
     if not free(i) then return false end
     local src = g.fluid_src and g.fluid_src[i]
     if src then
-      for _, s in ipairs(src) do
-        if not ep_src[s] then return false end
+      for k, s in ipairs(src) do
+        if not joinable(i, k, s) then return false end
       end
     end
     return true
@@ -176,8 +193,8 @@ function M.search(g, opts)
     local src = g.fluid_src and g.fluid_src[i]
     if src then
       local facing = neighbour(g, i, c)
-      for _, s in ipairs(src) do
-        if s == facing and not ep_src[s] then return false end
+      for k, s in ipairs(src) do
+        if s == facing and not joinable(i, k, s) then return false end
       end
     end
     return true
@@ -286,7 +303,7 @@ function M.search(g, opts)
   end
 
   if not found then
-    return nil, { expansions = expansions, exhausted = expansions > max_exp }
+    return nil, { expansions = expansions, exhausted = expansions > max_exp, fluid_refused = fluid_refused }
   end
 
   -- reconstruct: list of {tile, d, move}
@@ -301,7 +318,7 @@ function M.search(g, opts)
     local s = rev[k]
     path[#path + 1] = { tile = tile_of(s), d = s % 4, move = move[s], state = s }
   end
-  return path, { expansions = expansions, cost = gscore[found] }
+  return path, { expansions = expansions, cost = gscore[found], fluid_refused = fluid_refused }
 end
 
 -- Path -> placements (local tile coordinates). Belts: {kind, tile, d,
@@ -360,6 +377,35 @@ function M.validate_belts(g, pl, ug_max, ug_name)
             return p.state, "underground at step " .. idx .. " would pair with the wrong exit"
           end
           break
+        end
+      end
+    end
+  end
+  return nil
+end
+
+-- Replays pipe placements (#15): A* states don't remember the path, so a
+-- route may come back to a tile it already used (e.g. a pipe-to-ground exit
+-- and later an entrance on the same tile), and an own pipe-to-ground inside
+-- one of our underground spans would pair with the wrong end. Returns nil or
+-- the state to ban, and why.
+function M.validate_pipes(g, pl, ug_max)
+  local seen = {}
+  for idx, p in ipairs(pl) do
+    if seen[p.tile] then
+      return p.state, "step " .. idx .. " reuses the tile of step " .. seen[p.tile]
+    end
+    seen[p.tile] = idx
+  end
+  for idx, p in ipairs(pl) do
+    local exit = pl[idx + 1]
+    if p.kind == "ptg" and exit and exit.kind == "ptg" and exit.state == p.state then
+      for k = 1, ug_max or 10 do
+        local j = step_to(g, p.tile, exit.d, k)
+        if not j or j == exit.tile then break end
+        local o = seen[j] and pl[seen[j]]
+        if o and o.kind == "ptg" then
+          return p.state, "the pipe-to-ground at step " .. seen[j] .. " lies inside the underground span of step " .. idx
         end
       end
     end

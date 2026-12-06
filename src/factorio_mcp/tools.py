@@ -179,6 +179,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
 
 # Options of older tools that need a newer mod (the tool itself stays listed).
 RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
+ROUTE_PIPE_FLUID_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # route_pipe fluid= (older mods ignore it)
 
 
 # map_warnings (0.3.7 parameters): the default prints the whole list while it
@@ -1939,6 +1940,9 @@ def register(app: MCPServer, game: Game) -> None:
         steps = as_list(r.get("steps"))
         lines = [f"Route {r['from']} -> {r['to']}: {r['length']} placements, {r.get('turns', 0)} turns, "
                  f"{r.get('underground_pairs', 0)} underground pair(s); {r.get('expansions')} search expansions."]
+        if kind == "pipe":
+            lines.append(f"Fluid: {r['fluid']}." if r.get("fluid") else
+                         "Fluid: unknown (no line at either end says; every existing line was treated as foreign).")
         lines.extend(segments(steps))
         lines.append("Bill: " + fmt.items_text(r.get("bill")) + ".")
         if r.get("missing"):
@@ -2057,22 +2061,38 @@ def register(app: MCPServer, game: Game) -> None:
                      build, wait_s, replace)
 
     @tool("Plan a pipe route between two points on explored ground and optionally build it (build=true queues normal "
-          "build jobs). Pipes never touch foreign fluid connections (no fluid mixing); pipe-to-ground pairs pass "
-          "obstacles. Use port \"fluid\" to start or end at an entity's free fluid connection.")
+          "build jobs). Never connects to a line of another fluid, nor to an empty one (unknown fluid); joins an "
+          "existing line of the route's fluid: start or end on one of your pipes, or on a tile next to it. "
+          "Pipe-to-ground pairs pass obstacles and foreign lines. Use port \"fluid\" to start or end at an entity's "
+          "free fluid connection. A refusal says why (blocked end, foreign fluid next to it, search limit).")
     async def route_pipe(
         start: Endpoint,
         end: Endpoint,
+        fluid: Annotated[str | None, Field(description="the fluid the route carries (e.g. \"water\"); default: taken "
+                                           "from the lines/connections at the endpoints")] = None,
         allow_underground: Annotated[bool | None, Field(description="default: only if you carry pipe-to-ground or can craft it")] = None,
         clear_obstacles: Annotated[bool, Field(description="fell trees/rocks on the path (default)")] = True,
         margin: Annotated[int, Field(ge=2, le=40)] = 12,
         avoid: Annotated[list[list[float]] | None, Field(description="rectangles [x1,y1,x2,y2] to keep free")] = None,
+        max_expansions: Annotated[int | None, Field(ge=1000, le=200000, description="search budget (default 60000)")] = None,
         build: bool = False,
         wait_s: WaitS = None,
         replace: Replace = False,
     ) -> str:
-        return await route("pipe", {"from": start.model_dump(exclude_none=True), "to": end.model_dump(exclude_none=True), "allow_underground": allow_underground,
-                                    "clear_obstacles": clear_obstacles, "margin": margin, "avoid": avoid},
-                           build, wait_s, replace)
+        params: dict[str, Any] = {"from": start.model_dump(exclude_none=True), "to": end.model_dump(exclude_none=True),
+                                  "allow_underground": allow_underground, "clear_obstacles": clear_obstacles,
+                                  "margin": margin, "avoid": avoid}
+        if fluid:
+            # bind first: the version is known after it even if the earlier probe failed
+            await game.bridge()
+            v = getattr(game, "mod_version", None)
+            if v is not None and v < ROUTE_PIPE_FLUID_MIN_MOD:
+                raise ToolError(f"route_pipe fluid= needs factorio-mcp mod {fmt_version(ROUTE_PIPE_FLUID_MIN_MOD)} on "
+                                f"the game server (it runs {fmt_version(v)}, which would ignore it); leave fluid out")
+            params["fluid"] = fluid
+        if max_expansions is not None:
+            params["max_expansions"] = max_expansions
+        return await route("pipe", params, build, wait_s, replace)
 
     def rail_lines(r: dict[str, Any]) -> list[str]:
         """The route_rail report: counts by rail type, legs and corners, bill,

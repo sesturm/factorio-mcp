@@ -130,6 +130,8 @@ Other conventions:
 - The router records the tiles other belts feed into, inserter pickup and drop tiles, drill drop tiles, and foreign pipe connections. Routes never feed into or side-load a foreign belt by accident, and never merge fluids.
 - `avoid` rectangles and `planned_belts` (belts you intend to build) are respected.
 
+**Pipes and fluids (mod 0.3.7).** Every foreign fluid connection is recorded with the fluid it holds, or for an empty machine box the fluid its recipe fixes. A pipe may connect only to connections of the route's own fluid. Lines of another fluid are never touched. Empty lines (their fluid is unknown) are not touched either, unless the route starts or ends on one of your empty pipes to join it; pipe-to-ground pairs pass under both. The fluid comes from `fluid=` (the MCP server refuses it on an older mod, which would ignore it), or else from the lines and connections at the endpoints; when an endpoint has several free fluids, the first one both ends share is used. A route between two different fluids is refused. Start or end on one of your pipes (or tanks, machines) to join it at any free connection, or on a free tile next to a line of the route's fluid. A refusal names the cause: a blocked start or goal tile and what is on it, the foreign line next to it, the foreign lines that closed every way, or the search limit (`max_expansions`).
+
 **Checks.**
 - A validator replays the finished belt line and rejects accidental side-loads and mis-paired undergrounds. The offending states are banned and the search retried.
 - Undergrounds are used only if the character carries them or their recipe is unlocked; otherwise the route goes around.

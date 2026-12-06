@@ -31,6 +31,22 @@ function M.fluid(e, i)
   return try(function() return e.fluidbox[i] end)
 end
 
+-- Name of the fluid box i holds, or else is filtered/locked to (a machine's
+-- recipe fixes it while empty); nil for an empty, unfiltered box.
+-- 2.1: get_fluid(i) / get_fluid_filter(i); 2.0: fluidbox[i] / fluidbox.get_filter(i) / get_locked_fluid(i).
+function M.fluid_name(e, i)
+  local f = M.fluid(e, i)
+  if f and f.name then return f.name end
+  local function name_of(v)
+    if type(v) == "string" then return v end
+    if v ~= nil then return try(function() return v.name end) end
+    return nil
+  end
+  return name_of(try(function() return e.get_fluid_filter(i) end))
+    or name_of(try(function() return e.fluidbox.get_filter(i) end))
+    or name_of(try(function() return e.fluidbox.get_locked_fluid(i) end))
+end
+
 -- Pipe connections of box i (2.1: get_fluid_box_pipe_connections(i); 2.0: fluidbox.get_pipe_connections(i)).
 function M.pipe_connections(e, i)
   local ok, v = pcall(function() return e.get_fluid_box_pipe_connections(i) end)
