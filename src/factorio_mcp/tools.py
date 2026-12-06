@@ -1480,8 +1480,9 @@ def register(app: MCPServer, game: Game) -> None:
           "right beside a building it won't move at all (mod 0.3.8). A corner tighter than its turning circle, or a "
           "waypoint it missed, is taken by shunting: it stops and turns in short crawl-speed moves back and forth, "
           "each guarded in its own direction right before and while it moves, at most "
-          f"{SHUNT_MAX_PER_CORNER} moves per corner and {SHUNT_MAX_PER_DRIVE} per drive; out of moves it stops and "
-          "names its position, the corner, the nearest building in the way and the moves used, and a parked drive "
+          f"{SHUNT_MAX_PER_CORNER} moves per corner and {SHUNT_MAX_PER_DRIVE} per drive; out of moves at a corner it "
+          "stops and names its position, the corner, the building in the way (or else the nearest one) and the moves "
+          "used; a missed waypoint it can't turn toward is handled as before (new route, blocked report); a parked drive "
           f"reports its shunting moves. Shunting needs mod {fmt_version(DRIVE_SHUNT_MIN_MOD)}; older mods give up "
           "such corners with 'kept losing the route'. "
           "Route and guard need mod 0.3.7; older mods steer straight.")

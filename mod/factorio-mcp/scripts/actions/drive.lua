@@ -36,28 +36,31 @@
 -- Shunting (#59): a slim route can have corners sharper than the vehicle's
 -- turning circle in the space between buildings; it used to miss the next
 -- waypoint, ask for a new route, miss again and give up. Now a corner ahead
--- that the vehicle can't sweep at its capped speed (its body on the arc
--- would touch a building, tree, rock, cliff or water) makes it stop at the
--- corner, crawl up to it and turn in short moves at crawl speed, backward and
--- forward, until it faces along the next stretch. Each move is planned on
--- the own buildings around it (turning toward the next stretch, straight for
--- room, or turning away to get out of a tight spot): the one that leaves it
--- facing closest to the next stretch after it and one more move; ties go to
--- turning toward it in the other gear, so it alternates back and forward.
--- A missed waypoint (no progress, off the route, stopped short of it) shunts
--- toward it first, before a new route is asked for. Every move is guarded in
--- its own direction right before it starts and on every tick: wedge, the
--- strip beyond the nose (tail), the body's swing, a stall against a
--- building. At most SHUNT_MAX_PER_CORNER
--- moves per corner and SHUNT_MAX_PER_DRIVE per drive; then the vehicle stops
--- and the job fails naming where, which corner, the nearest building in the
--- way and the moves used. A parked drive reports its moves.
+-- that the vehicle can't sweep at the corner speed (its body on the arc
+-- would touch a building, tree, rock, cliff or water) makes it slow to that
+-- speed, stop at the corner, crawl up to it and turn in short moves at crawl
+-- speed, backward and forward, until it faces along the next stretch. Each
+-- move is planned on the own buildings around it (turning toward the next
+-- stretch, straight for room, or turning away to get out of a tight spot):
+-- the one that leaves it facing closest to the next stretch after it and one
+-- more move; ties go to turning toward it in the other gear, so it
+-- alternates back and forward. A missed waypoint (no progress, stopped short
+-- of it) shunts toward it first; when that can't help, the drive goes on as
+-- it would have without shunting. Every move and crawl is guarded in its own
+-- direction right before it starts and on every tick: wedge, the strip
+-- beyond the nose (tail), the body's swing, stopping short. At most
+-- SHUNT_MAX_PER_CORNER moves per corner and SHUNT_MAX_PER_DRIVE per drive;
+-- then the vehicle stops at the corner and the job fails naming where, which
+-- corner, the building in the way (or else the nearest one) and the moves
+-- used. A parked drive reports its moves.
 --
 -- Turning (measured in Factorio 2.1): a vehicle with tank controls
 -- (prototype.tank_driving) turns rotation_speed per tick whichever way it
 -- rolls, even standing; a car turns only while rolling, rotation_speed *
 -- sqrt(|speed|) per tick (speed in tiles per tick), and backing up with the
--- wheel to the right turns it the other way (counter-clockwise).
+-- wheel to the right turns it the other way (counter-clockwise). The turn
+-- guard and backing up follow this; the speed cap among buildings stays
+-- rotation_speed on a TURN_RADIUS circle (corner_speed is the real one).
 local companion = require("scripts.companion")
 local compat = require("scripts.compat")
 local vision = require("scripts.vision")
@@ -87,6 +90,7 @@ local WEDGE_CLEARANCE = 0.15    -- a building closer than this beside the body: 
 local TURN_TICKS = 8            -- a turn is checked this far ahead (the body it swings into)
 local TURN_MARGIN = 0.1         -- clearance kept around the body in a turn
 local CONTACT_MARGIN = 0.25     -- after an unexpected stop: a building this close was hit
+local CONTACT_CRAWL_SPEED = 0.005 -- tiles/tick: a crawl this fast that stops dead hit something
 -- Things that never stop a vehicle, whatever their collision mask says.
 local GUARD_SKIP_TYPES = {
   ["entity-ghost"] = true, ["tile-ghost"] = true, ["item-entity"] = true, corpse = true,
@@ -280,8 +284,15 @@ local function mask_layers(mask)
   return mask
 end
 
+-- The vehicle's collision layers, or nil when they can't be read.
+local function vehicle_layers(car)
+  local layers
+  pcall(function() layers = mask_layers(car.prototype.collision_mask) end)
+  return layers
+end
+
 -- Would the vehicle's collision mask collide with this entity's?
-local function collides(vehicle_layers, e)
+local function collides(vlayers, e)
   -- a fully open gate is a passage: its prototype mask is the closed gate's
   if e.type == "gate" then
     local open = false
@@ -296,7 +307,7 @@ local function collides(vehicle_layers, e)
   end)
   if not layers then return false end
   for layer in pairs(layers) do
-    if vehicle_layers[layer] then return true end
+    if vlayers[layer] then return true end
   end
   return false
 end
@@ -319,8 +330,7 @@ end
 -- the vehicle drives over (belts, rails…) and the vehicle's own driver don't
 -- count; other vehicles and characters on foot do.
 function M.blocker(c, car, sign, reach, beyond)
-  local layers
-  pcall(function() layers = mask_layers(car.prototype.collision_mask) end)
+  local layers = vehicle_layers(car)
   if not layers then return nil end
   local hl, hw = half_size(car)
   local lane = M.swept_lane(car.position, car.orientation or 0, hl, hw, sign, reach, GUARD_SIDE_MARGIN, beyond)
@@ -346,8 +356,7 @@ end
 
 -- The force's own entities around the vehicle that it would collide with.
 local function own_obstacles(c, car, r)
-  local layers
-  pcall(function() layers = mask_layers(car.prototype.collision_mask) end)
+  local layers = vehicle_layers(car)
   if not layers then return {} end
   local p, out = car.position, {}
   for _, e in ipairs(c.surface.find_entities_filtered({ area = { { p.x - r, p.y - r }, { p.x + r, p.y + r } },
@@ -428,16 +437,23 @@ function M.touching(c, car)
   return first_hit(own_obstacles(c, car, hl + hw + 1), body_rect(p.x, p.y, car.orientation or 0, hl, hw, CONTACT_MARGIN))
 end
 
--- The speed (tiles/s) at which the vehicle still turns on a TURN_RADIUS
--- circle: slower = tighter (a tank turns ~4x slower than a car, but a car's
--- turn widens with its speed).
+-- The speed cap (tiles/s) among own buildings while driving (and in vehicle
+-- combat): rotation_speed on a TURN_RADIUS circle, as since 0.3.7 (slower =
+-- tighter; a tank turns ~4x slower than a car).
 function M.turn_speed(car)
+  return math.max(CAP_MIN_TPS, math.min(CAP_MAX_TPS, rot_speed(car) * 2 * math.pi * TURN_RADIUS * 60))
+end
+
+-- The speed (tiles/s) corners are judged at and driven up to before
+-- shunting: where the vehicle really turns on a TURN_RADIUS circle (a car's
+-- turn widens with its speed, so for a car this is well below turn_speed).
+function M.corner_speed(car)
   return math.max(CAP_MIN_TPS, math.min(CAP_MAX_TPS, speed_for_radius(car, TURN_RADIUS) * 60))
 end
 
--- The radius (tiles) of the vehicle's turn at its capped speed among buildings.
+-- The radius (tiles) of the vehicle's turn at the corner speed.
 function M.turn_radius(car)
-  return radius_at(car, M.turn_speed(car) / 60)
+  return radius_at(car, M.corner_speed(car) / 60)
 end
 
 -- The fastest speed (tiles/s) at which a point `dist` tiles away, `diff`
@@ -449,7 +465,7 @@ function M.reach_speed(car, dist, diff)
   local sin = angle >= math.pi / 2 and 1 or math.sin(angle)
   if sin < 0.05 then return nil end
   local radius = dist / (2 * sin)
-  return math.max(CAP_MIN_TPS, 0.8 * speed_for_radius(car, radius) * 60)
+  return math.max(CAP_MIN_TPS, 0.8 * rot_speed(car) * 2 * math.pi * radius * 60)
 end
 
 -- Speed limit (tiles/s) among own buildings: the turn speed. nil = open ground.
@@ -474,11 +490,11 @@ end
 -- Is a square of half size `half` centred on `p` clear of everything the
 -- vehicle collides with (buildings of any force, trees, rocks, cliffs,
 -- water)? The vehicle itself and its driver don't count; belts and other
--- things it drives over never do.
+-- things it drives over never do. Collision data or tiles it can't read:
+-- not free (unknown is not harmless).
 function M.box_free(c, car, p, half)
-  local layers
-  pcall(function() layers = mask_layers(car.prototype.collision_mask) end)
-  if not layers then return true end
+  local layers = vehicle_layers(car)
+  if not layers then return false end
   local x1, y1, x2, y2 = p.x - half, p.y - half, p.x + half, p.y + half
   for _, e in ipairs(c.surface.find_entities_filtered({ area = { { x1, y1 }, { x2, y2 } } })) do
     if e.valid and e ~= car and e ~= c and not GUARD_SKIP_TYPES[e.type]
@@ -487,7 +503,7 @@ function M.box_free(c, car, p, half)
       if a1 and a1 < x2 and a2 > x1 and b1 < y2 and b2 > y1 then return false end
     end
   end
-  local tiles = 0
+  local tiles
   pcall(function()
     local names = {}
     for layer in pairs(layers) do names[#names + 1] = layer end
@@ -526,7 +542,7 @@ local function wrap(o) return (o + 0.5) % 1 - 0.5 end
 
 -- The index `len` tiles of route from path[j] going `step` (1 on, -1 back),
 -- or the last index there is.
-local function along(path, j, step, len)
+local function index_along(path, j, step, len)
   local k = j
   while k + step >= 1 and k + step <= #path do
     k = k + step
@@ -541,14 +557,13 @@ end
 -- GUARD_SIDE_MARGIN beside it, and its lane within stopping distance: the
 -- room the guard keeps) on every pose of the arc must stay clear of
 -- everything it collides with: buildings of any force, trees, rocks, cliffs,
--- water. Unreadable collision data: no (shunt, the careful way).
+-- water. Unreadable collision data or tiles: no (shunt, the careful way).
 function M.sweep_fits(c, car, at, h_in, turn)
-  local layers
-  pcall(function() layers = mask_layers(car.prototype.collision_mask) end)
+  local layers = vehicle_layers(car)
   if not layers then return false end
   local hl, hw = half_size(car)
   local r = M.turn_radius(car)
-  local stop = M.stopping_distance(M.turn_speed(car))
+  local stop = M.stopping_distance(M.corner_speed(car))
   local theta = math.abs(turn) * 2 * math.pi
   local t = math.min(r * math.tan(theta / 2), 3 * r)
   local fx, fy = heading(h_in)
@@ -566,12 +581,13 @@ function M.sweep_fits(c, car, at, h_in, turn)
   end
   local names = {}
   for layer in pairs(layers) do names[#names + 1] = layer end
+  -- tiles it can't read count as water: the careful way
   local function water(x1, y1, x2, y2)
-    local n = 0
+    local n
     pcall(function()
       n = c.surface.count_tiles_filtered({ area = { { x1, y1 }, { x2, y2 } }, collision_mask = names, limit = 1 })
     end)
-    return n > 0
+    return n == nil or n > 0
   end
   local any_water = water(at.x - reach, at.y - reach, at.x + reach, at.y + reach)
   local steps = math.max(1, math.ceil(r * theta / SWEEP_STEP))
@@ -607,27 +623,28 @@ function M.next_corner(c, car, path, from_wp, after)
   local pos = car.position
   for j = math.max(from_wp or 1, (after or 0) + 1, 2), #path - 1 do
     if dist_sq(pos, path[j]) > CORNER_SCAN * CORNER_SCAN then break end
-    local kb = along(path, j, -1, CORNER_STRETCH)
-    local ka = along(path, j, 1, CORNER_STRETCH)
-    local h_in = desired_orientation(path[kb], path[j])
-    local turn = wrap(desired_orientation(path[j], path[ka]) - h_in)
+    local in_from = index_along(path, j, -1, CORNER_STRETCH)
+    local out_from = index_along(path, j, 1, CORNER_STRETCH)
+    local h_in = desired_orientation(path[in_from], path[j])
+    local turn = wrap(desired_orientation(path[j], path[out_from]) - h_in)
     if math.abs(turn) >= CORNER_MIN_TURN then
       -- the next stretch: where the bend has ended
-      local ke = along(path, ka, 1, CORNER_STRETCH)
-      local h_out = ke > ka and desired_orientation(path[ka], path[ke]) or desired_orientation(path[j], path[ka])
+      local out_to = index_along(path, out_from, 1, CORNER_STRETCH)
+      local h_out = out_to > out_from and desired_orientation(path[out_from], path[out_to])
+        or desired_orientation(path[j], path[out_from])
       turn = wrap(h_out - h_in)
       -- the corner itself: where the stretch in meets the stretch out
       local at = { x = path[j].x, y = path[j].y }
-      local ax, ay = heading(h_in)
-      local bx, by = heading(h_out)
-      local q = ke > ka and path[ka] or path[j]
-      local den = ax * by - ay * bx
-      if math.abs(den) > 0.2 then
-        local u = ((q.x - at.x) * by - (q.y - at.y) * bx) / den
-        if math.abs(u) <= 2 * CORNER_STRETCH then at = { x = at.x + ax * u, y = at.y + ay * u } end
+      local in_x, in_y = heading(h_in)
+      local out_x, out_y = heading(h_out)
+      local out_start = out_to > out_from and path[out_from] or path[j]
+      local cross = in_x * out_y - in_y * out_x
+      if math.abs(cross) > 0.2 then
+        local shift = ((out_start.x - at.x) * out_y - (out_start.y - at.y) * out_x) / cross
+        if math.abs(shift) <= 2 * CORNER_STRETCH then at = { x = at.x + in_x * shift, y = at.y + in_y * shift } end
       end
       if math.abs(turn) >= CORNER_MIN_TURN and not M.sweep_fits(c, car, at, h_in, turn) then
-        return { wp = j, at = at, heading = h_out % 1, turn = turn, resume = ka }
+        return { wp = j, at = at, heading = h_out % 1, turn = turn, resume = out_from }
       end
     end
   end
@@ -1012,10 +1029,11 @@ local function begin_shunt(d, kind, at, heading_, wp, resume)
   d.phase = "shunt"
 end
 
--- A missed waypoint (no progress, off the route, stopped short of it):
--- start shunting to face it, once per waypoint, unless it faces it already
--- or is on a leg out. Returns true when shunting started.
-local function shunt_missed(c, car, d)
+-- A missed waypoint (no progress, or stopped short of it by a building or
+-- stuck: `cause` is that failure): start shunting to face it, once per
+-- waypoint, unless it faces it already or is on a leg out. Returns true when
+-- shunting started.
+local function shunt_missed(c, car, d, cause)
   if d.escape or not d.path or d.shunt_missed_wp == d.wp then return false end
   d.shunt_missed_wp = d.wp
   local p = d.path[d.wp]
@@ -1023,7 +1041,21 @@ local function shunt_missed(c, car, d)
   if math.abs(wrap(h - (car.orientation or 0))) <= SHUNT_TOLERANCE then return false end
   d.corner = nil
   begin_shunt(d, "missed", { x = p.x, y = p.y }, h, d.wp, d.wp)
+  d.shunt.cause = cause
   return true
+end
+
+-- Blocked or stuck on the route: a fresh route from here, MAX_REPATHS times
+-- per drive, then the failure `r` itself (naming the building in the way).
+local function repath_or_fail(c, car, task, d, r)
+  if (d.repaths or 0) < MAX_REPATHS then
+    d.repaths = (d.repaths or 0) + 1
+    M.brake(c)
+    d.escape = nil
+    return request_route(c, car, task, d)
+  end
+  M.brake(c)
+  return r
 end
 
 -- Lost the route (swung wide, or no waypoint reached for a while): a fresh
@@ -1045,8 +1077,10 @@ end
 -- One tick of shunting within drive_to. Returns (result, true) when this
 -- tick ends here, (nil, false) when the route goes on this tick: facing
 -- along the next stretch, or (at a corner) no move could start, where the
--- route is followed as before shunting existed. A missed waypoint no move
--- could turn toward asks for a new route.
+-- route is followed as before shunting existed. A missed waypoint it
+-- couldn't turn toward goes on as it would have without shunting: after a
+-- blocked or stuck lane the blocked handling (new routes, then the building
+-- in the way), after no progress a new route.
 local function run_shunt(c, car, task, d)
   local r = M.shunt_tick(c, car, d)
   if r == nil or type(r) == "table" then return r, true end
@@ -1061,6 +1095,15 @@ local function run_shunt(c, car, task, d)
     return nil, false
   end
   if r == "aligned" then return nil, false end
+  local cause = s.cause
+  if cause then
+    if cause.blocked then
+      -- said from where it stands now (shunting may have moved it)
+      local b = cause.blocked
+      cause = blocked_result(c, car, { name = b.name, position = { x = b.x, y = b.y } }, task.target)
+    end
+    return repath_or_fail(c, car, task, d, cause), true
+  end
   return lost_route(c, car, task, d), true
 end
 
@@ -1157,7 +1200,9 @@ function M.follow_route(c, car, task, d)
     local near = half_size(car) + CORNER_NEAR
     local at = dist_sq(pos, k.at) <= near * near
     if not at then
-      r = M.steer(c, car, k.at, near, d.steer, { pass_through = true, final = task.target })
+      -- up to it no faster than it turns on a TURN_RADIUS circle (the speed
+      -- the corner was judged at)
+      r = M.steer(c, car, k.at, near, d.steer, { pass_through = true, final = task.target, cap = M.corner_speed(car) })
       at = r == "arrived"
     end
     if at then
@@ -1170,10 +1215,12 @@ function M.follow_route(c, car, task, d)
   elseif d.wp >= #path then
     r = drive_leg(c, car, goal, arrive, d, d.escape and { pass_through = true, final = task.target } or nil)
     if r == "arrived" and leg_arrived(d) then return nil end
-  elseif dist_sq(pos, path[d.wp]) > (LOOKAHEAD + OFF_ROUTE) ^ 2
-    or game.tick - d.progress_tick > NO_PROGRESS_TICKS then
-    -- swung wide, or circling without reaching the next waypoint: shunt to
-    -- face it first (once per waypoint), else a fresh route from here
+  elseif dist_sq(pos, path[d.wp]) > (LOOKAHEAD + OFF_ROUTE) ^ 2 then
+    -- swung wide: a fresh route from here (the old one is far away)
+    return lost_route(c, car, task, d)
+  elseif game.tick - d.progress_tick > NO_PROGRESS_TICKS then
+    -- circling without reaching the next waypoint: shunt to face it first
+    -- (once per waypoint), else a fresh route from here
     if shunt_missed(c, car, d) then
       local stop
       r, stop = run_shunt(c, car, task, d)
@@ -1186,7 +1233,7 @@ function M.follow_route(c, car, task, d)
     if r == "arrived" then r = nil end
   end
   if type(r) == "table" and r.status == "failed" and not r.wedged and not r.detail:find("out of fuel", 1, true)
-    and d.phase == "route" and shunt_missed(c, car, d) then
+    and d.phase == "route" and shunt_missed(c, car, d, r) then
     -- stopped short of the waypoint by a building or stuck: shunt to face it
     -- first (once per waypoint), then the route goes on
     local stop
@@ -1194,28 +1241,29 @@ function M.follow_route(c, car, task, d)
     if stop then return r end
     return nil
   end
-  if type(r) == "table" and r.status == "failed" and (d.repaths or 0) < MAX_REPATHS
-    and not r.wedged and not r.detail:find("out of fuel", 1, true) then
-    -- blocked, stuck or off the route: a fresh route from here
-    d.repaths = (d.repaths or 0) + 1
-    M.brake(c)
-    d.escape = nil
-    return request_route(c, car, task, d)
+  if type(r) == "table" and r.status == "failed" and not r.wedged and not r.detail:find("out of fuel", 1, true) then
+    -- blocked or stuck: a fresh route from here, a few times
+    return repath_or_fail(c, car, task, d, r)
   end
   return r
 end
 
 -- An unexpected stop right after driving: it hit something. If that is an
 -- own building, the drive ends at once instead of pushing on (pushing at a
--- standstill keeps damaging it). Returns the building, or nil.
-local function contact(c, car, d)
+-- standstill keeps damaging it). `min_speed` (tiles/tick, default 0.015):
+-- the speed it was driving at that counts (shunting crawls, and coasts at
+-- crawl speed, so there coasting counts too). Returns
+-- the building (or nil), and whether it stopped short at all.
+local function contact(c, car, d, min_speed)
   local acc = defines.riding.acceleration
-  if d.cmd_tick and game.tick - d.cmd_tick <= 2 and math.abs(d.cmd_speed or 0) > 0.015
-    and math.abs(car.speed) < 0.002 and (d.cmd_acc == acc.accelerating or d.cmd_acc == acc.reversing) then
+  if d.cmd_tick and game.tick - d.cmd_tick <= 2 and math.abs(d.cmd_speed or 0) > (min_speed or 0.015)
+    and math.abs(car.speed) < 0.002 and (d.cmd_acc == acc.accelerating or d.cmd_acc == acc.reversing
+      -- a crawl coasts at its speed: stopping dead from there is a hit too
+      or (min_speed and d.cmd_acc == acc.nothing)) then
     d.cmd_tick = nil
-    return M.touching(c, car)
+    return M.touching(c, car), true
   end
-  return nil
+  return nil, false
 end
 
 -- The riding direction for a steering (1 = right, -1 = left, nil/0 = straight).
@@ -1258,12 +1306,22 @@ local function nearest_own(c, car)
   return best
 end
 
+-- Shunting at a corner ends here: the report names where, the corner, the
+-- building that stopped a move (`blocked`, "in the way") or else only the
+-- nearest own building (`nearest`), and the moves.
 local function shunt_failed(c, car, d, s, why)
   M.brake(c)
-  local hit = (s.hit and s.hit.valid) and s.hit or nearest_own(c, car)
-  local what = hit and string.format("the nearest building in the way is your %s at (%.1f, %.1f)",
-    hit.name, hit.position.x, hit.position.y)
-    or "no building of yours is in reach (trees, rocks, water or cliffs?)"
+  local hit = (s.hit and s.hit.valid) and s.hit or nil
+  local near = not hit and nearest_own(c, car) or nil
+  local what
+  if hit then
+    what = string.format("the building in the way is your %s at (%.1f, %.1f)", hit.name, hit.position.x, hit.position.y)
+  elseif near then
+    what = string.format("the nearest own building is your %s at (%.1f, %.1f)", near.name, near.position.x,
+      near.position.y)
+  else
+    what = "no building of yours is in reach (trees, rocks, water or cliffs?)"
+  end
   local corner = s.kind == "corner" and string.format("the corner at (%.1f, %.1f)", s.at.x, s.at.y)
     or string.format("the missed waypoint (%.1f, %.1f)", s.at.x, s.at.y)
   local r = {
@@ -1276,6 +1334,7 @@ local function shunt_failed(c, car, d, s, why)
     shunt = { moves = d.shunt_total or 0, corner_moves = s.moves, corner = { x = s.at.x, y = s.at.y } },
   }
   if hit then r.blocked = { name = hit.name, x = hit.position.x, y = hit.position.y } end
+  if near then r.nearest = { name = near.name, x = near.position.x, y = near.position.y } end
   return r
 end
 
@@ -1359,31 +1418,33 @@ local function plan_move(c, car, s, target)
   local best, best_score, hit
   local order = 0
   for _, kind in ipairs({ "toward", "straight", "away" }) do
-    for _, g in ipairs({ first, -first }) do
+    for _, gear in ipairs({ first, -first }) do
       order = order + 1
       local turn = 0
       if kind ~= "straight" then
-        turn = M.steer_for(car, kind == "toward" and sense or -sense, g)
+        turn = M.steer_for(car, kind == "toward" and sense or -sense, gear)
       end
       if turn then
-        local e, ticks, why = simulate_move(car, list, clear_now, pose, g, turn, target)
-        hit = hit or why
-        if ticks > 0 and (math.abs(wrap(e.o - o)) >= SHUNT_MIN_TURN or dist_sq(e, pose) >= SHUNT_MIN_DIST ^ 2) then
-          local after = math.abs(wrap(target - e.o))
+        local pose_after, ticks, stopper = simulate_move(car, list, clear_now, pose, gear, turn, target)
+        hit = hit or stopper
+        if ticks > 0 and (math.abs(wrap(pose_after.o - o)) >= SHUNT_MIN_TURN
+          or dist_sq(pose_after, pose) >= SHUNT_MIN_DIST ^ 2) then
+          local after = math.abs(wrap(target - pose_after.o))
           -- and the best turning move after it
-          local s2 = wrap(target - e.o) > 0 and 1 or -1
-          for _, g2 in ipairs({ -g, g }) do
-            local t2 = M.steer_for(car, s2, g2)
-            if t2 and after > SHUNT_TOLERANCE and s.moves + 1 < SHUNT_MAX_PER_CORNER then
-              local e2, n2 = simulate_move(car, list, clear_now, e, g2, t2, target)
-              if n2 > 0 then after = math.min(after, math.abs(wrap(target - e2.o))) end
+          local next_sense = wrap(target - pose_after.o) > 0 and 1 or -1
+          for _, next_gear in ipairs({ -gear, gear }) do
+            local next_turn = M.steer_for(car, next_sense, next_gear)
+            if next_turn and after > SHUNT_TOLERANCE and s.moves + 1 < SHUNT_MAX_PER_CORNER then
+              local next_pose, next_ticks = simulate_move(car, list, clear_now, pose_after, next_gear, next_turn,
+                target)
+              if next_ticks > 0 then after = math.min(after, math.abs(wrap(target - next_pose.o))) end
             end
           end
           -- a move that doesn't turn toward it has to pay off clearly
-          local score = math.min(after, math.abs(wrap(target - e.o))) + (kind == "toward" and 0 or 0.03)
+          local score = math.min(after, math.abs(wrap(target - pose_after.o))) + (kind == "toward" and 0 or 0.03)
             + order * 0.002
           if after < start - 0.002 and (not best or score < best_score) then
-            best, best_score = { gear = g, turn = turn, ticks = ticks }, score
+            best, best_score = { gear = gear, turn = turn, ticks = ticks }, score
           end
         end
       end
@@ -1392,13 +1453,37 @@ local function plan_move(c, car, s, target)
   return best, hit
 end
 
+-- Has the vehicle stood (moved under 0.05 tiles) for SHUNT_STALL_TICKS
+-- while it was driven? Measured on its position, so a vehicle inching
+-- against something counts as standing.
+local function stalled(car, s)
+  local p = car.position
+  if not s.still_at or dist_sq(p, s.still_at) >= 0.05 * 0.05 then
+    s.still_at, s.still_tick = { x = p.x, y = p.y }, game.tick
+    return false
+  end
+  return game.tick - s.still_tick >= SHUNT_STALL_TICKS
+end
+
+-- The pedal for crawling at SHUNT_SPEED_TPS: `v` is the speed (tiles/tick)
+-- along the way it crawls, `go` the pedal that drives it that way. Rolling
+-- the other way, or far too fast: brake; at crawl speed: coast.
+local function crawl_pedal(v, go)
+  local acc = defines.riding.acceleration
+  local crawl_v = SHUNT_SPEED_TPS / 60
+  if v < -0.002 or v > 2 * crawl_v then return acc.braking end
+  if v >= crawl_v then return acc.nothing end
+  return go
+end
+
 -- One tick of crawling forward to s.goal (up to the corner, or on out of
--- it), guarded like a move: the strip beyond the nose, the body's swing (a
--- turn that isn't clear is driven straight), a stall against a building. It
--- doesn't count as a move. "there" when there (approach: within
--- SHUNT_ARRIVE; leave: there, or the drive's own lane is clear at its speed
--- among buildings), "stopped" when blocked, off to the side, stalled or out
--- of time (SHUNT_APPROACH_TICKS); nil while it goes on; or a failure table.
+-- it), guarded like a move: the strip beyond the nose (the tail while it
+-- still rolls back), the body's swing (a turn that isn't clear is driven
+-- straight), a stall against a building. It doesn't count as a move.
+-- "there" when there (approach: within SHUNT_ARRIVE; leave: there, or the
+-- drive's own lane is clear at the corner speed), "stopped" when blocked,
+-- off to the side, stalled or out of time (SHUNT_APPROACH_TICKS); nil while
+-- it goes on; or a failure table.
 local function crawl(c, car, s)
   local acc = defines.riding.acceleration
   local speed = car.speed or 0
@@ -1406,56 +1491,56 @@ local function crawl(c, car, s)
   local dist = math.sqrt(dist_sq(car.position, s.goal))
   local off = wrap(desired_orientation(car.position, s.goal) - (car.orientation or 0))
   if dist <= SHUNT_ARRIVE or s.stage == "leave"
-    and M.blocker(c, car, 1, M.stopping_distance(M.turn_speed(car))) == nil then
+    and M.blocker(c, car, 1, M.stopping_distance(M.corner_speed(car))) == nil then
     return "there"
   end
   if ticks >= SHUNT_APPROACH_TICKS or math.abs(off) > 0.2 then return "stopped" end
-  if math.abs(speed) < 0.002 and game.tick - (s.moved_tick or s.stage_tick) >= SHUNT_STALL_TICKS then
+  if stalled(car, s) then
     local hit = M.touching(c, car)
     if hit then return touched_result(c, car, hit) end
     return "stopped"
   end
-  if math.abs(speed) >= 0.002 then s.moved_tick = game.tick end
-  local turn = math.abs(off) > 0.01 and (off > 0 and 1 or -1) or 0
-  local v = math.max(speed, SHUNT_SPEED_TPS / 60)
-  local lane = M.blocker(c, car, 1, shunt_reach(math.abs(speed) * 60), true)
+  -- the strip it rolls into: ahead, or behind while it still rolls back
+  local sign = speed < -0.002 and -1 or 1
+  local lane = M.blocker(c, car, sign, shunt_reach(math.abs(speed) * 60), true)
   if lane then s.hit = lane return "stopped" end
+  local turn = sign > 0 and math.abs(off) > 0.01 and (off > 0 and 1 or -1) or 0
+  local v = sign > 0 and math.max(speed, SHUNT_SPEED_TPS / 60) or speed
   if turn ~= 0 and M.turn_blocker(c, car, turn, v) then turn = 0 end
   local swing = M.turn_blocker(c, car, turn, v)
   if swing then s.hit = swing return "stopped" end
-  local a = acc.accelerating
-  if speed < -0.002 or speed > SHUNT_SPEED_TPS / 60 * 2 then
-    a = acc.braking
-  elseif speed >= SHUNT_SPEED_TPS / 60 then
-    a = acc.nothing
-  end
-  ride(c, car, s, a, dir_of(turn))
+  ride(c, car, s, crawl_pedal(speed, acc.accelerating), dir_of(turn))
   return nil
 end
 
 -- One tick of shunting. Returns nil while it goes on, "aligned" when the
--- vehicle faces along the next stretch and stands, "stuck" when no move can
--- start (the route then asks again), or a failure table.
+-- vehicle faces along the next stretch and stands (or has crawled on out of
+-- the corner as far as it could), "stuck" when the route should go on as it
+-- would have without shunting (no move can start; a missed waypoint out of
+-- moves or not stopping), or a failure table (only at a detected corner,
+-- and for wedged, bumped or unreadable collision data).
 function M.shunt_tick(c, car, d)
   local acc = defines.riding.acceleration
   local rdir = defines.riding.direction
   local s = d.shunt
   local speed = car.speed or 0
-  local bumped = contact(c, car, s)
+  local bumped, halted = contact(c, car, s, CONTACT_CRAWL_SPEED)
   if bumped then return touched_result(c, car, bumped) end
   local diff = wrap(s.heading - (car.orientation or 0))
+  local corner = s.kind == "corner"
 
   if s.stage == "move" then
     local m = s.move
     local moved = math.sqrt(dist_sq(car.position, m.from))
     local ticks = game.tick - m.tick
     -- as planned: facing along the next stretch, turned past it (a move
-    -- turning away ends where the plan ended it), its distance or its time
-    local done = math.abs(diff) <= SHUNT_TOLERANCE or moved >= SHUNT_MOVE_DIST or ticks >= SHUNT_MOVE_TICKS
-      or (m.sense and m.toward and diff * m.sense < 0)
+    -- turning away ends where the plan ended it), its distance or its time;
+    -- or it stopped short against something
+    local done = halted or math.abs(diff) <= SHUNT_TOLERANCE or moved >= SHUNT_MOVE_DIST
+      or ticks >= SHUNT_MOVE_TICKS or (m.sense and m.toward and diff * m.sense < 0)
       or moved >= m.ticks * SHUNT_SPEED_TPS / 60
-    if not done and ticks >= SHUNT_STALL_TICKS and moved < 0.05 and math.abs(speed) < 0.002 then
-      -- driving and not moving: against something
+    if not done and stalled(car, s) then
+      -- driving and not moving (any more): against something
       local hit = M.touching(c, car)
       if hit then return touched_result(c, car, hit) end
       done = true
@@ -1468,16 +1553,7 @@ function M.shunt_tick(c, car, d)
       if hit then s.hit, done = hit, true end
     end
     if not done then
-      local a = m.gear > 0 and acc.accelerating or acc.reversing
-      local v = speed * m.gear -- along the move
-      if v < -0.002 then
-        a = acc.braking
-      elseif v > SHUNT_SPEED_TPS / 60 * 2 then
-        a = acc.braking
-      elseif v >= SHUNT_SPEED_TPS / 60 then
-        a = acc.nothing
-      end
-      ride(c, car, s, a, dir_of(m.turn))
+      ride(c, car, s, crawl_pedal(speed * m.gear, m.gear > 0 and acc.accelerating or acc.reversing), dir_of(m.turn))
       return nil
     end
     s.stage, s.stage_tick = "stop", game.tick
@@ -1487,10 +1563,10 @@ function M.shunt_tick(c, car, d)
     local r = crawl(c, car, s)
     if r ~= "there" and r ~= "stopped" then return r end
     if s.stage == "leave" then
+      -- out of the corner as far as it could crawl: the route goes on from
+      -- here, guarded as ever (it names a building in the way, or asks again)
       M.brake(c)
-      if r == "there" then return "aligned" end
-      -- turned, but no way on along the next stretch that keeps clear
-      return shunt_failed(c, car, d, s, "it turned, but the way on along the next stretch is too narrow to drive")
+      return "aligned"
     end
     s.stage, s.stage_tick, s.approached = "stop", game.tick, true
   end
@@ -1498,14 +1574,17 @@ function M.shunt_tick(c, car, d)
   if s.stage == "stop" then
     if math.abs(speed) >= 0.003 then
       if game.tick - s.stage_tick > SHUNT_STOP_TICKS then
+        if not corner then M.brake(c) return "stuck" end
         return shunt_failed(c, car, d, s, "it didn't come to a stop to shunt")
       end
       ride(c, car, s, acc.braking, rdir.straight)
       return nil
     end
     ride(c, car, s, acc.nothing, rdir.straight)
-    if s.kind == "corner" and not s.approached then
-      s.stage, s.stage_tick, s.moved_tick, s.approached = "approach", game.tick, game.tick, true
+    if corner and not s.approached then
+      local w = M.wedged(c, car)
+      if w then return wedged_result(c, car, w) end
+      s.stage, s.stage_tick, s.still_at, s.approached = "approach", game.tick, nil, true
       s.from, s.goal = { x = car.position.x, y = car.position.y }, s.at
       return nil
     end
@@ -1515,27 +1594,31 @@ function M.shunt_tick(c, car, d)
   -- standing: facing along the next stretch (then on at a crawl until the
   -- drive's own guard has room), or the next move
   if math.abs(diff) <= SHUNT_TOLERANCE then
-    if s.kind ~= "corner" or M.blocker(c, car, 1, M.stopping_distance(M.turn_speed(car))) == nil then
+    if not corner or M.blocker(c, car, 1, M.stopping_distance(M.corner_speed(car))) == nil then
       return "aligned"
     end
+    local w = M.wedged(c, car)
+    if w then return wedged_result(c, car, w) end
     local fx, fy = heading(s.heading)
     local hl = half_size(car)
-    s.stage, s.stage_tick, s.moved_tick = "leave", game.tick, game.tick
+    s.stage, s.stage_tick, s.still_at = "leave", game.tick, nil
     s.from = { x = car.position.x, y = car.position.y }
     s.goal = { x = car.position.x + fx * (2 * hl + 1), y = car.position.y + fy * (2 * hl + 1) }
     return nil
   end
+  local out_of_moves
   if s.moves >= SHUNT_MAX_PER_CORNER then
-    return shunt_failed(c, car, d, s, string.format(
-      "out of shunting moves for this corner (%d) before it faced along the next stretch", SHUNT_MAX_PER_CORNER))
+    out_of_moves = string.format(
+      "out of shunting moves for this corner (%d) before it faced along the next stretch", SHUNT_MAX_PER_CORNER)
+  elseif (d.shunt_total or 0) >= SHUNT_MAX_PER_DRIVE then
+    out_of_moves = string.format(
+      "out of shunting moves for this drive (%d) before it faced along the next stretch", SHUNT_MAX_PER_DRIVE)
   end
-  if (d.shunt_total or 0) >= SHUNT_MAX_PER_DRIVE then
-    return shunt_failed(c, car, d, s, string.format(
-      "out of shunting moves for this drive (%d) before it faced along the next stretch", SHUNT_MAX_PER_DRIVE))
+  if out_of_moves then
+    if not corner then M.brake(c) return "stuck" end
+    return shunt_failed(c, car, d, s, out_of_moves)
   end
-  local layers
-  pcall(function() layers = mask_layers(car.prototype.collision_mask) end)
-  if not layers then
+  if not vehicle_layers(car) then
     -- the guard can't tell what the vehicle would hit: no move at all
     return shunt_failed(c, car, d, s, "its collision data can't be read, so no move can be guarded")
   end
@@ -1544,7 +1627,7 @@ function M.shunt_tick(c, car, d)
   local plan, hit = plan_move(c, car, s, s.heading)
   if not plan then
     s.hit = hit or s.hit
-    if s.kind == "corner" and s.moves > 0 and math.abs(diff) >= CORNER_MIN_TURN then
+    if corner and s.moves > 0 and math.abs(diff) >= CORNER_MIN_TURN then
       -- turned partway in, no move left that keeps clear, and still a
       -- corner's worth to go: give up here. Less than that is a bend the
       -- drive follows (and guards) as before, like a corner with no move.
@@ -1560,7 +1643,7 @@ function M.shunt_tick(c, car, d)
   local msense = turn ~= 0 and M.rotation_sense(car, turn, gear) or nil
   s.move = { gear = gear, turn = turn, sense = msense, toward = msense ~= nil and diff * msense > 0,
     from = { x = car.position.x, y = car.position.y }, tick = game.tick, ticks = plan.ticks }
-  s.stage = "move"
+  s.stage, s.still_at = "move", nil
   ride(c, car, s, gear > 0 and acc.accelerating or acc.reversing, dir_of(turn))
   return nil
 end
@@ -1690,6 +1773,7 @@ function M.steer(c, car, goal, arrive_within, d, opts)
   local cap = speed_cap(c, car, d)
   local reach = M.reach_speed(car, dist, diff)
   if reach then cap = math.min(cap or math.huge, reach) end
+  if opts and opts.cap then cap = math.min(cap or math.huge, opts.cap) end
   if cap and speed_tps > cap then
     a = speed_tps > cap * 1.3 and acc.braking or acc.nothing
   end

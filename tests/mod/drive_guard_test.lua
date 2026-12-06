@@ -59,6 +59,7 @@ local surface = {
     end
     return out
   end,
+  count_tiles_filtered = function() return 0 end, -- no water here (an unreadable count is not open ground)
   request_path = function(spec)
     requests[#requests + 1] = spec
     return #requests
@@ -302,8 +303,27 @@ do -- circling without reaching the next waypoint (already facing it, so no shun
   check(#requests == before + 1, "drive_to: no waypoint reached for 10 s -> a new route")
 end
 
+do -- the same, not facing the waypoint: it shunts toward it first; a vehicle that doesn't turn (it stands
+  -- here) uses up the moves for it, and then the fresh route comes as before, no failure
+  reset(0, 0, 0, 0)
+  local task = seated_task(0, -60)
+  drive.tick(task)
+  answer(#requests, { { 0, 0 }, { 6, 0 }, { 6, -58 } })
+  drive.tick(task)
+  local before = #requests
+  game.tick = game.tick + 11 * 60
+  local r
+  for _ = 1, 2000 do
+    r = drive.tick(task)
+    if r or #requests > before then break end
+    game.tick = game.tick + 1
+  end
+  check(r == nil and #requests == before + 1, "drive_to: no waypoint reached, not facing it -> in the end a new route ("
+    .. tostring(r and r.detail) .. ")")
+end
+
 do -- swung off the route: a fresh route from here, and an honest message in the end
-  reset(0, 0, 0.75, 0) -- facing west, back toward the route: nothing to shunt
+  reset(0, 0, 0, 0)
   local task = seated_task(0, -60)
   drive.tick(task)
   answer(#requests, { { 0, 0 }, { 0, -10 }, { 0, -58 } })
