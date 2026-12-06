@@ -10,7 +10,7 @@ import struct
 import pytest
 
 from factorio_mcp.bridge import Bridge, ModError, escape_lua_string
-from factorio_mcp.rcon import RconClient, RconError
+from factorio_mcp.rcon import AUTH, AUTH_RESPONSE, RconClient, RconError, encode_packet
 
 
 class FakeFactorio:
@@ -84,6 +84,34 @@ async def fake():
     yield make
     for f in servers:
         await f.stop()
+
+
+@pytest.mark.parametrize("client_count", [0, 2], ids=["no-clients", "two-idle-clients"])
+async def test_fake_factorio_stop_closes_listener_and_clients(client_count):
+    f = FakeFactorio(lambda m, p: {"ok": True})
+    port = await f.start()
+    clients = []
+    try:
+        async with asyncio.timeout(10):
+            for _ in range(client_count):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                clients.append((reader, writer))
+                # Wait for a reply so shutdown happens after the server has accepted this client.
+                writer.write(encode_packet(1, AUTH, "pw"))
+                await writer.drain()
+                reply = encode_packet(1, AUTH_RESPONSE, "")
+                assert await reader.readexactly(len(reply)) == reply
+
+            await f.stop()
+
+            assert not f.server.sockets
+            for reader, _ in clients:
+                assert await reader.read(1) == b""
+    finally:
+        f.server.close()
+        for _, writer in clients:
+            writer.close()
+        await asyncio.gather(*(writer.wait_closed() for _, writer in clients))
 
 
 def test_escape_lua_string():
