@@ -177,7 +177,11 @@ function M.search(g, opts)
   -- belt at tile i facing d: never on a foreign belt, never on a tile a
   -- foreign belt outputs into (it would pour its items into the route)
   local function belt_ok(i, d)
-    if g.belt and g.belt[i] then belt_refused[i] = true return false end
+    if g.belt and g.belt[i] then
+      -- only explored tiles go into the refusal report (fog of war)
+      if not g.known_xy or g.known_xy(i % g.W + g.x0, math.floor(i / g.W) + g.y0) then belt_refused[i] = true end
+      return false
+    end
     if g.blocked[i] then return false end
     if g.feed[i] and not feed_ok[i] then feed_refused[i] = true return false end
     if not endpoint[i] and g.touch[i] and not allow_touch then return false end

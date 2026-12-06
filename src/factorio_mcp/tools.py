@@ -222,6 +222,8 @@ SCHEDULE_INTERRUPTS_MIN_MOD = (0, 3, 8)
 # Options of older tools that need a newer mod (the tool itself stays listed).
 RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
 ROUTE_PIPE_FLUID_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # route_pipe fluid= (older mods ignore it)
+# route_belt checks ghosts and queued belts and returns `overbuild` from this mod on (#16)
+ROUTE_BELT_OVERBUILD_MIN_MOD: tuple[int, ...] = (0, 3, 8)
 
 
 # map_warnings (0.3.7 parameters): the default prints the whole list while it
@@ -2131,6 +2133,11 @@ def register(app: MCPServer, game: Game) -> None:
             lines.append("Effect: " + e)
         for w in as_list(r.get("warnings")):
             lines.append("Warning: " + w)
+        if kind == "belt" and "overbuild" not in r:
+            lines.append(f"Warning: the game server's factorio-mcp mod is older than "
+                         f"{fmt_version(ROUTE_BELT_OVERBUILD_MIN_MOD)}: this plan only avoided built belts (not ghosts "
+                         "or belts queued in build jobs) and had no final overbuild check — check the placements "
+                         "before building, or update the server mod.")
         if not build:
             lines.append("Nothing was built. Call again with build=true, or pass the placements to build_plan.")
             return "\n".join(lines)
@@ -2211,10 +2218,13 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Plan a belt route between two points on explored ground and optionally build it (build=true queues normal "
           "build jobs: items from your inventory, auto-crafted if missing). A* over tiles and facings with underground "
           "belts to cross obstacles and other belts. Never builds over a belt that is not part of the route: built "
-          "belts, belt ghosts and belts queued in anyone's build jobs; never placed where a foreign belt, inserter or "
+          "belts, belt ghosts and belts queued in build jobs of your force's characters; never placed where a foreign belt, inserter or "
           "drill would interact with it; checked for self side-loading. Join an existing belt only on purpose, with "
           "port \"belt\" at the start (continue it) or the end (join it). Returns placements, bill of materials, "
-          "trees to mine, the effect on a joined belt and warnings; a refusal says what blocked it.")
+          "trees to mine, the effect on a joined belt and warnings; a refusal says what blocked it. The belt checks "
+          f"run at planning time and need mod {fmt_version(ROUTE_BELT_OVERBUILD_MIN_MOD)}+ (older mods only avoid "
+          "built belts; the reply warns); a build step whose tile holds a belt by then fails instead of building "
+          "over it.")
     async def route_belt(
         start: Endpoint,
         end: Endpoint,

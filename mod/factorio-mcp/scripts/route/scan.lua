@@ -22,12 +22,16 @@ local function d4(dir16) return math.floor((dir16 or 0) / 4) % 4 end
 local BELT_TYPE_SET = {}
 for _, t in ipairs(BELT_TYPES) do BELT_TYPE_SET[t] = true end
 
--- Belts that are coming but not built yet: every character's active and
--- queued build_plan / place jobs (#16). A route over them would be refused
--- tile by tile when the earlier job has built its belt, or block that job.
+-- Belts that are coming but not built yet: the active and queued build_plan /
+-- place jobs of every character of `force` whose body is on `surface` (#16).
+-- A route over them would be refused tile by tile when the earlier job has
+-- built its belt, or block that job. A character without a body (dead) can't
+-- build, and another force's plans are its own business: neither counts.
 -- skip_lane: a character whose queue is about to be replaced (replace=true).
--- Returns { {name, type, x, y, dir16, ug_type, job, who}, ... } on surface.
-function M.queued_belts(surface, skip_lane)
+-- box = {x1, y1, x2, y2}: only steps inside it are kept (checked before any
+-- prototype lookup, so a long queue elsewhere costs a comparison per step).
+-- Returns { {name, type, x, y, dir16, ug_type, job, who}, ... }.
+function M.queued_belts(surface, skip_lane, force, box)
   local out = {}
   local lanes = storage and storage.tasks and storage.tasks.by_companion
   if not lanes then return out end
@@ -46,6 +50,7 @@ function M.queued_belts(surface, skip_lane)
     if type(pos) ~= "table" then return end
     local x, y = tonumber(pos.x or pos[1]), tonumber(pos.y or pos[2])
     if not x or not y then return end
+    if box and (x < box[1] or x > box[3] or y < box[2] or y > box[4]) then return end
     local ep = entity_of(item, entity)
     if ep then
       out[#out + 1] = { name = ep.name, type = ep.type, x = x, y = y, dir16 = tonumber(dir) or 0, ug_type = ug_type,
@@ -53,12 +58,14 @@ function M.queued_belts(surface, skip_lane)
     end
   end
   for who, l in pairs(lanes) do
-    local same = true
-    pcall(function()
-      local body = companion.get(who)
-      if body and body.valid and body.surface ~= surface then same = false end
-    end)
-    if same and who ~= skip_lane then
+    local counts = false
+    if who ~= skip_lane then
+      pcall(function()
+        local body = companion.get(who)
+        counts = body ~= nil and body.valid and body.surface == surface and (force == nil or body.force == force)
+      end)
+    end
+    if counts then
       local list = {}
       if l.active then list[#list + 1] = l.active end
       for _, q in ipairs(l.queue or {}) do list[#list + 1] = q end
@@ -116,7 +123,10 @@ function M.build(opts, x1, y1, x2, y2)
         g.belt[i] = true
         -- a built belt outranks a ghost or a queued one on the same tile in reports
         if not g.belt_who[i] or who.kind == "belt" then g.belt_who[i] = who end
-        if btype == "underground-belt" then g.ug[i] = name; g.ug_dir[i] = d end
+        -- a built underground outranks a ghost or a queued one, as in belt_who
+        if btype == "underground-belt" and (who.kind == "belt" or g.ug_dir[i] == nil) then
+          g.ug[i] = name; g.ug_dir[i] = d
+        end
       end
       local feeds = not (btype == "underground-belt" and ug_type == "input")
       if feeds then
@@ -143,18 +153,16 @@ function M.build(opts, x1, y1, x2, y2)
       add_belt(e.ghost_type, e.ghost_name, e.position.x, e.position.y, e.direction, ug_type, { kind = "ghost" })
     end
   end)
-  -- belts queued in build jobs (any character's), not built yet
+  -- belts queued in build jobs (characters of this force on this surface), not built yet
   if opts.queued ~= false then
-    for _, q in ipairs(M.queued_belts(surface, opts.skip_lane)) do
+    for _, q in ipairs(M.queued_belts(surface, opts.skip_lane, force, { x1 - 1, y1 - 1, x2 + 2, y2 + 2 })) do
       local x, y = q.x, q.y
-      if x >= x1 - 1 and x <= x2 + 2 and y >= y1 - 1 and y <= y2 + 2 then
-        if q.type ~= "splitter" then
-          -- a whole number names the tile (build_plan snaps it the same way)
-          if x == math.floor(x) then x = x + 0.5 end
-          if y == math.floor(y) then y = y + 0.5 end
-        end
-        add_belt(q.type, q.name, x, y, q.dir16, q.ug_type, { kind = "queued", job = q.job, by = q.who })
+      if q.type ~= "splitter" then
+        -- a whole number names the tile (build_plan snaps it the same way)
+        if x == math.floor(x) then x = x + 0.5 end
+        if y == math.floor(y) then y = y + 0.5 end
       end
+      add_belt(q.type, q.name, x, y, q.dir16, q.ug_type, { kind = "queued", job = q.job, by = q.who })
     end
   end
 
@@ -233,6 +241,8 @@ function M.build(opts, x1, y1, x2, y2)
     end
     return v
   end
+  -- is the tile at map position (x, y) explored? (reports never describe what stands on unexplored ground)
+  g.known_xy = function(x, y) return known(math.floor(x), math.floor(y)) end
   local function check(i)
     local x, y = (i % W) + x1, math.floor(i / W) + y1
     if avoid[i] or not known(x, y) then return true end

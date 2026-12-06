@@ -53,3 +53,32 @@ async def test_plain_plan_does_not_send_replace_queue():
     await reg(rcon)["route_belt"](start=T.Endpoint(x=0, y=0), end=T.Endpoint(x=1, y=0), replace=True)
     _, p = sent(rcon)
     assert "replace_queue" not in p
+
+
+async def test_older_mod_without_overbuild_check_is_flagged():
+    # a mod before 0.3.8 returns no `overbuild`: it checked neither ghosts nor queued belts
+    old = {k: v for k, v in ROUTE.items() if k not in ("warnings", "overbuild")}
+    rcon = FakeRcon(env(data=old))
+    out = await reg(rcon)["route_belt"](start=T.Endpoint(x=0, y=0), end=T.Endpoint(x=1, y=0))
+    assert "Warning: the game server's factorio-mcp mod is older than 0.3.8" in out
+    rcon2 = FakeRcon(env(data=ROUTE))
+    out2 = await reg(rcon2)["route_belt"](start=T.Endpoint(x=0, y=0), end=T.Endpoint(x=1, y=0))
+    assert "older than" not in out2
+
+
+def test_description_names_the_mod_version():
+    from test_query_tools import Bridge, FakeApp, FakeGame
+
+    class DescApp(FakeApp):
+        def __init__(self):
+            super().__init__()
+            self.desc = {}
+
+        def tool(self, name=None, description=None):
+            self.desc[name] = description
+            return super().tool(name, description)
+
+    app = DescApp()
+    T.register(app, FakeGame(Bridge(FakeRcon(env(data=ROUTE)), "agent"), inbox=False))
+    desc = app.desc["route_belt"]
+    assert "0.3.8" in desc and "planning time" in desc

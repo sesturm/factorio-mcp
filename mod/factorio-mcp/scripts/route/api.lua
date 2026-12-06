@@ -339,8 +339,10 @@ end
 
 -- ------------------------------------------------------------ belt endpoints
 -- A belt-like thing on the grid (#16), in words.
-local function who_text(w)
+-- g given: a belt on unexplored ground is not described (fog of war).
+local function who_text(w, g)
   if not w then return "a belt" end
+  if g and g.known_xy and w.x and not g.known_xy(w.x, w.y) then return "a belt on unexplored ground" end
   local at = fmt_pos(w.x, w.y)
   if w.kind == "ghost" then return "a ghost of " .. w.name .. " at " .. at end
   if w.kind == "queued" then
@@ -371,7 +373,7 @@ function M.belt_failure(g, opts, stats, expansions, from, to, why)
   for i in pairs(stats and stats.belt_refused or {}) do
     n = n + 1
     local w = g.belt_who[i]
-    local t = who_text(w)
+    local t = who_text(w, g)
     if not seen[t] then seen[t] = true; items[#items + 1] = { t = t, r = RANK[w and w.kind] or 4 } end
   end
   table.sort(items, function(a, b) if a.r ~= b.r then return a.r < b.r end return a.t < b.t end)
@@ -385,7 +387,7 @@ function M.belt_failure(g, opts, stats, expansions, from, to, why)
   local fseen = {}
   for i in pairs(stats and stats.feed_refused or {}) do
     fed = fed + 1
-    local t = who_text(g.feed_who[i])
+    local t = who_text(g.feed_who[i], g)
     if not fseen[t] then fseen[t] = true; fl[#fl + 1] = t end
   end
   table.sort(fl)
@@ -488,15 +490,15 @@ function M.route(params, kind)
     if g.belt[s_i] then
       error(string.format("%s at %s already outputs into %s — the route never builds over a belt; continue from the "
         .. "end of that line (trace_belt shows where it ends)", from.label,
-        fmt_pos(from.continues.position.x, from.continues.position.y), who_text(g.belt_who[s_i])))
+        fmt_pos(from.continues.position.x, from.continues.position.y), who_text(g.belt_who[s_i], g)))
     end
     feed_ok[s_i] = true
   elseif g.belt[s_i] then
     error(string.format("the start tile %s holds %s — the route never builds over a belt; start on a free tile, or "
-      .. 'with port="belt" on your belt to continue it from its output end', s_at, who_text(g.belt_who[s_i])))
+      .. 'with port="belt" on your belt to continue it from its output end', s_at, who_text(g.belt_who[s_i], g)))
   elseif g.feed[s_i] then
     error(string.format("%s outputs into the start tile %s, so its items would flow into the route — start with "
-      .. 'port="belt" on that belt to continue it, or on a tile no belt outputs into', who_text(g.feed_who[s_i]), s_at))
+      .. 'port="belt" on that belt to continue it, or on a tile no belt outputs into', who_text(g.feed_who[s_i], g), s_at))
   end
   if g.blocked[s_i] then
     local tx, ty = from.tile[1] + 0.5, from.tile[2] + 0.5
@@ -520,9 +522,9 @@ function M.route(params, kind)
       local ni = g.idx(nx, ny)
       if ni and d ~= core.opposite(bd) then
         if g.belt[ni] then
-          why_not[#why_not + 1] = who_text(g.belt_who[ni]) .. " is there"
+          why_not[#why_not + 1] = who_text(g.belt_who[ni], g) .. " is there"
         elseif g.feed[ni] then
-          why_not[#why_not + 1] = who_text(g.feed_who[ni]) .. " outputs into " .. fmt_pos(nx + 0.5, ny + 0.5)
+          why_not[#why_not + 1] = who_text(g.feed_who[ni], g) .. " outputs into " .. fmt_pos(nx + 0.5, ny + 0.5)
         else
           goal_tiles[ni] = true
           goal_dirs[ni] = { [d] = true }
@@ -541,10 +543,10 @@ function M.route(params, kind)
     local t_at = fmt_pos(to.tile[1] + 0.5, to.tile[2] + 0.5)
     if g.belt[t_i] then
       error(string.format("the goal tile %s holds %s — the route never builds over a belt; end on a free tile, or "
-        .. 'with port="belt" on your belt to join it', t_at, who_text(g.belt_who[t_i])))
+        .. 'with port="belt" on your belt to join it', t_at, who_text(g.belt_who[t_i], g)))
     elseif g.feed[t_i] then
       error(string.format("%s outputs into the goal tile %s, so it would side-load into the route's last belt — end "
-        .. 'on another tile, or with port="belt" on a belt to join it', who_text(g.feed_who[t_i]), t_at))
+        .. 'on another tile, or with port="belt" on a belt to join it', who_text(g.feed_who[t_i], g), t_at))
     end
     goal_tiles[t_i] = true
     endpoint[t_i] = true
@@ -657,7 +659,7 @@ function M.route(params, kind)
       if o and g.belt[o] then
         warnings[#warnings + 1] = string.format("the last belt at %s outputs into %s, a belt that is not part of this "
           .. "route (it extends or side-loads it) — pass another direction, or end with port=\"belt\" on it if that "
-          .. "is the plan", tile_text(g, last.tile), who_text(g.belt_who[o]))
+          .. "is the plan", tile_text(g, last.tile), who_text(g.belt_who[o], g))
       end
     end
     -- safety net: nothing may stand on a tile of the route (checked against the live map, not the grid)
@@ -674,7 +676,7 @@ function M.route(params, kind)
       end
       if not w then
         local i = g.idx(tx, ty)
-        if i and g.belt[i] then w = who_text(g.belt_who[i]) end
+        if i and g.belt[i] then w = who_text(g.belt_who[i], g) end
       end
       if w then
         overbuild[#overbuild + 1] = w

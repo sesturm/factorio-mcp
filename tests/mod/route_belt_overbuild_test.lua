@@ -45,9 +45,12 @@ local function add_ghost(x, y, dir16)
   ents[#ents + 1] = e
   return e
 end
+local bodies, unknown_chunk
 local function reset()
   ents = {}
   storage.tasks.by_companion = {}
+  for k in pairs(bodies) do bodies[k] = nil end
+  for k in pairs(unknown_chunk) do unknown_chunk[k] = nil end
 end
 
 local function in_area(e, a)
@@ -95,10 +98,22 @@ local surface = {
 local char = { valid = true, surface = surface, force = FORCE, position = { x = 0, y = 0 } }
 char.get_item_count = function() return 100 end
 
-package.loaded["scripts.companion"] = { require_companion = function() return char end, get = function() return char end,
+-- bodies[name]: another character's body (false = dead, no body); default: same surface and force as ours
+bodies = {}
+package.loaded["scripts.companion"] = { require_companion = function() return char end,
+  get = function(name)
+    local b = bodies[name]
+    if b == false then return nil end
+    return b or char
+  end,
   context = function() return "Me" end }
-package.loaded["scripts.vision"] = { is_known = function() return true end, require_known = function() end }
+-- unknown_chunk["cx,cy"] = true: that 32x32 chunk is unexplored
+unknown_chunk = {}
+package.loaded["scripts.vision"] = { is_known = function(_, _, p)
+    return not unknown_chunk[math.floor((p.x or p[1]) / 32) .. "," .. math.floor((p.y or p[2]) / 32)]
+  end, require_known = function() end }
 local api = require("scripts.route.api")
+local scan = require("scripts.route.scan")
 
 local function route(from, to, extra)
   local p = { from = from, to = to, margin = 3 }
@@ -243,6 +258,55 @@ do
     end
     check(not bad, "no own underground on the row of the foreign entrance")
   end
+end
+
+-- 9. another force's queued belts and a dead character's queue don't count (#46 review)
+do
+  reset()
+  local steps = {}
+  for y = -8, 8 do steps[#steps + 1] = { item = "transport-belt", position = { x = 5.5, y = y + 0.5 }, direction = 8 } end
+  storage.tasks.by_companion.Foreign = { queue = { { id = 20, type = "build_plan", steps = steps } } }
+  bodies.Foreign = { valid = true, surface = surface, force = OTHER }
+  local ok, r = route({ x = 0, y = 0, direction = 4 }, { x = 10, y = 0, direction = 4 }, { allow_underground = false })
+  check(ok and r.length == 11, "another force's queued belts don't count" .. (ok and "" or (" — " .. tostring(r))))
+  bodies.Foreign = false
+  local ok2, r2 = route({ x = 0, y = 0, direction = 4 }, { x = 10, y = 0, direction = 4 }, { allow_underground = false })
+  check(ok2 and r2.length == 11, "a dead character's queue (no body) doesn't count")
+  bodies.Foreign = nil
+  local ok3 = route({ x = 0, y = 0, direction = 4 }, { x = 10, y = 0, direction = 4 }, { allow_underground = false })
+  check(not ok3, "the same queue of a living same-force character counts")
+  -- only steps near the routing area are collected
+  local q = scan.queued_belts(surface, nil, FORCE, { 4, -2, 6, 2 })
+  check(#q == 4, "queued_belts keeps only the steps inside the box (got " .. #q .. ")")
+end
+
+-- 10. a queued underground on a built one's tile does not hide the built direction (#46 review)
+do
+  reset()
+  add_belt(5, 0, 4, FORCE, "underground-belt", "output")
+  storage.tasks.by_companion.Other = { queue = { { id = 30, type = "place", item = "underground-belt",
+    position = { x = 5, y = 0 }, direction = 8, underground_type = "input" } } }
+  local g = scan.build({ surface = surface, force = FORCE, place_name = "transport-belt" }, 0, -3, 10, 3)
+  local i = g.idx(5, 0)
+  check(g.ug_dir[i] == 1 and g.belt_who[i].kind == "belt", "the built underground's direction (east) is kept")
+end
+
+-- 11. blockers on unexplored ground are not described (#46 review)
+do
+  reset()
+  for y = -8, 8 do add_belt(28, y, 8) end -- explored, in the way
+  for y = -8, 8 do add_belt(32, y, 8) end -- next to the start, but in the unexplored chunk east of x = 31
+  unknown_chunk["1,-1"] = true
+  unknown_chunk["1,0"] = true
+  local ok, r = route({ x = 30, y = 0, direction = 12 }, { x = 26, y = 0, direction = 12 }, { allow_underground = false })
+  check(not ok and tostring(r):find(" 7 tile%(s%) refused") and tostring(r):find("%(28%.5") and not tostring(r):find("%(32%.5"),
+    "a refusal names belts on explored tiles only")
+  reset()
+  add_belt(32, 0, 12) -- faces west, outputs into the goal tile (31, 0) from the unexplored chunk east of it
+  unknown_chunk["1,0"] = true
+  local ok2, r2 = route({ x = 24, y = 0 }, { x = 31, y = 0 })
+  check(not ok2 and tostring(r2):find("unexplored") and not tostring(r2):find("%(32%.5"),
+    "a feeding belt on unexplored ground is not located")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
