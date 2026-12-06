@@ -1339,6 +1339,14 @@ def register(app: MCPServer, game: Game) -> None:
                 task["at"] = at
         return await run_job(task, wait_s, replace, optional)
 
+    async def need_recipe_clear_mod() -> None:
+        # bind first: the version is known after it even if the earlier probe failed
+        await game.bridge()
+        v = getattr(game, "mod_version", None)
+        if v is not None and v < RECIPE_CLEAR_MIN_MOD:
+            raise ToolError(f"clearing a recipe needs factorio-mcp mod {fmt_version(RECIPE_CLEAR_MIN_MOD)} on the "
+                            f"game server (it runs {fmt_version(v)})")
+
     @tool("Set the recipe of the crafting machine at x,y (walks within reach). clear=true (or no recipe) removes "
           "the recipe like the GUI does, e.g. to idle a cracking plant; whatever was inside comes back to you.")
     async def set_recipe(x: Coord, y: Coord, recipe: str | None = None, clear: bool = False, wait_s: WaitS = None,
@@ -1349,10 +1357,7 @@ def register(app: MCPServer, game: Game) -> None:
             raise ValueError("give either recipe or clear=true, not both")
         task: dict[str, Any] = {"type": "set_recipe", "target": {"x": x, "y": y}}
         if recipe is None:
-            v = getattr(game, "mod_version", None)
-            if v is not None and v < RECIPE_CLEAR_MIN_MOD:
-                raise ToolError(f"clearing a recipe needs factorio-mcp mod {fmt_version(RECIPE_CLEAR_MIN_MOD)} on the "
-                                f"game server (it runs {fmt_version(v)})")
+            await need_recipe_clear_mod()
             task["clear"] = True
         else:
             task["recipe"] = recipe
@@ -1531,6 +1536,8 @@ def register(app: MCPServer, game: Game) -> None:
     async def run_plan(steps: Annotated[list[PlanStep], Field(min_length=1, max_length=25)],
                        wait_s: WaitS = None, replace: Replace = False) -> str:
         b = await game.bridge()
+        if any(s.clear for s in steps):
+            await need_recipe_clear_mod()  # before replace drops the queue or any step runs
         if replace:
             game.new_queue()
         chain = game.queue

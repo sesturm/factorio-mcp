@@ -58,3 +58,52 @@ async def test_run_plan_step_can_clear():
     await reg(rcon)["run_plan"](steps=[T.PlanStep(type="set_recipe", x=1, y=2, clear=True)], wait_s=0)
     t = task_of(rcon)
     assert t["type"] == "set_recipe" and t["clear"] is True and "recipe" not in t
+
+
+class BindingGame(QueueGame):
+    """The version is unknown until bridge() binds (a failed probe before)."""
+
+    def __init__(self, bridge, bound_version):
+        super().__init__(bridge, inbox=False)
+        self.mod_version = None
+        self._bound_version = bound_version
+        self.new_queues = 0
+
+    async def bridge(self):
+        self.mod_version = self._bound_version
+        return await super().bridge()
+
+    def new_queue(self):
+        self.new_queues += 1
+
+
+def reg_binding(rcon, bound_version):
+    app = FakeApp()
+    game = BindingGame(Bridge(rcon, "agent"), bound_version)
+    T.register(app, game)
+    return app.registry, game
+
+
+async def test_set_recipe_clear_checks_version_after_bind():
+    rcon = FakeRcon(queued())
+    registry, _ = reg_binding(rcon, (0, 3, 6))
+    with pytest.raises(ToolError, match="needs factorio-mcp mod 0.3.7"):
+        await registry["set_recipe"](x=0, y=0, clear=True)
+    assert rcon.commands == []
+
+
+async def test_run_plan_clear_needs_mod_037_before_anything_is_queued():
+    rcon = FakeRcon(queued(), queued())
+    registry, game = reg_binding(rcon, (0, 3, 6))
+    steps = [T.PlanStep(type="set_recipe", x=1, y=2, recipe="iron-gear-wheel"),
+             T.PlanStep(type="set_recipe", x=1, y=2, clear=True)]
+    with pytest.raises(ToolError, match="needs factorio-mcp mod 0.3.7"):
+        await registry["run_plan"](steps=steps, wait_s=0, replace=True)
+    assert rcon.commands == [] and game.new_queues == 0  # replace=True didn't drop the queue
+
+
+async def test_run_plan_recipe_steps_still_run_on_old_mod():
+    rcon = FakeRcon(queued())
+    registry, _ = reg_binding(rcon, (0, 3, 6))
+    await registry["run_plan"](steps=[T.PlanStep(type="set_recipe", x=1, y=2, recipe="iron-gear-wheel")], wait_s=0)
+    assert task_of(rcon)["recipe"] == "iron-gear-wheel"
