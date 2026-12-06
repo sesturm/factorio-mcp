@@ -1,0 +1,85 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Review setup for factorio-mcp. The rules live in CODING_STANDARDS.md; this file points
+# CodeRabbit at them and adds per-path focus. See issue #56.
+language: en-US
+tone_instructions: >-
+  Be direct and specific. For every finding, name the CODING_STANDARDS.md rule number it
+  falls under (or say "outside the standards") and give a concrete failure scenario.
+
+reviews:
+  profile: chill
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    # Every finding gets an answer before merge, so pausing only hides findings in the summary.
+    auto_pause_after_reviewed_commits: 0
+
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Review against CODING_STANDARDS.md. Report everything you find in the first round,
+        including the same pattern in sibling code paths, instead of one instance per round.
+        Do not ask for a mod version bump in mod/factorio-mcp/info.json: the manifest changes
+        only in a dedicated "Release mod x.y.z" PR (standards rule 14); feature PRs set
+        TOOL_MIN_MOD to the coming release.
+    - path: "mod/factorio-mcp/scripts/**/*.lua"
+      instructions: |
+        This code drives characters in a live multiplayer game. Focus on rules 1-6:
+        - Is the world re-checked right before each mine/deconstruct/fire/insert/place/drive
+          step, or only at job start or from a cache? Caches may only cache refusals.
+        - What happens when a prototype, entity or effect cannot be read? It must refuse or
+          hold with a reason, never count as harmless, zero or done.
+        - Can any wait/hold/retry/approach state persist without a goal and an end? Each must
+          be bounded and finish the job with a result naming the reason.
+        - Do vision.lua rules (filter_visible, filter_known, is_known, require_known,
+          explore_radius) apply in every branch, e.g. visible and hidden targets, units and
+          buildings, first try and retry?
+        - Could the change damage, depower (without allow_power_cut) or overbuild our own
+          entities?
+    - path: "src/factorio_mcp/**/*.py"
+      instructions: |
+        Focus on rules 6-9: version gating through TOOL_MIN_MOD on every entry point
+        (including run_plan / dry_run steps), tool descriptions that state the minimum mod
+        version and the behaviour on older mods, limits and rounding identical to the Lua
+        side, and replies that only claim what is known.
+    - path: "tests/**"
+      instructions: |
+        Rules 10-12: does each fix have a test that would fail without it? Do stubs model the
+        property under test (positions, visibility, validity) instead of returning constants?
+    - path: "README.md"
+      instructions: |
+        The tool table must match the tool definitions and minimum mod versions in
+        src/factorio_mcp/tools.py (rule 9).
+    - path: "docs/PROTOCOL.md"
+      instructions: |
+        Numbers, order and conditions must match what the mod code actually does (rule 9).
+
+  pre_merge_checks:
+    custom_checks:
+      - name: "Manifest version only in release PRs"
+        mode: warning
+        instructions: |
+          Pass if the "version" field of mod/factorio-mcp/info.json is unchanged by this PR.
+          If it changed, pass only if the whole PR title is exactly "Release mod X.Y.Z"
+          (X, Y, Z are integers) and X.Y.Z equals the new "version" value.
+          Fail in every other case.
+      - name: "Docs follow tool changes"
+        mode: warning
+        instructions: |
+          Check two conditions; the check passes only if both hold.
+          (a) If the PR adds, removes or renames a tool, or changes a tool's parameters or
+              its entry in TOOL_MIN_MOD in src/factorio_mcp/tools.py, then README.md must
+              also be changed in the PR. PRs without such a change satisfy (a).
+          (b) If the PR changes files under mod/factorio-mcp/scripts/ (other than tests or
+              comments only), then docs/PROTOCOL.md must also be changed in the PR, unless
+              the PR description contains the line "Protocol: unchanged". PRs without such a
+              change satisfy (b).
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "CODING_STANDARDS.md"
