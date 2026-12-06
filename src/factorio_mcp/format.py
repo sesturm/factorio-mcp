@@ -451,6 +451,27 @@ def belt_trace(r: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def lane_prediction(r: dict[str, Any]) -> str:
+    results = as_list(r.get("results"))
+    notes = [str(n) for n in as_list(r.get("notes"))]
+    p = r.get("position")
+    head = (f"Lanes at ({p['x']}, {p['y']}):" if p else
+            f"Lanes for {r.get('planned', 0)} planned step(s) (straight belt runs left out):")
+    lines = [head]
+    out = [x for x in results if not x.get("feeds_here")]
+    fed = [x for x in results if x.get("feeds_here")]
+    lines.extend(f"  {x.get('text')}" for x in out)
+    if fed:
+        lines.append("What fills this belt tile:")
+        lines.extend(f"  {x.get('text')}" for x in fed)
+    if r.get("omitted"):
+        lines.append(f"  {r['omitted']} more answer(s) left out (reply limit); ask about fewer steps or one position.")
+    if not results and not notes:
+        lines.append("  nothing planned drops onto or side-loads a belt.")
+    lines.extend(f"  Note: {n}." for n in notes)
+    return "\n".join(lines)
+
+
 def tech_tree(r: dict[str, Any]) -> str:
     cur = r.get("current")
     lines = [f"Research in progress: {cur} ({r.get('progress', 0)}% done)." if cur else "No research in progress."]
