@@ -6,6 +6,8 @@
     release_asset.py verify-payload ZIP MOD_DIR VERSION
                                            does ZIP hold exactly MOD_DIR's files, byte for byte,
                                            under factorio-mcp_VERSION/?
+    release_asset.py delete-assets [ID ...]    delete release assets (GH_TOKEN needs
+                                           contents: write); one already gone (404) is fine
 
 `plan` reads INPUT_TAG (optional, "vX.Y.Z" from a manual run; empty = the version in
 MANIFEST), looks the release up with GH_TOKEN (read access is enough) and writes the
@@ -131,6 +133,30 @@ def verify_payload(path: Path | str, mod_dir: Path | str, version: str) -> None:
         raise PlanError(f"{path.name} does not match {mod_dir}: " + "; ".join(problems))
 
 
+def delete_assets(ids: list[str]) -> None:
+    """Delete release assets by id. Replay-safe: an asset that is already gone (404, e.g.
+    deleted by an earlier attempt of the same plan) counts as deleted; any other error fails."""
+    for i in ids:
+        if not re.fullmatch(r"[0-9]+", i):
+            raise PlanError(f"bad asset id {i!r}")
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    for i in ids:
+        req = urllib.request.Request(
+            f"{api}/repos/{os.environ['GITHUB_REPOSITORY']}/releases/assets/{i}",
+            method="DELETE",
+            headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30):
+                print(f"Deleted incomplete asset {i}.")
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise PlanError(f"deleting asset {i} failed with HTTP {e.code}") from None
+            print(f"Asset {i} is already gone.")
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise PlanError(f"deleting asset {i} failed: {e}") from None
+
+
 def _get_release(tag: str) -> dict | None:
     api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
     url = f"{api}/repos/{os.environ['GITHUB_REPOSITORY']}/releases/tags/{tag}"
@@ -164,6 +190,8 @@ def main(argv: list[str]) -> int:
     try:
         if len(argv) == 2 and argv[0] == "plan":
             _plan(argv[1])
+        elif argv and argv[0] == "delete-assets":
+            delete_assets(argv[1:])
         elif len(argv) == 4 and argv[0] == "verify-payload":
             verify_payload(argv[1], argv[2], argv[3])
             print(f"{argv[1]}: exactly the files of {argv[2]}, byte for byte")

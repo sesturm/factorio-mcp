@@ -85,19 +85,27 @@ three jobs take over (logic in `scripts/release_asset.py`, tested in `tests/test
      nothing to do;
    - otherwise the zip is built; same-named assets that are incomplete (for example state
      `starter`, left by a failed upload) are marked for deletion. Any other API answer fails the job.
-2. `build-zip` (read-only, no token in any step) checks out the tag, builds with
-   `factorio-mcp package-mod` (which names the zip after the tag's manifest), checks the zip name
-   and the manifest inside the zip, and hands the zip on as a workflow artifact.
+2. `build-zip` (read-only, no token in any step) checks out the tag and builds with that tag's own
+   `factorio-mcp package-mod` (which names the zip after the tag's manifest). It checks the zip
+   name and the manifest inside the zip with `scripts/release_asset.py` from the workflow's own
+   commit, and hands the zip on as a workflow artifact.
 3. `publish-zip` (`contents: write`, default token) takes the artifact on a fresh runner and runs
-   nothing from the build. It checks out only the mod directory and `scripts/release_asset.py` at
-   the release tag (sparse checkout, no build, no dependencies) and runs
-   `release_asset.py verify-payload`: the zip must hold exactly the files of that tagged mod
-   directory under `factorio-mcp_<version>/`, byte for byte (no extra entry, no missing file, no
-   changed byte). Only then it deletes the incomplete assets and uploads. It never overwrites a
-   complete asset. The App token stays in the yeet job. The checker is repository code, but
-   standard library only and from the tagged tree, so nothing a build produced runs with the write
-   token. Tags whose tree has no `verify-payload` (anything before this workflow) cannot be
-   published this way.
+   nothing from the build or the tag. It checks out `scripts/release_asset.py` from the workflow's
+   own commit (`github.sha`, the `main` commit the run started from) into `verifier/`, and only the
+   mod directory at the release tag into `tagged/`, as data. `release_asset.py verify-payload` then
+   requires the zip to hold exactly the files of that tagged mod directory under
+   `factorio-mcp_<version>/`, byte for byte (no extra entry, no missing file, no changed byte).
+   Only then it deletes the incomplete assets (`release_asset.py delete-assets`) and uploads. It
+   never overwrites a complete asset. The App token stays in the yeet job. The checker is
+   standard library only.
+
+Because the build uses the tag's own `package-mod` and both checks use the workflow's script,
+releases tagged before this workflow (for example `v0.3.8`) can be repaired too.
+
+**Re-runs.** "Re-run all jobs" plans again from the current state of the release. "Re-run failed
+jobs" reuses the old plan, including the list of incomplete assets to delete; that is safe because
+deleting an asset that is already gone (HTTP 404) counts as done. Any other delete error fails the
+job before the upload.
 
 The zip jobs run even when the yeet job failed (only a cancelled run skips them). Every push to
 `main` therefore repairs the release of the **current manifest version**. Once `main` has moved on

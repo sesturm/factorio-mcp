@@ -139,15 +139,22 @@ def fake_api():
     answers = {}
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
+        def _answer(self, method):
             assert self.headers["Authorization"] == "Bearer read-token"
-            code, body = answers.get(self.path, (404, {"message": "Not Found"}))
-            data = json.dumps(body).encode()
+            answers.setdefault("log", []).append((method, self.path))
+            code, body = answers.get((method, self.path), answers.get(self.path, (404, {"message": "Not Found"})))
+            data = json.dumps(body).encode() if body is not None else b""
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def do_GET(self):
+            self._answer("GET")
+
+        def do_DELETE(self):
+            self._answer("DELETE")
 
         def log_message(self, *args):
             pass
@@ -282,3 +289,56 @@ def test_payload_cli(tmp_path):
     assert ra.main(["verify-payload", str(good), str(root), "0.4.0"]) == 0
     bad = zip_of(tmp_path, root, change="info.json")
     assert ra.main(["verify-payload", str(bad), str(root), "0.4.0"]) == 1
+
+
+# --- replay-safe cleanup -----------------------------------------------------
+
+
+def run_delete(monkeypatch, api, ids):
+    monkeypatch.setenv("GITHUB_API_URL", api)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "owner/repo")
+    monkeypatch.setenv("GH_TOKEN", "read-token")
+    return ra.main(["delete-assets", *ids])
+
+
+def test_delete_removes_each_asset(monkeypatch, fake_api):
+    api, answers = fake_api
+    answers[("DELETE", "/repos/owner/repo/releases/assets/42")] = (204, None)
+    answers[("DELETE", "/repos/owner/repo/releases/assets/43")] = (204, None)
+    assert run_delete(monkeypatch, api, ["42", "43"]) == 0
+    assert answers["log"] == [("DELETE", "/repos/owner/repo/releases/assets/42"),
+                              ("DELETE", "/repos/owner/repo/releases/assets/43")]
+
+
+def test_delete_of_an_asset_that_is_already_gone_succeeds(monkeypatch, fake_api):
+    # "Re-run failed jobs" reuses the old plan; the asset may have been deleted by the first try.
+    api, _ = fake_api  # no answer configured: 404
+    assert run_delete(monkeypatch, api, ["42"]) == 0
+
+
+def test_delete_fails_on_other_errors(monkeypatch, fake_api):
+    api, answers = fake_api
+    answers[("DELETE", "/repos/owner/repo/releases/assets/42")] = (403, {"message": "Forbidden"})
+    assert run_delete(monkeypatch, api, ["42"]) == 1
+
+
+def test_delete_rejects_malformed_ids(monkeypatch, fake_api):
+    api, answers = fake_api
+    assert run_delete(monkeypatch, api, ["4x"]) == 1
+    assert "log" not in answers
+
+
+def test_delete_without_ids_does_nothing(monkeypatch, fake_api):
+    api, answers = fake_api
+    assert run_delete(monkeypatch, api, []) == 0
+    assert "log" not in answers
+
+
+# --- older tags: the mod tree is data, the verifier is the workflow's ----------
+
+
+def test_payload_check_needs_nothing_from_the_tagged_tree_but_the_mod(tmp_path):
+    # A tag from before release_asset.py existed has only its mod tree to offer.
+    root = mod_tree(tmp_path)
+    assert not (tmp_path / "tree" / "scripts").exists()
+    assert ra.main(["verify-payload", str(zip_of(tmp_path, root)), str(root), "0.4.0"]) == 0
