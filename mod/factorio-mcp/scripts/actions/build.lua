@@ -245,11 +245,63 @@ end
 
 M.set_recipe = {}
 
+-- Items a recipe change hands back (ingredients, finished products) go to
+-- the character like a player's GUI change does; overflow spills at its feet.
+local function take_back(c, removed)
+  local taken, dropped = 0, 0
+  if type(removed) == "table" then
+    for _, stack in ipairs(removed) do
+      if stack.name and (stack.count or 0) > 0 then
+        local d = items.give(c, { name = stack.name, count = stack.count, quality = stack.quality })
+        taken = taken + stack.count - d
+        dropped = dropped + d
+      end
+    end
+  end
+  return taken, dropped
+end
+
+local function take_back_note(taken, dropped)
+  return (taken > 0 and string.format(" (took %d leftover items into my inventory)", taken) or "")
+    .. (dropped > 0 and string.format("; %d didn't fit and are on the ground at my feet", dropped) or "")
+end
+
+-- Removing the recipe, as the GUI's clear button does (e.g. to idle a
+-- cracking plant). A machine without a recipe is already where we want it.
+local function clear_recipe(c, e, task)
+  local fixed = e.prototype and e.prototype.fixed_recipe
+  if fixed then
+    return { status = "failed", detail = string.format("the %s's recipe (%s) is fixed and can't be removed",
+      e.name, type(fixed) == "string" and fixed or fixed.name or "?") }
+  end
+  local current = e.get_recipe()
+  if not current then
+    return { status = "done", detail = string.format("the %s at (%.1f, %.1f) has no recipe — nothing to clear",
+      e.name, e.position.x, e.position.y) }
+  end
+  local ok, removed = pcall(e.set_recipe, nil)
+  if not ok then
+    return { status = "failed", detail = "couldn't remove the recipe from the " .. e.name }
+  end
+  local taken, dropped = take_back(c, removed)
+  provenance.record(e, string.format("cleared recipe %s", current.name), task)
+  return {
+    status = "done",
+    detail = string.format("cleared %s's recipe (was %s)%s", e.name, current.name, take_back_note(taken, dropped)),
+  }
+end
+
 function M.set_recipe.start(task)
   local c = companion.require_companion()
   validate_position(task.target, "set_recipe")
+  if task.clear == true then
+    if task.recipe ~= nil then
+      error("set_recipe: give either recipe or clear = true, not both")
+    end
+    return
+  end
   if type(task.recipe) ~= "string" then
-    error("set_recipe requires recipe = <recipe name>")
+    error("set_recipe requires recipe = <recipe name> (or clear = true to remove the machine's recipe)")
   end
   local r = c.force.recipes[task.recipe]
   if not r then
@@ -286,6 +338,10 @@ function M.set_recipe.tick(task)
     return { status = "failed", detail = "the " .. e.name .. " can't have a recipe set — only crafting machines can" }
   end
 
+  if task.clear == true then
+    return clear_recipe(c, e, task)
+  end
+
   local ok, removed = pcall(e.set_recipe, task.recipe)
   if not ok then
     return {
@@ -296,22 +352,11 @@ function M.set_recipe.tick(task)
   end
 
   -- Ingredients of the previous recipe come back to us; overflow spills.
-  local taken, dropped = 0, 0
-  if type(removed) == "table" then
-    for _, stack in ipairs(removed) do
-      if stack.name and (stack.count or 0) > 0 then
-        local d = items.give(c, { name = stack.name, count = stack.count, quality = stack.quality })
-        taken = taken + stack.count - d
-        dropped = dropped + d
-      end
-    end
-  end
+  local taken, dropped = take_back(c, removed)
   provenance.record(e, string.format("set recipe to %s", task.recipe), task)
   return {
     status = "done",
-    detail = string.format("set %s's recipe to %s%s%s", e.name, task.recipe,
-      taken > 0 and string.format(" (took %d leftover items into my inventory)", taken) or "",
-      dropped > 0 and string.format("; %d didn't fit and are on the ground at my feet", dropped) or ""),
+    detail = string.format("set %s's recipe to %s%s", e.name, task.recipe, take_back_note(taken, dropped)),
   }
 end
 

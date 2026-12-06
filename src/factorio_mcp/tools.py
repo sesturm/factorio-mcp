@@ -103,6 +103,7 @@ class PlanStep(BaseModel):
     optional: bool | None = Field(None, description="true: if this step fails, the steps after it still run (e.g. a fuel top-up)")
     fast_replace: bool | None = Field(None, description="place: swap one of your buildings standing there; the same item refreshes it (else the step fails)")
     radius: float | None = Field(None, ge=0.5, le=25, description="pick_up: sweep radius around the target in tiles (default 5)")
+    clear: bool | None = Field(None, description="set_recipe: remove the machine's recipe instead of setting one")
 
 
 class LogisticRequest(BaseModel):
@@ -163,6 +164,9 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "set_logistic_request": (0, 3, 5),
     "set_inserter_filter": (0, 3, 5),
 }
+
+# Options of older tools that need a newer mod (the tool itself stays listed).
+RECIPE_CLEAR_MIN_MOD: tuple[int, ...] = (0, 3, 7)  # set_recipe clear=true
 
 
 # map_warnings (0.3.7 parameters): the default prints the whole list while it
@@ -1335,9 +1339,24 @@ def register(app: MCPServer, game: Game) -> None:
                 task["at"] = at
         return await run_job(task, wait_s, replace, optional)
 
-    @tool("Set the recipe of the crafting machine at x,y (walks within reach).")
-    async def set_recipe(x: Coord, y: Coord, recipe: str, wait_s: WaitS = None, replace: Replace = False) -> str:
-        return await run_job({"type": "set_recipe", "target": {"x": x, "y": y}, "recipe": recipe}, wait_s, replace)
+    @tool("Set the recipe of the crafting machine at x,y (walks within reach). clear=true (or no recipe) removes "
+          "the recipe like the GUI does, e.g. to idle a cracking plant; whatever was inside comes back to you.")
+    async def set_recipe(x: Coord, y: Coord, recipe: str | None = None, clear: bool = False, wait_s: WaitS = None,
+                         replace: Replace = False) -> str:
+        if recipe is not None and not recipe.strip():
+            recipe = None  # "" is how agents tried to clear before
+        if clear and recipe is not None:
+            raise ValueError("give either recipe or clear=true, not both")
+        task: dict[str, Any] = {"type": "set_recipe", "target": {"x": x, "y": y}}
+        if recipe is None:
+            v = getattr(game, "mod_version", None)
+            if v is not None and v < RECIPE_CLEAR_MIN_MOD:
+                raise ToolError(f"clearing a recipe needs factorio-mcp mod {fmt_version(RECIPE_CLEAR_MIN_MOD)} on the "
+                                f"game server (it runs {fmt_version(v)})")
+            task["clear"] = True
+        else:
+            task["recipe"] = recipe
+        return await run_job(task, wait_s, replace)
 
     @tool("Set a splitter's input priority, output priority and/or item filter, like the splitter GUI (walks "
           "within reach). left/right are seen looking along the splitter's direction of travel: facing north, "
