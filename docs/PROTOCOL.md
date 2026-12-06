@@ -39,7 +39,7 @@ Every method except `ping`, `echo`, `get_chunk` and `bind` must carry `companion
 
 | Method | Params | Result |
 |---|---|---|
-| `bind` | `{name, session, takeover?}` | Claims the character. Refused if another session called within 60 s, unless `takeover: true`. Spawns the body at the force spawn point if missing (freeplay `created_items` kit on first creation). Returns `{name, position, surface, already_existed, took_over, kit?}` |
+| `bind` | `{name, session, takeover?}` | Claims the character. Refused if another session called within 60 s, unless `takeover: true`. The MCP server reuses the token of its own ended predecessor (same machine, server and character), so a restart binds at once. Spawns the body at the force spawn point if missing (freeplay `created_items` kit on first creation). Returns `{name, position, surface, already_existed, took_over, kit?}` |
 | `heartbeat` | — | No-op that refreshes the lease. The server sends it every 20 s |
 | `unbind` | — | Releases the binding and leaves the body in the world. Sent on shutdown |
 | `respawn` | — | New body after death (freeplay `respawn_items` kit) |
