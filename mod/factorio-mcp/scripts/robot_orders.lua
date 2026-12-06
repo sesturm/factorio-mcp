@@ -99,7 +99,7 @@ local function select(c, params, want, verb)
     if not vision.is_known(c.surface, c.force, t) then
       missed[#missed + 1] = string.format("(%.1f, %.1f): unexplored", t.x, t.y)
     else
-      local best, _, inside = approach.pick_entity(candidates_at(c, t, 2, natural), t, accept)
+      local best, _, inside = approach.pick_on_rails(candidates_at(c, t, 2, natural), t, accept)
       if best and inside then
         add(best)
       else

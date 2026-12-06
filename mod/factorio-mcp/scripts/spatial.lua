@@ -25,6 +25,12 @@ local LOWER_LETTERS = "abcdefghijklmnopqrstuvwxyz"
 
 -- ---------------------------------------------------------------- helpers
 
+-- something standing at a point: not the character, the ore under it or an
+-- item lying on the ground
+local function standing(t)
+  return t.valid and t.type ~= "character" and t.type ~= "resource" and t.type ~= "item-entity"
+end
+
 local function require_position(pos, message)
   if type(pos) ~= "table" or tonumber(pos.x) == nil or tonumber(pos.y) == nil then
     error(message)
@@ -292,13 +298,12 @@ function M.scan_area(params)
   -- FROM (facing north it picks from the north tile and drops south) —
   -- verified against the game, but the opposite of what "facing" suggests.
   local inserters = {}
+  -- rails last: an inserter loading a wagon picks into the wagon, not the
+  -- straight-rail under it
   local function thing_at(pos)
-    for _, t in ipairs(surface.find_entities_filtered({ position = pos, limit = 4 })) do
-      if t.valid and t.type ~= "character" and t.type ~= "resource" and t.type ~= "item-entity" then
-        return t.name
-      end
-    end
-    return "nothing"
+    local t = placement.first_off_rails(vision.filter_perceivable(
+      surface.find_entities_filtered({ position = pos, limit = 8 }), surface, c.force), standing)
+    return t and t.name or "nothing"
   end
   for _, e in ipairs(entities) do
     if e.valid and e.type == "inserter" and e.force == c.force and #inserters < 40 then
@@ -530,15 +535,15 @@ function M.map_overview(params)
   }
 end
 
--- the first non-character/resource/item entity standing at pos, and its
--- type; "nothing" on empty ground, "unexplored" on fog of war
+-- the first non-character/resource/item entity standing at pos (rails last:
+-- a wagon on them is what stands there), and its type; "nothing" on empty
+-- ground, "unexplored" on fog of war
 local function what_at(surface, force, pos)
   if not vision.is_known(surface, force, pos) then return "unexplored" end
-  for _, t in ipairs(surface.find_entities_filtered({ position = pos, limit = 6 })) do
-    if t.valid and t.type ~= "character" and t.type ~= "resource" and t.type ~= "item-entity" then
-      return t.name, t.type
-    end
-  end
+  -- only what the force may perceive: no foreign wagon out of sight
+  local t = placement.first_off_rails(vision.filter_perceivable(
+    surface.find_entities_filtered({ position = pos, limit = 8 }), surface, force), standing)
+  if t then return t.name, t.type end
   return "nothing"
 end
 

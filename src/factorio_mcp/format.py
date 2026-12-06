@@ -8,7 +8,9 @@ from typing import Any
 
 from .bridge import as_list
 
-DIR_NAMES = {0: "north", 2: "northeast", 4: "east", 6: "southeast", 8: "south", 10: "southwest", 12: "west", 14: "northwest"}
+DIR_NAMES = {0: "north", 1: "north-northeast", 2: "northeast", 3: "east-northeast", 4: "east", 5: "east-southeast",
+             6: "southeast", 7: "south-southeast", 8: "south", 9: "south-southwest", 10: "southwest",
+             11: "west-southwest", 12: "west", 13: "west-northwest", 14: "northwest", 15: "north-northwest"}
 
 
 def num(n: float | int) -> str:
@@ -114,6 +116,18 @@ def inspect(e: dict[str, Any]) -> str:
     parts.append(f"{e['name']} ({e.get('type')}) at ({e['position']['x']}, {e['position']['y']}){facing}.")
     if e.get("note"):
         parts.append(f"NOTE: {e['note']}.")
+    tr = e.get("train")
+    if isinstance(tr, dict):
+        n = tr.get("carriages")
+        where = f"car {tr['position']} of {n}" if tr.get("position") is not None else f"{n} car(s)"
+        if n == 1:
+            where += " (not coupled to anything)"
+        bits = [where]
+        if tr.get("state"):
+            bits.append(f"state {str(tr['state']).replace('_', ' ')}")
+        if tr.get("manual") is not None:
+            bits.append("manual" if tr["manual"] else "automatic")
+        parts.append(f"Train {tr.get('id')}: " + ", ".join(bits) + ".")
     if e.get("health") is not None:
         parts.append(f"Health {e['health']}.")
     if e.get("status"):

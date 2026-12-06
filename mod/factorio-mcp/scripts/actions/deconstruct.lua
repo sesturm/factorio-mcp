@@ -154,12 +154,13 @@ function M.start(task)
   -- LuaEntity refs are storable in task state and stay resolvable — unlike
   -- game.get_entity_by_unit_number, which returns nil for most entities.
   local targets = {}
+  local anchor
   if task.target and type(task.target.x) == "number" and type(task.target.y) == "number" then
     -- Only a building that covers the point (or the tile a whole-number
     -- point names): demolishing the nearest neighbour of an empty tile
     -- destroyed good belts one after another.
     local candidates = c.surface.find_entities_filtered({ position = task.target, radius = 2, force = c.force })
-    local best, note, inside = approach.pick_entity(candidates, task.target, function(e) return M.is_demolishable(e, c) end)
+    local best, note, inside = approach.pick_on_rails(candidates, task.target, function(e) return M.is_demolishable(e, c) end)
     if not best then
       error(string.format("no building of ours within 2 tiles of (%.1f, %.1f)",
         task.target.x, task.target.y))
@@ -177,6 +178,9 @@ function M.start(task)
       end
     end
     targets[1] = best
+    -- bound to the point: a wagon or car that drives off before we get
+    -- there is not chased (see tick)
+    anchor = { x = best.position.x, y = best.position.y }
   elseif task.area and task.area.center and type(task.area.center.x) == "number" then
     local radius = math.min(tonumber(task.area.radius) or 5, AREA_MAX_RADIUS)
     local found = {}
@@ -203,7 +207,7 @@ function M.start(task)
     error("deconstruct needs target={x,y} or area={center={x,y}, radius}")
   end
 
-  task._d = { queue = targets, idx = 1, removed = 0, items = 0 }
+  task._d = { queue = targets, idx = 1, removed = 0, items = 0, anchor = anchor }
 end
 
 local function summary(d)
@@ -258,6 +262,12 @@ function M.tick(task)
     end
   end
 
+  if d.anchor and dist_sq(e.position, d.anchor) > 0.25 then
+    c.mining_state = { mining = false }
+    return { status = "failed", detail = string.format(
+      "the %s moved away from (%.1f, %.1f) before I could take it down — it is now at (%.1f, %.1f)",
+      e.name, d.anchor.x, d.anchor.y, e.position.x, e.position.y) }
+  end
   local reached = approach.ensure(task, c, e.position, c.reach_distance)
   if type(reached) == "table" then return reached end
   if reached ~= "ok" then return nil end
