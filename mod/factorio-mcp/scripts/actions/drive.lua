@@ -2040,6 +2040,14 @@ local function held(c, car, r, e, report)
   if not e then return r end
   if type(r) == "table" and r.status == "failed" then
     r.unreadable = true
+    -- the text is all the caller sees: name the unreadable one too, unless
+    -- the failure names it already
+    local named = string.format("%s at (%.1f, %.1f)%s", e.name, e.position.x, e.position.y, UNKNOWN_NOTE)
+    if type(r.detail) == "string" and not r.detail:find(named, 1, true) then
+      r.detail = r.detail .. string.format(
+        "; a guard also found your %s at (%.1f, %.1f), whose collision data can't be read, so I count it as solid "
+        .. "and hold here", e.name, e.position.x, e.position.y)
+    end
     return r
   end
   return report()

@@ -1169,6 +1169,27 @@ do -- a free vehicle whose collision data can't be read: not boarded, not fuelle
     .. tostring(type(r) == "table" and r.detail or r) .. "', seated " .. tostring(seated) .. ")")
 end
 
+do -- a failure the tick made anyway names the unreadable building a guard also found (job_status shows only the text)
+  reset(TANK, 0, 0, 0)
+  building("small-electric-pole", 0, -2.2, 0.15) -- readable, ahead
+  unknown_pole(0, 2.2) -- unreadable, behind: no backing off
+  local r = drive.steer(c, car, { x = 0, y = -20 }, 1, {})
+  check(type(r) == "table" and r.status == "failed" and has(r.detail, "at (0.0, -2.2)")
+    and has(r.detail, "small-electric-pole at (0.0, 2.2)") and has(r.detail, "can't be read"),
+    "readable ahead, unreadable behind: the text names both ('" .. tostring(type(r) == "table" and r.detail or r) .. "')")
+  reset(TANK, 0, 0, 0)
+  building("small-electric-pole", 0, -2.2, 0.15)
+  building("small-electric-pole", 0, 2.2, 0.15)
+  r = drive.steer(c, car, { x = 0, y = -20 }, 1, {})
+  check(type(r) == "table" and not has(r.detail, "can't be read") and not has(r.detail, "at (0.0, 2.2)"),
+    "both readable: the text as before")
+  reset(TANK, 0, 0, 0)
+  unknown_pole(0, -2.2)
+  r = drive.steer(c, car, { x = 0, y = -20 }, 1, { reversals = 2 })
+  local _, n = string.gsub(type(r) == "table" and r.detail or "", "can't be read", "")
+  check(n == 1, "the unreadable building already named: said once (" .. n .. ")")
+end
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)
