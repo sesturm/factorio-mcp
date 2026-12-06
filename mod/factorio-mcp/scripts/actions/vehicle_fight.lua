@@ -51,6 +51,7 @@ local LEASH = 30          -- backing off never leaves radius + LEASH around the 
 local SPLASH_MARGIN = 1.5 -- tiles kept between a blast's edge and own entities
 local PATH_HALF = 1.0     -- a shell's half-width (0.3) + margin, kept clear along its path
 local FLAME_SPLASH = 5    -- fire streams: burning ground spreads, keep well clear
+local UNKNOWN_SPLASH = 4  -- blast assumed for a projectile whose effects can't be read (explosive shell)
 local HAZARD_TICKS = 30   -- a "hold fire" verdict is re-checked this often (or when anything moves)
 
 local KIND = {
@@ -77,8 +78,10 @@ end
 
 -- What an ammo does on its way and at the target, from its prototype:
 -- {splash = largest area radius (0 = none), projectile = travels and hits
--- what is in its way}. Prototypes are the same in every game, so the cache
--- is plain module state (not storage).
+-- what is in its way, unclassified = nothing known: hold fire}. What can't
+-- be read is never taken as "no blast": the name rules apply, else a
+-- projectile is assumed to blast UNKNOWN_SPLASH tiles. Prototypes are the
+-- same in every game, so the cache is plain module state (not storage).
 local profiles = {}
 
 local SKIP_KEYS = { collision_mask = true, entity_flags = true, trigger_target_mask = true,
@@ -90,13 +93,13 @@ local function scan_trigger(t, out, depth, seen)
   if t.type == "projectile" and type(t.projectile) == "string" and not seen[t.projectile] then
     out.projectile = true
     seen[t.projectile] = true
-    pcall(function()
+    local read = pcall(function()
       local p = prototypes.entity[t.projectile]
-      if p then
-        scan_trigger(p.attack_result, out, depth + 1, seen)
-        scan_trigger(p.final_attack_result, out, depth + 1, seen)
-      end
+      if not p then error("no projectile prototype") end
+      scan_trigger(p.attack_result, out, depth + 1, seen)
+      scan_trigger(p.final_attack_result, out, depth + 1, seen)
     end)
+    if not read then out.incomplete = true end
   end
   if t.type == "stream" then out.stream = true end
   for k, v in pairs(t) do
@@ -110,20 +113,31 @@ function M.ammo_profile(name)
   if cached then return cached end
   local out = { splash = 0, projectile = false }
   local found = false
-  pcall(function()
+  local read = pcall(function()
     local item = prototypes.item[name]
     local at = item and (item.get_ammo_type("vehicle") or item.get_ammo_type())
     if at then
       found = true
+      if type(at.action) ~= "table" then error("no ammo action") end
       scan_trigger(at.action, out, 0, {})
     end
   end)
-  if not found then
-    -- no prototype data: go by the name (all cannon shells fly, explosive ones blast)
-    if name:find("cannon%-shell") or name:find("rocket") then out.projectile = true end
-    if name:find("explosive") or name:find("rocket") or name:find("atomic") then out.splash = math.max(out.splash, 4) end
-    if name:find("flamethrower") then out.stream = true end
+  if not found or not read or out.incomplete then
+    -- prototype data missing or partly unreadable: go by the name (all
+    -- cannon shells fly, explosive ones blast)
+    local known = false
+    if name:find("cannon%-shell") or name:find("rocket") then out.projectile, known = true, true end
+    if name:find("explosive") or name:find("rocket") or name:find("atomic") then
+      out.splash, known = math.max(out.splash, 4), true
+    end
+    if name:find("flamethrower") then out.stream, known = true, true end
+    if name:find("magazine") or name:find("bullet") then known = true end
+    if out.incomplete and not known then
+      out.splash = math.max(out.splash, UNKNOWN_SPLASH) -- a projectile, effects unknown: assume a blast
+    end
+    if not found and not known then out.unclassified = true end
   end
+  out.incomplete = nil
   if out.stream then out.splash = math.max(out.splash, FLAME_SPLASH) end
   profiles[name] = out
   return out
@@ -215,6 +229,9 @@ end
 function M.fire_hazard(c, car, gun, target, from)
   from = from or car.position
   local prof = M.ammo_profile(gun.ammo_name)
+  if prof.unclassified then
+    return string.format("%s can't be classified (no ammo data) — holding fire", gun.ammo_name or "the ammo")
+  end
   local blast = prof.splash > 0 and (prof.splash + SPLASH_MARGIN) or 0
   if blast > 0 then
     for _, e in ipairs(own_in(c, car, target.x - blast - 2, target.y - blast - 2, target.x + blast + 2, target.y + blast + 2)) do
@@ -239,7 +256,7 @@ end
 -- the blast at the target alone (independent of where we shoot from)
 local function blast_hazard(c, car, gun, target)
   local prof = M.ammo_profile(gun.ammo_name)
-  if prof.splash <= 0 then return nil end
+  if prof.splash <= 0 and not prof.unclassified then return nil end
   return M.fire_hazard(c, car, { ammo_name = gun.ammo_name, name = gun.name }, target, target)
 end
 
@@ -594,15 +611,24 @@ local function plan_static(c, car, f, guns, e, worms, hidden)
 end
 
 -- A stand-off point for the unit `e` and gun `g`: outside the worms, the
--- line of fire clear of own entities. Returns point — or nil, hazard text.
+-- line of fire clear of own entities, a point the vehicle may drive to (a
+-- unit can be seen from afar: radar, other characters). Returns point — or
+-- nil, why ("worms", "own", "unexplored"), hazard text.
 local function plan_unit(c, car, f, g, e, worms)
-  local note = nil
-  local p = M.standoff(car.position, e.position, standoff_range(g, f, e), worms, nil, function(q)
+  local note, fire_blocked = nil, false
+  local standoff = standoff_range(g, f, e)
+  local p = M.standoff(car.position, e.position, standoff, worms, nil, function(q)
+    if not goal_allowed(c, car, q) then return false end
     local h = M.fire_hazard(c, car, g, e.position, q)
-    if h and not note then note = h end
+    if h then
+      fire_blocked = true
+      if not note then note = h end
+    end
     return h == nil
   end)
-  return p, note
+  if p then return p end
+  if not M.standoff(car.position, e.position, standoff, worms, nil) then return nil, "worms", note end
+  return nil, fire_blocked and "own" or "unexplored", note
 end
 
 local function pick(task, c, car, f, guns)
@@ -617,9 +643,12 @@ local function pick(task, c, car, f, guns)
   end
   by_distance(units, pos)
   local ug = M.choose_gun(guns, f.want, "unit") -- the gun meant for units
+  local unsafe = {} -- in range, but the shot from here is not safe: why
   for _, e in ipairs(units) do
-    local g = ug and safe_gun(c, car, guns, f.want, e, ug.name, f, 1)
+    local g, hz = nil, nil
+    if ug then g, hz = safe_gun(c, car, guns, f.want, e, ug.name, f, 1) end
     if g and g.index == ug.index then return e, nil, g end
+    if hz then unsafe[key_of(e)] = hz end
   end
   -- 2) buildings, nearest first, from a safe stand-off point
   local statics, seen = {}, {}
@@ -653,17 +682,21 @@ local function pick(task, c, car, f, guns)
   end
   -- 4) units out of range or out of a safe shot: close in to a stand-off
   -- point for the gun meant for them (outside the worms, a clear line of
-  -- fire; idle units never come by themselves); one with worm-safe points
-  -- but own entities in every line of fire is left and named; else wait for
-  -- them where we are
+  -- fire, a permitted goal; idle units never come by themselves). Left and
+  -- named: own entities in every line of fire, the points on unexplored
+  -- ground out of reach, or an unsafe shot from here with no worm-safe
+  -- point elsewhere (holding fire for good would block the job queue).
+  -- Else (out of range, worms all around) wait for them where we are.
   local waiting = nil
   for _, e in ipairs(units) do
-    local g = M.choose_gun(guns, f.want, "unit")
-    if g then
-      local p, note = plan_unit(c, car, f, g, e, worms)
-      if p then return e, p, g end
-      if note and M.standoff(pos, e.position, standoff_range(g, f, e), worms, nil) then
-        skip(f, e, "own", note)
+    if ug then
+      local p, why, note = plan_unit(c, car, f, ug, e, worms)
+      if p then return e, p, ug end
+      local hz = unsafe[key_of(e)]
+      if why == "own" or why == "unexplored" then
+        skip(f, e, why, note)
+      elseif hz then
+        skip(f, e, "own", hz)
       else
         waiting = waiting or e
       end

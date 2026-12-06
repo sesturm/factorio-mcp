@@ -54,6 +54,9 @@ local function gun(name, range) return { name = name, attack_parameters = { rang
 _G.prototypes = {
   item = {
     -- a modded shell: its name matches no fallback rule, its blast comes from the prototype only
+    -- ammo the mod cannot fully read: an ammo type that throws, a projectile without a prototype
+    ["mystery-ammo"] = { name = "mystery-ammo", type = "ammo", get_ammo_type = function() error("no ammo type") end },
+    ["odd-slug"] = { name = "odd-slug", type = "ammo", get_ammo_type = projectile_ammo("missing-projectile") },
     ["heavy-slug"] = { name = "heavy-slug", type = "ammo", get_ammo_type = projectile_ammo("heavy-slug-projectile") },
     ["cannon-shell"] = { name = "cannon-shell", type = "ammo", get_ammo_type = projectile_ammo("cannon-projectile") },
     ["explosive-cannon-shell"] = { name = "explosive-cannon-shell", type = "ammo",
@@ -212,6 +215,18 @@ do
   -- no prototype at all: the name decides (explosive shells blast 4 tiles)
   local by_name = vf.ammo_profile("explosive-cannon-shell-unlisted")
   check(by_name.projectile and by_name.splash == 4, "ammo_profile: name fallback without a prototype")
+  -- unreadable projectile effects: never read as "no blast"
+  local odd = vf.ammo_profile("odd-slug")
+  check(odd.projectile and odd.splash >= 4, "ammo_profile: unreadable projectile -> conservative blast radius")
+  local mystery = vf.ammo_profile("mystery-ammo")
+  check(mystery.unclassified, "ammo_profile: no ammo type and no name rule -> unclassified")
+  local car = { position = { x = 5000, y = 0 } }
+  local hz = vf.fire_hazard(c, car, { index = 1, name = "tank-cannon", range = 30, ammo = 5, ammo_name = "mystery-ammo" },
+    { x = 5000, y = -20 })
+  check(hz and has(hz, "mystery-ammo"), "fire_hazard: unclassified ammo holds fire ('" .. tostring(hz) .. "')")
+  hz = vf.fire_hazard(c, car, { index = 1, name = "tank-cannon", range = 30, ammo = 5, ammo_name = "odd-slug" },
+    { x = 5000, y = -20 })
+  check(hz == nil, "fire_hazard: conservatively classified ammo still fires with nothing of ours near")
 end
 
 -- -------------------------------------------------------------- blast radius at the target
@@ -485,6 +500,49 @@ do -- a hidden building whose stand-off points lie on unexplored ground far away
   check(r and r.status == "done" and has(r.detail, "unexplored") and has(r.detail, "biter-spawner"),
     "sight: stand-off on unexplored ground out of reach -> reported ('" .. tostring(r and r.detail) .. "')")
   unknown = nil
+end
+
+do -- a unit seen from afar (radar, another character): its stand-off points lie on
+  -- unexplored ground beyond one exploration step -> reported, not driven to
+  clear_world()
+  local tank = make_tank(1600, 0)
+  tank._ammo.insert({ name = "piercing-rounds-magazine", count = 50 })
+  c.vehicle, c.position = tank, tank.position
+  local u = enemy("big-biter", "unit", 1600, -300)
+  shown[pkey(u.position)] = true
+  unknown = function(p) return math.abs(p.y + 300) > 1 end -- only the unit's spot is known
+  local task = { radius = 20, target = { x = 1600, y = -300 } }
+  game.tick = 9500
+  fight.start(task)
+  local r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "unexplored") and has(r.detail, "big-biter"),
+    "units: stand-off on unexplored ground out of reach -> reported ('" .. tostring(r and r.detail) .. "')")
+  -- unexplored but within one exploration step: still approached
+  u.position = { x = 1600, y = -30 }
+  shown = {}
+  unknown = function() return true end
+  task = { radius = 20, target = { x = 1600, y = -30 } }
+  fight.start(task)
+  r = fight.tick(task)
+  check(r == nil and task._vfight.goal and math.abs(task._vfight.goal.y + 12) < 0.01,
+    "units: an unexplored stand-off within one exploration step is fine")
+  unknown = nil
+end
+
+do -- a unit in range, the shot unsafe, no worm-safe firing point elsewhere: left and named, no endless wait
+  clear_world()
+  cannon_tank(1700, 0)
+  local u = enemy("small-biter", "unit", 1716, 0)
+  own("gun-turret", 1717, 2, 2, 2)
+  enemy("behemoth-worm-turret", "turret", 1716, -1, 45) -- covers every stand-off point
+  local task = { radius = 20, target = { x = 1716, y = 0 }, vehicle_weapon = "cannon" }
+  game.tick = 9700
+  fight.start(task)
+  local r = fight.tick(task)
+  check(r and r.status == "done" and has(r.detail, "small-biter") and has(r.detail, "gun-turret"),
+    "units: unsafe in-range unit without a safe firing point ends the fight with a report ('" .. tostring(r and r.detail) .. "')")
+  check(c.shooting_state.state == defines.shooting.not_shooting, "units: nothing fired at it")
+  u.valid = false
 end
 
 do -- defend_area, parked, cannon only: skip the enemy beside an own turret, shoot the clear one
