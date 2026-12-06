@@ -337,6 +337,78 @@ function M.pipe_failure(g, opts, stats, expansions, from, to, fluid, why)
   return table.concat(parts, "; ")
 end
 
+-- ------------------------------------------------------------ belt endpoints
+-- A belt-like thing on the grid (#16), in words.
+-- g given: a belt on unexplored ground is not described (fog of war).
+local function who_text(w, g)
+  if not w then return "a belt" end
+  if g and g.known_xy and w.x and not g.known_xy(w.x, w.y) then return "a belt on unexplored ground" end
+  local at = fmt_pos(w.x, w.y)
+  if w.kind == "ghost" then return "a ghost of " .. w.name .. " at " .. at end
+  if w.kind == "queued" then
+    return string.format("%s at %s queued in job #%s%s", w.name, at, tostring(w.job), w.by and (" of " .. w.by) or "")
+  end
+  if w.kind == "planned" then return "a planned belt (planned_belts) at " .. at end
+  return w.name .. " at " .. at
+end
+M.who_text = who_text
+
+local function tile_text(g, i)
+  local lx, ly = core.xy(g, i)
+  return fmt_pos(lx + g.x0 + 0.5, ly + g.y0 + 0.5)
+end
+
+-- Why a belt search found nothing: budget, foreign belts in the way (built,
+-- ghosts, queued, planned), belts that would feed the route, undergrounds.
+function M.belt_failure(g, opts, stats, expansions, from, to, why)
+  local head = string.format("no belt route from %s to %s", from.label, to.label)
+  if stats and stats.exhausted then
+    return string.format("%s: search limit reached (%d expansions) — pass a smaller margin or route it in segments",
+      head, expansions)
+  end
+  local parts = { string.format("%s (no legal path after %d expansions)", head, expansions) }
+  -- not-yet-built belts first: they are the ones an agent doesn't see on the map
+  local RANK = { queued = 1, ghost = 2, planned = 3 }
+  local seen, items, n = {}, {}, 0
+  for i in pairs(stats and stats.belt_refused or {}) do
+    n = n + 1
+    local w = g.belt_who[i]
+    local t = who_text(w, g)
+    if not seen[t] then seen[t] = true; items[#items + 1] = { t = t, r = RANK[w and w.kind] or 4 } end
+  end
+  table.sort(items, function(a, b) if a.r ~= b.r then return a.r < b.r end return a.t < b.t end)
+  local list = {}
+  for k, it in ipairs(items) do list[k] = it.t end
+  if n > 0 then
+    parts[#parts + 1] = string.format("the route never builds over a belt that is not part of it: %d tile(s) refused, "
+      .. "e.g. %s", n, table.concat(list, ", ", 1, math.min(#list, 5)) .. (#list > 5 and ", …" or ""))
+  end
+  local fed, fl = 0, {}
+  local fseen = {}
+  for i in pairs(stats and stats.feed_refused or {}) do
+    fed = fed + 1
+    local t = who_text(g.feed_who[i], g)
+    if not fseen[t] then fseen[t] = true; fl[#fl + 1] = t end
+  end
+  table.sort(fl)
+  if fed > 0 then
+    parts[#parts + 1] = string.format("%d tile(s) are skipped because a foreign belt outputs into them (it would pour "
+      .. "its items into the route), e.g. from %s", fed, table.concat(fl, ", ", 1, math.min(#fl, 3)))
+  end
+  if stats and (stats.ug_refused or 0) > 0 then
+    parts[#parts + 1] = string.format("%d underground span(s) skipped: a foreign %s on the same line could pair with "
+      .. "one of its ends", stats.ug_refused, opts.ug_name)
+  end
+  if why then parts[#parts + 1] = "last conflict: " .. why end
+  if not opts.allow_ug then
+    parts[#parts + 1] = "undergrounds were not used (allow_underground=false, or not carried and not craftable) — they "
+      .. "pass under other belts"
+  else
+    parts[#parts + 1] = "try a larger margin, other endpoints, or route it in segments"
+  end
+  parts[#parts + 1] = "trees/rocks are already felled unless clear_obstacles=false"
+  return table.concat(parts, "; ")
+end
 
 function M.route(params, kind)
   local c = companion.require_companion()
@@ -399,9 +471,11 @@ function M.route(params, kind)
       x2 - x1 + 1, y2 - y1 + 1, MAX_SIDE))
   end
   local g = scan.build({ surface = c.surface, force = c.force, place_name = place, fluid = not is_belt,
-    clear_obstacles = params.clear_obstacles ~= false, avoid = params.avoid, planned = params.planned_belts }, x1, y1, x2, y2)
+    clear_obstacles = params.clear_obstacles ~= false, avoid = params.avoid, planned = params.planned_belts,
+    -- replace=true cancels this character's queue before the route is built: its queued belts don't count
+    skip_lane = params.replace_queue == true and companion.context() or nil }, x1, y1, x2, y2)
 
-  local endpoint, endpoint_src = {}, {}
+  local endpoint, endpoint_src, feed_ok = {}, {}, {}
   local route_fluid, pipe_notes
   local s_i, goal_tiles, goal_dirs, join_info, starts
   if not is_belt then
@@ -409,14 +483,29 @@ function M.route(params, kind)
     goal_dirs, join_info = nil, {}
   else
   s_i = from.tile and g.idx(from.tile[1], from.tile[2])
+  if not s_i then error("from is outside the routing area") end
   -- a start on an occupied tile can't route at all ("0 expansions"): say why
-  if s_i and not from.belt and not from.continues and (g.blocked[s_i] or (g.belt and g.belt[s_i])) then
+  local s_at = fmt_pos(from.tile[1] + 0.5, from.tile[2] + 0.5)
+  if from.continues then
+    if g.belt[s_i] then
+      error(string.format("%s at %s already outputs into %s — the route never builds over a belt; continue from the "
+        .. "end of that line (trace_belt shows where it ends)", from.label,
+        fmt_pos(from.continues.position.x, from.continues.position.y), who_text(g.belt_who[s_i], g)))
+    end
+    feed_ok[s_i] = true
+  elseif g.belt[s_i] then
+    error(string.format("the start tile %s holds %s — the route never builds over a belt; start on a free tile, or "
+      .. 'with port="belt" on your belt to continue it from its output end', s_at, who_text(g.belt_who[s_i], g)))
+  elseif g.feed[s_i] then
+    error(string.format("%s outputs into the start tile %s, so its items would flow into the route — start with "
+      .. 'port="belt" on that belt to continue it, or on a tile no belt outputs into', who_text(g.feed_who[s_i], g), s_at))
+  end
+  if g.blocked[s_i] then
     local tx, ty = from.tile[1] + 0.5, from.tile[2] + 0.5
     local what = c.surface.find_entities_filtered({ position = { tx, ty }, radius = 0.5, limit = 1 })[1]
     error(string.format("the start tile (%.1f, %.1f) is not free%s — start on a free tile next to it, or use a port "
       .. "(drop/pickup/belt) of the entity there", tx, ty, what and (": " .. what.name .. " is there") or ""))
   end
-  if not s_i then error("from is outside the routing area") end
   endpoint[s_i] = true
   if from.src then local si = g.idx(from.src[1], from.src[2]); if si then endpoint_src[si] = true end end
 
@@ -427,19 +516,38 @@ function M.route(params, kind)
     local bx, by = math.floor(e.position.x), math.floor(e.position.y)
     local bd = d4(e.direction)
     goal_dirs = {}
+    local why_not = {}
     for d = 0, 3 do
       local nx, ny = bx - core.DX[d], by - core.DY[d]   -- tile from which facing d points into the belt
       local ni = g.idx(nx, ny)
       if ni and d ~= core.opposite(bd) then
-        goal_tiles[ni] = true
-        goal_dirs[ni] = { [d] = true }
-        endpoint[ni] = true
-        join_info[ni] = (d == bd) and "extends" or "side"
+        if g.belt[ni] then
+          why_not[#why_not + 1] = who_text(g.belt_who[ni], g) .. " is there"
+        elseif g.feed[ni] then
+          why_not[#why_not + 1] = who_text(g.feed_who[ni], g) .. " outputs into " .. fmt_pos(nx + 0.5, ny + 0.5)
+        else
+          goal_tiles[ni] = true
+          goal_dirs[ni] = { [d] = true }
+          endpoint[ni] = true
+          join_info[ni] = (d == bd) and "extends" or "side"
+        end
       end
+    end
+    if next(goal_tiles) == nil then
+      error(string.format("no belt route: %s at %s has no free side to join (%s)", to.label,
+        fmt_pos(e.position.x, e.position.y), table.concat(why_not, "; ")))
     end
   else
     local t_i = g.idx(to.tile[1], to.tile[2])
     if not t_i then error("to is outside the routing area") end
+    local t_at = fmt_pos(to.tile[1] + 0.5, to.tile[2] + 0.5)
+    if g.belt[t_i] then
+      error(string.format("the goal tile %s holds %s — the route never builds over a belt; end on a free tile, or "
+        .. 'with port="belt" on your belt to join it', t_at, who_text(g.belt_who[t_i], g)))
+    elseif g.feed[t_i] then
+      error(string.format("%s outputs into the goal tile %s, so it would side-load into the route's last belt — end "
+        .. 'on another tile, or with port="belt" on a belt to join it', who_text(g.feed_who[t_i], g), t_at))
+    end
     goal_tiles[t_i] = true
     endpoint[t_i] = true
     if to.dirs and is_belt then goal_dirs = { [t_i] = { [to.dirs[1]] = true } } end
@@ -455,7 +563,7 @@ function M.route(params, kind)
     endpoint = endpoint, endpoint_src = endpoint_src, allow_ug = allow_ug, ug_name = ug_name, ug_max = ug_max,
     cost = { step = cost.step, turn = cost.turn, ug = cost.underground, soft = cost.obstacle, near_belt = cost.near_belt },
     max_expansions = math.min(tonumber(params.max_expansions) or 60000, 200000), banned = {},
-    allow_touch = params.through_inserters == true,
+    allow_touch = params.through_inserters == true, feed_ok = feed_ok,
   }
 
   local path, stats, pl, why
@@ -477,9 +585,7 @@ function M.route(params, kind)
   end
   if not path then
     if not is_belt then error(M.pipe_failure(g, opts, stats, expansions, from, to, route_fluid, why)) end
-    local reason = stats and stats.exhausted and "search budget exhausted" or "no legal path"
-    error(string.format("no %s route from %s to %s (%s after %d expansions%s) — try a larger margin, allow_underground, or other endpoints (trees/rocks are already felled unless clear_obstacles=false)",
-      kind, from.label, to.label, reason, expansions, why and ("; last conflict: " .. why) or ""))
+    error(M.belt_failure(g, opts, stats, expansions, from, to, why))
   end
 
   -- placements -> steps in map coordinates
@@ -530,6 +636,55 @@ function M.route(params, kind)
     end
   end
   if from.continues then effects[#effects + 1] = "continues " .. from.label .. " from its output end" end
+  local warnings, overbuild = {}, {}
+  if is_belt then
+    -- belts passed underneath (fine: an underground does not touch them)
+    local under = 0
+    for k, p in ipairs(pl) do
+      local q = pl[k + 1]
+      if p.kind == "ug" and p.ug_type == "input" and q then
+        local t = core.neighbour(g, p.tile, p.d)
+        while t and t ~= q.tile do
+          if g.belt[t] then under = under + 1 end
+          t = core.neighbour(g, t, p.d)
+        end
+      end
+    end
+    if under > 0 then
+      effects[#effects + 1] = string.format("passes under %d belt tile(s) of other lines with undergrounds", under)
+    end
+    -- a required last direction that points into a belt not joined on purpose
+    if not to.belt and last then
+      local o = core.neighbour(g, last.tile, last.d)
+      if o and g.belt[o] then
+        warnings[#warnings + 1] = string.format("the last belt at %s outputs into %s, a belt that is not part of this "
+          .. "route (it extends or side-loads it) — pass another direction, or end with port=\"belt\" on it if that "
+          .. "is the plan", tile_text(g, last.tile), who_text(g.belt_who[o], g))
+      end
+    end
+    -- safety net: nothing may stand on a tile of the route (checked against the live map, not the grid)
+    for _, st in ipairs(steps) do
+      local tx, ty = math.floor(st.x), math.floor(st.y)
+      local box = { { tx + 0.05, ty + 0.05 }, { tx + 0.95, ty + 0.95 } }
+      local hit = c.surface.find_entities_filtered({ area = box, type = scan.BELT_TYPES, limit = 1 })[1]
+      local w
+      if hit then w = hit.name .. " at " .. fmt_pos(hit.position.x, hit.position.y) end
+      if not w then
+        local gh
+        pcall(function() gh = c.surface.find_entities_filtered({ area = box, ghost_type = scan.BELT_TYPES, limit = 1 })[1] end)
+        if gh then w = "a ghost of " .. gh.ghost_name .. " at " .. fmt_pos(gh.position.x, gh.position.y) end
+      end
+      if not w then
+        local i = g.idx(tx, ty)
+        if i and g.belt[i] then w = who_text(g.belt_who[i], g) end
+      end
+      if w then
+        overbuild[#overbuild + 1] = w
+        warnings[#warnings + 1] = string.format("the route places %s on %s where %s already is — building it would "
+          .. "fail or replace that belt", st.item, fmt_pos(st.x, st.y), w)
+      end
+    end
+  end
   for _, n in ipairs(pipe_notes or {}) do effects[#effects + 1] = n end
   if not is_belt and route_fluid and pl[1] then
     -- say where the new pipe joins an existing network of its fluid
@@ -584,6 +739,7 @@ function M.route(params, kind)
   return {
     kind = kind, fluid = route_fluid, steps = steps, bill = bill, missing = missing, unavailable = unavailable,
     underground_used = allow_ug, mine_first = mine_first, effects = effects,
+    warnings = is_belt and warnings or nil, overbuild = is_belt and overbuild or nil,
     length = #pl, turns = turns, underground_pairs = ug_pairs, cost = stats.cost, expansions = expansions,
     from = from.label, to = to.label, start = { x = steps[1].x, y = steps[1].y },
     finish = { x = steps[#steps].x, y = steps[#steps].y, direction = DIR_NAME[last and last.d or 0] },
