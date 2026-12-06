@@ -13,6 +13,7 @@
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local analyze = require("scripts.analyze")
+local power_watch = require("scripts.power_watch")
 
 local M = {}
 
@@ -87,11 +88,47 @@ local function label(sname)
   return (sname:gsub("_", "-"))
 end
 
+-- Power early warnings (scripts/power_watch.lua) that were raised or cleared
+-- since this character's last response, as digest parts: "POWER <signal>:
+-- <detail>" / "POWER <signal> cleared". Same baseline rule as the counts: the
+-- first response on a surface takes the current state silently. The details
+-- never contain ", " (the digest's separator).
+local function power_parts(name, c)
+  local parts = {}
+  local ok = pcall(function()
+    local now = {}
+    local details = {}
+    for _, w in ipairs(power_watch.active(c.surface, c.force)) do
+      now[w.signal] = true
+      details[w.signal] = (w.detail or ""):gsub(", ", "; ")
+    end
+    storage.alert_power_seen = storage.alert_power_seen or {}
+    local mine = storage.alert_power_seen[name]
+    if not mine then
+      mine = {}
+      storage.alert_power_seen[name] = mine
+    end
+    local before = mine[c.surface.name]
+    mine[c.surface.name] = now
+    if not before then return end
+    for _, sig in ipairs(power_watch.ORDER) do
+      if now[sig] and not before[sig] then
+        parts[#parts + 1] = "POWER " .. sig .. (details[sig] ~= "" and (": " .. details[sig]) or "")
+      elseif before[sig] and not now[sig] then
+        parts[#parts + 1] = "POWER " .. sig .. " cleared"
+      end
+    end
+  end)
+  if not ok then return {} end
+  return parts
+end
+
 -- The digest line for this character, or nil when nothing changed (or on any
 -- internal error — a digest must never fail the response it rides on).
 function M.line(name)
   local ok, line = pcall(function()
     local c = companion.require_companion(name)
+    local parts = power_parts(name, c)
     local counts = current_counts(c.surface, c.force)
     local seen = storage.alert_seen
     if not seen then
@@ -109,7 +146,8 @@ function M.line(name)
       -- baseline, silently. A standing problem is the round reads' job; the
       -- digest reports CHANGE since the last call.
       mine[c.surface.name] = copy(counts)
-      return nil
+      if #parts == 0 then return nil end
+      return "ALERTS: " .. table.concat(parts, ", ")
     end
     local items = {}
     for sname, n in pairs(counts) do
@@ -124,12 +162,11 @@ function M.line(name)
       end
     end
     mine[c.surface.name] = copy(counts)
-    if #items == 0 then return nil end
+    if #items == 0 and #parts == 0 then return nil end
     table.sort(items, function(a, b)
       if math.abs(a.d) ~= math.abs(b.d) then return math.abs(a.d) > math.abs(b.d) end
       return a.sname < b.sname
     end)
-    local parts = {}
     for i, it in ipairs(items) do
       if i > MAX_ITEMS then
         parts[#parts + 1] = "+" .. (#items - MAX_ITEMS) .. " more"

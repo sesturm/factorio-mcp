@@ -101,6 +101,10 @@ def state(s: dict[str, Any]) -> str:
         if p.get("starving_machines"):
             bits.append(f"{p['starving_machines']} machine(s) short of power")
         lines.append(f"Power ({p['networks']} network(s)): " + ("; ".join(bits) or "no flow data") + ".")
+    pw = s.get("power_warnings") or []
+    if pw:
+        lines.append("Power warnings: " + "; ".join(
+            f"{w.get('signal')} ({w['detail']})" if w.get("detail") else str(w.get("signal")) for w in pw) + ".")
     prod = s.get("production_top") or {}
     if prod:
         lines.append("Top production (last minute): " + "; ".join(
@@ -507,6 +511,65 @@ def tech_tree(r: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ------------------------------------------------------------------ electricity
+
+def power_text(kw: float) -> str:
+    """950 kW, 19.8 MW, 1.2 GW."""
+    if abs(kw) >= 1_000_000:
+        return f"{kw / 1_000_000:.1f} GW"
+    if abs(kw) >= 1000:
+        return f"{kw / 1000:.1f} MW"
+    return f"{round(kw)} kW"
+
+
+def _power_pair(a: float, b: float) -> str:
+    """'20.1 / 19.9 MW': one unit for both, picked by the larger."""
+    unit = power_text(max(abs(a), abs(b))).split()[-1]
+    div = {"GW": 1_000_000, "MW": 1000, "kW": 1}[unit]
+    if div == 1:
+        return f"{round(a)} / {round(b)} kW"
+    return f"{a / div:.1f} / {b / div:.1f} {unit}"
+
+
+def _ago(minutes: float) -> str:
+    if minutes >= 60:
+        h = minutes / 60
+        return f"{h:g}h" if h == int(h) else f"{h:.1f}h"
+    if minutes >= 1:
+        return f"{round(minutes, 1):g}m"
+    return f"{round(minutes * 60, 1):g}s"
+
+
+def electric_stats(r: dict[str, Any]) -> str:
+    """production_stats kind=electric: totals, per entity, timeline."""
+    rows = r.get("rows") or []
+    nets = r.get("networks", 0)
+    if not nets:
+        return f"No electric network on {r.get('surface')}."
+    tot = r.get("totals") or {}
+    lines = [f"Electricity on {r.get('surface')}, window {r.get('window')} ({nets} network{'s' if nets != 1 else ''}; "
+             f"average power): produced {power_text(tot.get('produced_kw', 0))}, "
+             f"consumed {power_text(tot.get('consumed_kw', 0))}"
+             + (f" ({r.get('total_rows')} entries, showing {len(rows)})" if r.get("total_rows", 0) > len(rows) else "")
+             + "."]
+    for row in rows:
+        bits = []
+        if row.get("produced_kw"):
+            bits.append(f"produced {power_text(row['produced_kw'])}")
+        if row.get("consumed_kw"):
+            bits.append(f"consumed {power_text(row['consumed_kw'])}")
+        lines.append(f"{row['name']}: " + (", ".join(bits) or "no flow"))
+    tl = r.get("timeline") or []
+    if tl:
+        steps = []
+        for t in tl:
+            frm, to = t.get("from_min", 0), t.get("to_min", 0)
+            label = f"{_ago(frm)} ago-now" if not to else f"{_ago(frm)}-{_ago(to)} ago"
+            steps.append(f"{label} {_power_pair(t.get('produced_kw', 0), t.get('consumed_kw', 0))}")
+        lines.append("Timeline (oldest first; produced / consumed): " + "; ".join(steps) + ".")
+    return "\n".join(lines)
+
+
 # ------------------------------------------------------------------ alerts
 # The mod attaches an ALERTS digest to every scoped response whose warning
 # counts moved since the character's previous response. A long wait polls the
@@ -517,6 +580,9 @@ def tech_tree(r: dict[str, Any]) -> str:
 _ALERT_ITEM = re.compile(r"^(?P<cat>[a-z][a-z0-9-]*) (?P<n>\d+) \((?P<d>[+-]\d+)(?: since your last call)?\)$")
 _ALERT_MORE = re.compile(r"^\+(?P<k>\d+) more$")
 _ALERT_TRAILER = re.compile(r"^(?P<cat>[a-z][a-z0-9-]*) (?P<n>\d+)$")
+# Power early warnings (mod 0.3.8+): raised "POWER <signal>: <detail>" or
+# "POWER <signal> cleared", in front of the counts.
+_ALERT_POWER = re.compile(r"^POWER (?P<sig>[a-z][a-z0-9-]*)(?: cleared|: .+)$")
 ALERT_MAX_ITEMS = 5
 
 
@@ -543,11 +609,16 @@ def summarize_alerts(lines: list[str]) -> list[str]:
     order: list[str] = []
     trailer: str | None = None
     cut = False
+    power: dict[str, str] = {}  # signal -> its latest part, in first-seen order
     for line in lines:
         if not line.startswith("ALERTS: "):
             return [lines[-1]]
         trailer_here = None
         for part in line[len("ALERTS: "):].split(", "):
+            pm = _ALERT_POWER.match(part)
+            if pm:
+                power[pm["sig"]] = part
+                continue
             m = _ALERT_ITEM.match(part)
             if m:
                 cat, n, d = m["cat"], int(m["n"]), int(m["d"])
@@ -568,14 +639,14 @@ def summarize_alerts(lines: list[str]) -> list[str]:
     net = {c: final[c] - start[c] for c in order}
     approx = {c for c in order if deltas[c] != net[c]}
     moved = sorted((c for c in order if net[c] != 0), key=lambda c: (-abs(net[c]), c))
-    parts = []
+    parts = list(power.values())
     for i, cat in enumerate(moved):
         if i == ALERT_MAX_ITEMS:
             parts.append(f"+{len(moved) - ALERT_MAX_ITEMS} more")
             break
         mark = "≈" if cat in approx else ""
         parts.append(f"{cat} {final[cat]} ({mark}{net[cat]:+d})")
-    if not parts:
+    if not moved and (order or not power):
         # Never claim an exact return: a change below the report threshold
         # before the first or after the last digest leaves no trace here, and
         # only the counts are compared, not the deltas.

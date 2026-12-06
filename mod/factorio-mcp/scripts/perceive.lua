@@ -7,6 +7,7 @@ local equipment = require("scripts.equipment")
 local tasks = require("scripts.tasks")
 local vision = require("scripts.vision")
 local items = require("scripts.items")
+local power_watch = require("scripts.power_watch")
 
 local M = {}
 
@@ -330,6 +331,9 @@ function M.get_state(params)
 
   local power = collect_power(surface, force, origin, radius, structures)
   if power then out.power = power end
+  -- Power early warnings for the whole surface (not just the scan radius).
+  local warnings = power_watch.active(surface, force)
+  if #warnings > 0 then out.power_warnings = warnings end
 
   -- Enemies only count when visible right now (fog of war).
   local enemy_list = vision.filter_visible(surface.find_entities_filtered({

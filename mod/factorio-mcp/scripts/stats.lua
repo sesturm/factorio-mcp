@@ -4,8 +4,14 @@
 --
 -- params: { window = "5s"|"1m"|"10m"|"1h"|"10h"|"50h"|"250h"|"1000h" (default "1m"),
 --           names = {"iron-plate", "water", ...}?  (default: everything seen),
---           top = n? (default 20, max 200) }
--- Rates are per minute, computed from the window's total count.
+--           kind = "both"|"item"|"fluid"|"electric" (default "both"),
+--           top = n? (default 20, max 200),
+--           buckets = n? (electric only: timeline steps, default 10, max 30) }
+-- Rates are per minute, computed from the window's total count. kind
+-- "electric" reads the electric networks' statistics instead (power in kW
+-- averaged over the window, per entity name, summed over the surface's
+-- networks) and adds a timeline, oldest first, so an outage shows when it
+-- started.
 local companion = require("scripts.companion")
 
 local M = {}
@@ -70,12 +76,115 @@ function M.record_produced(character, name, count)
   end)
 end
 
+local SAMPLES = 300 -- samples per precision window (index 1 = newest)
+local function kw(j_per_tick) return math.floor(j_per_tick * 60 / 1000 + 0.5) end
+
+local function electric(c, wname, w, precision, params)
+  local wanted
+  if type(params.names) == "table" and #params.names > 0 then
+    wanted = {}
+    for _, n in ipairs(params.names) do
+      if not prototypes.entity[n] then error("no entity called '" .. tostring(n) .. "'") end
+      wanted[n] = true
+    end
+  end
+  local buckets = math.floor(math.max(1, math.min(tonumber(params.buckets) or 10, 30)))
+  local nets, order = {}, {}
+  for _, p in ipairs(c.surface.find_entities_filtered({ force = c.force, type = "electric-pole" })) do
+    local ok, id = pcall(function() return p.electric_network_id end)
+    if ok and id and not nets[id] then
+      nets[id] = p
+      order[#order + 1] = id
+    end
+  end
+  table.sort(order)
+  local per = {} -- name -> { produced = J/tick, consumed = J/tick }
+  local tl = {}
+  for b = 1, buckets do tl[b] = { produced = 0, consumed = 0, n = 0 } end
+  for b = 1, buckets do
+    local n = 0
+    for i = 1, SAMPLES do
+      if math.floor((SAMPLES - i) * buckets / SAMPLES) == b - 1 then n = n + 1 end
+    end
+    tl[b].n = n
+  end
+  local function read(st, counts, category, field)
+    for name in pairs(counts) do
+      if not wanted or wanted[name] then
+        local row = per[name] or { produced = 0, consumed = 0 }
+        per[name] = row
+        local total = 0
+        pcall(function()
+          total = st.get_flow_count({ name = name, category = category, precision_index = precision, count = false })
+        end)
+        row[field] = row[field] + (total or 0)
+        for i = 1, SAMPLES do
+          local v = 0
+          pcall(function()
+            v = st.get_flow_count({ name = name, category = category, precision_index = precision,
+              sample_index = i, count = false })
+          end)
+          local b = math.floor((SAMPLES - i) * buckets / SAMPLES) + 1
+          tl[b][field] = tl[b][field] + (v or 0)
+        end
+      end
+    end
+  end
+  for _, id in ipairs(order) do
+    local ok, st = pcall(function() return nets[id].electric_network_statistics end)
+    if ok and st then
+      -- input = energy drawn by consumers, output = energy made by producers
+      read(st, st.input_counts or {}, "input", "consumed")
+      read(st, st.output_counts or {}, "output", "produced")
+    end
+  end
+  local rows, tot_p, tot_c = {}, 0, 0
+  for name, v in pairs(per) do
+    tot_p, tot_c = tot_p + v.produced, tot_c + v.consumed
+    -- an entity without flow in this window only shows when asked for
+    if wanted or kw(v.produced) > 0 or kw(v.consumed) > 0 then
+      rows[#rows + 1] = { name = name, kind = "electric", produced_kw = kw(v.produced), consumed_kw = kw(v.consumed) }
+    end
+  end
+  table.sort(rows, function(a, b)
+    local ra = math.max(a.produced_kw, a.consumed_kw)
+    local rb = math.max(b.produced_kw, b.consumed_kw)
+    if ra ~= rb then return ra > rb end
+    return a.name < b.name
+  end)
+  local top = math.max(1, math.min(tonumber(params.top) or 20, 200))
+  local out = {}
+  for i = 1, math.min(#rows, top) do out[i] = rows[i] end
+  local timeline = {}
+  for b = 1, buckets do
+    local t = tl[b]
+    local n = math.max(t.n, 1)
+    timeline[b] = {
+      from_min = w.minutes * (buckets - b + 1) / buckets,
+      to_min = w.minutes * (buckets - b) / buckets,
+      produced_kw = kw(t.produced / n),
+      consumed_kw = kw(t.consumed / n),
+    }
+  end
+  return {
+    window = wname, surface = c.surface.name, kind = "electric", networks = #order,
+    rows = out, total_rows = #rows,
+    totals = { produced_kw = kw(tot_p), consumed_kw = kw(tot_c) },
+    timeline = timeline,
+  }
+end
+
 function M.production_stats(params)
   local c = companion.require_companion()
   local wname = params.window or "1m"
   local w = WINDOWS[wname]
   if not w then error("window must be one of 5s, 1m, 10m, 1h, 10h, 50h, 250h, 1000h") end
   local precision = defines.flow_precision_index[w.index]
+  local kind = params.kind or "both"
+  if kind == "electric" then return electric(c, wname, w, precision, params) end
+  if kind ~= "both" and kind ~= "item" and kind ~= "fluid" then
+    error("kind must be one of both, item, fluid, electric")
+  end
 
   local wanted_items, wanted_fluids
   if type(params.names) == "table" and #params.names > 0 then
@@ -92,7 +201,6 @@ function M.production_stats(params)
   end
 
   local rows = {}
-  local kind = params.kind or "both"
   if kind == "both" or kind == "item" then
     collect(c.force.get_item_production_statistics(c.surface), "item", precision, w.minutes, wanted_items, rows)
   end

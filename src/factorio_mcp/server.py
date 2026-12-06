@@ -38,7 +38,9 @@ Model of the world:
 - When your force's warning counts change anywhere (machines losing power or fuel, dead drills, outputs backing up...),
   your next tool result carries an ALERTS line, e.g. "ALERTS: no-power 38 (+38 since your last call)" — steady state
   prints nothing. waiting-for-space back-pressure never triggers the line; it only rides as a trailing summary count.
-  map_warnings gives the full punch list with positions.
+  map_warnings gives the full punch list with positions. "POWER <signal>: ..." parts in front warn before the grid
+  collapses (boiler fuel low, a fuel used faster than mined, coal death spiral, generators near capacity,
+  accumulators draining) and say when that is cleared; status lists the active ones.
 - list_technologies shows the whole tech tree for your force (default: available — unlocked but unresearched) with
   prerequisites, research bills and the live research queue in order; start_research queues behind the current tech;
   cancel_research removes a queued, not-yet-started tech (the one in progress is refused — it would lose progress).
