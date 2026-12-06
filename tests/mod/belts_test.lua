@@ -40,13 +40,22 @@ b2.belt_neighbours = { inputs = { b1 }, outputs = { b3 } }
 b3.belt_neighbours = { inputs = { b2 }, outputs = {} }
 b2.lanes[1] = { { name = "iron-ore", id = 1 }, { name = "iron-ore", id = 2 } }
 local drill = { valid = true, type = "mining-drill", name = "burner-mining-drill", position = { x = 1, y = 0 },
-  drop_position = { x = 0.5, y = 0.5 } }
+  drop_position = { x = 0.65, y = 0.5 } }
 local ins = { valid = true, type = "inserter", name = "burner-inserter", position = { x = 1.5, y = 2.5 },
   pickup_position = { x = 0.5, y = 2.5 }, drop_position = { x = 2.5, y = 2.5 } }
 
 local surface = {
   find_entities_filtered = function(f)
     if f.type and type(f.type) == "table" and f.type[1] == "inserter" then return { drill, ins } end
+    if f.area and not f.type then -- tile lookups (lane prediction)
+      local out = {}
+      for _, b in ipairs(belts) do
+        if math.floor(b.position.x) == math.floor(f.area[1][1]) and math.floor(b.position.y) == math.floor(f.area[1][2]) then
+          out[#out + 1] = b
+        end
+      end
+      return out
+    end
     if f.type then -- belts near a point
       local out = {}
       for _, b in ipairs(belts) do
@@ -78,6 +87,8 @@ check(r.legs[1].left_side == "east" and r.legs[1].left["iron-ore"] == 2 and r.le
   "trace: lanes named by travel with compass side; items and fill % per lane")
 check(r.ends:find("dead end", 1, true) ~= nil, "trace: a belt facing nothing is reported as a dead end")
 check(r.begins:find("nothing feeds it", 1, true) ~= nil, "trace: the start is reported")
+check(r.fed_by[1] and r.fed_by[1]:find("-> left lane (east side)", 1, true) ~= nil,
+  "trace: a feeder says which lane it fills (the drill east of a south belt: its near, east lane)")
 check(#r.fed_by == 1 and r.fed_by[1]:find("burner-mining-drill", 1, true) and #r.taken_by == 1,
   "trace: the drill dropping onto it and the inserter picking from it are listed")
 check(r.lane_capacity_per_min == 450, "trace: yellow belt capacity 450/min per lane")

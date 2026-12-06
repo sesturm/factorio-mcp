@@ -174,6 +174,7 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "set_chest_limit": (0, 3, 5),
     "set_logistic_request": (0, 3, 5),
     "set_inserter_filter": (0, 3, 5),
+    "predict_lane": (0, 3, 7),  # lane prediction, introduced in mod 0.3.7
 }
 
 # Options of older tools that need a newer mod (the tool itself stays listed).
@@ -357,6 +358,23 @@ def register(app: MCPServer, game: Game) -> None:
         if waited <= 0:
             return f"Job #{job_id} ({task['type']}) queued."
         return describe(await b.wait_job(job_id, waited), waited)
+
+    def plan_steps(steps: list[BuildStep]) -> list[dict[str, Any]]:
+        """build_plan steps as the mod's predict_lane reads them (inserter directions resolved)."""
+        out = []
+        for st in steps:
+            d = resolve_direction(st.x, st.y, st.direction, st.drop_to, st.pickup_from)
+            out.append({"item": st.item, "position": {"x": st.x, "y": st.y}, "direction": d or 0,
+                        "underground_type": st.underground_type})
+        return out
+
+    async def lane_lines(steps: list[BuildStep]) -> list[str]:
+        """predict_lane for a dry run; an older mod (or any failure) adds nothing."""
+        try:
+            r = await game.call("predict_lane", {"planned": plan_steps(steps)})
+        except Exception:
+            return []
+        return ["  " + str(x.get("text")) for x in as_list(r.get("results")) if x.get("text")]
 
     def xy(x: float | None, y: float | None, what: str = "position") -> dict[str, float] | None:
         if (x is None) != (y is None):
@@ -1535,6 +1553,10 @@ def register(app: MCPServer, game: Game) -> None:
         if ins_lines:
             lines.append("Inserters:")
             lines.extend("  " + ln for ln in ins_lines)
+        lanes = await lane_lines(steps)
+        if lanes:
+            lines.append("Lanes (which belt lane each inserter, drill and side-load fills):")
+            lines.extend(lanes)
         if warns:
             lines.append("Layout warnings:")
             lines.extend("  " + w for w in warns)
@@ -1549,7 +1571,7 @@ def register(app: MCPServer, game: Game) -> None:
           "facing each other), what each inserter picks from / drops into, and every mining drill's one output tile "
           "(warning when neither the plan nor the ground puts a receiver on it) are checked and reported as "
           "warnings. dry_run=true only checks the plan (items, recipes, placement, overlaps, layout) without "
-          "building.")
+          "building, and says which belt lane each inserter, drill and side-load will fill.")
     async def build_plan(
         steps: Annotated[list[BuildStep], Field(min_length=1, max_length=100)],
         stop_on_error: bool = False,
@@ -1974,6 +1996,26 @@ def register(app: MCPServer, game: Game) -> None:
           "reports the same items). Use after building a belt; measure_belt checks real throughput.")
     async def trace_belt(x: Coord, y: Coord) -> str:
         return fmt.belt_trace(await game.call("trace_belt", {"position": {"x": x, "y": y}}))
+
+    @tool("Predict which belt LANE gets the items, for buildings that stand and for planned ones. At x,y: an "
+          "inserter or mining drill -> the lane it fills (left/right of travel and the compass side); a belt -> what "
+          "it does to its lanes where it hands over (side-load: both lanes onto the near lane; only input from the "
+          "side: a curve, lanes keep their side; into the side of an underground: only one lane gets in; splitters "
+          "take nothing from the side) plus everything that fills that belt tile, per lane. `planned` takes "
+          "build_plan steps laid over the ground (they replace what stands on their tiles); without x,y every "
+          "planned inserter, drill and lane-changing hand-over is answered. Rules: inserters fill the FAR lane, "
+          "drills the NEAR lane, dropping along the belt fills the right lane, onto a curve the inner lane.")
+    async def predict_lane(x: Coord | None = None, y: Coord | None = None,
+                           planned: Annotated[list[BuildStep] | None, Field(max_length=100)] = None) -> str:
+        p = xy(x, y)
+        if p is None and not planned:
+            raise ValueError("give x and y of an inserter, drill or belt, or planned build_plan steps (or both)")
+        params: dict[str, Any] = {}
+        if p is not None:
+            params["position"] = p
+        if planned:
+            params["planned"] = plan_steps(planned)
+        return fmt.lane_prediction(await game.call("predict_lane", params))
 
     @tool("Queue a job that watches the belt at x,y for `seconds` and counts the items that actually pass, per lane, "
           "against the belt's capacity (a yellow belt: 450/min per lane, 900/min in total). It says whether the belt "

@@ -14,6 +14,7 @@ local companion = require("scripts.companion")
 local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
+local lanes_mod = require("scripts.lanes")
 
 local M = {}
 
@@ -278,6 +279,12 @@ function M.trace(params)
     x2, y2 = math.max(x2, e.position.x), math.max(y2, e.position.y)
   end
   local feeds, takes = {}, {}
+  -- the lane each feeder fills (predict_lane's rules); a failed guess adds nothing
+  local lw = lanes_mod.world(c.surface, c.force, nil)
+  local function lane_note(f)
+    local ok, v = pcall(f)
+    return ok and v or ""
+  end
   for _, e in ipairs(c.surface.find_entities_filtered({ area = { { x1 - 4, y1 - 4 }, { x2 + 4, y2 + 4 } },
     type = { "inserter", "mining-drill" } })) do
     pcall(function()
@@ -287,7 +294,12 @@ function M.trace(params)
         end
       end
       if line_index(e.drop_position) then
-        feeds[#feeds + 1] = string.format("%s at (%.1f, %.1f)", e.name, e.position.x, e.position.y)
+        feeds[#feeds + 1] = string.format("%s at (%.1f, %.1f)%s", e.name, e.position.x, e.position.y,
+          lane_note(function()
+            local r = lw:predict_dropper({ name = e.name, type = e.type, direction = e.direction or 0,
+              position = e.position, entity = e })
+            return r and (" -> " .. r.side)
+          end))
       end
     end)
   end
@@ -295,7 +307,18 @@ function M.trace(params)
     local prev = line[idx - 1]
     for _, s in ipairs(e.belt_neighbours.inputs or {}) do
       if not (prev and s == prev) and not line_index(s.position) then
-        feeds[#feeds + 1] = string.format("side-load from the belt at (%.1f, %.1f)", s.position.x, s.position.y)
+        feeds[#feeds + 1] = string.format("side-load from the belt at (%.1f, %.1f)%s", s.position.x, s.position.y,
+          lane_note(function()
+            local src, dst = lw:piece_at(s.position), lw:piece_at(e.position)
+            local f = src and dst and lanes_mod.feed(src, dst)
+            if not f then return nil end
+            if f.how == "side-load" then return " -> both its lanes onto the " .. lanes_mod.lane_name(f.left, dst.direction) end
+            if f.how == "underground" then
+              local lane = f.left and "left" or "right"
+              return string.format(" -> only its %s lane, onto the %s", lane, lanes_mod.lane_name(f[lane], dst.direction))
+            end
+            return nil
+          end))
       end
     end
   end
