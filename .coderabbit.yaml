@@ -63,15 +63,20 @@ reviews:
         mode: warning
         instructions: |
           Pass if the "version" field of mod/factorio-mcp/info.json is unchanged by this PR.
-          Also pass if it changed and the PR title starts with "Release mod".
-          Fail if it changed in any other PR.
+          If it changed, pass only if the whole PR title is exactly "Release mod X.Y.Z"
+          (X, Y, Z are integers) and X.Y.Z equals the new "version" value.
+          Fail in every other case.
       - name: "Docs follow tool changes"
         mode: warning
         instructions: |
-          Pass if the PR does not change any tool's name, parameters, description or
-          minimum mod version in src/factorio_mcp/tools.py.
-          If it does, pass only if README.md or docs/PROTOCOL.md is also changed in the PR.
-          Otherwise fail.
+          Check two conditions; the check passes only if both hold.
+          (a) If the PR adds, removes or renames a tool, or changes a tool's parameters or
+              its entry in TOOL_MIN_MOD in src/factorio_mcp/tools.py, then README.md must
+              also be changed in the PR. PRs without such a change satisfy (a).
+          (b) If the PR changes files under mod/factorio-mcp/scripts/ (other than tests or
+              comments only), then docs/PROTOCOL.md must also be changed in the PR, unless
+              the PR description contains the line "Protocol: unchanged". PRs without such a
+              change satisfy (b).
 
 knowledge_base:
   code_guidelines:

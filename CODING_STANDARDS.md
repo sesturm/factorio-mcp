@@ -45,9 +45,10 @@ destroys a building, cuts power to half the base, or blocks a character's job qu
    mod version and what older mods do. _(#30 `set_recipe clear` via `run_plan`, #50 descriptions)_
 8. **Python and Lua agree.** Limits, rounding, ranges and defaults that exist on both sides are
    computed the same way and covered by a test on each side. _(#33 recipes with amount ranges)_
-9. **Docs match the code in the same PR.** `README.md` (tool table), `docs/PROTOCOL.md` and the tool
-   descriptions are updated together with the change and state the real numbers, order and
-   conditions the code uses. _(#50 clearance values and target order)_
+9. **Docs match the code in the same PR.** Tool surface changes (names, parameters, minimum mod)
+   update the `README.md` tool table and the tool descriptions; mod behaviour changes update
+   `docs/PROTOCOL.md` (or the PR says "Protocol: unchanged"). Docs state the real numbers, order
+   and conditions the code uses. _(#50 clearance values and target order)_
 
 ## C. Tests
 
@@ -63,8 +64,8 @@ destroys a building, cuts power to half the base, or blocks a character's job qu
 ## D. Process
 
 13. **One concern per PR**, linked to its issue with `Closes #N`. Two features mean two PRs.
-14. **The mod version (`mod/factorio-mcp/info.json`) changes only in a release PR** ("Release mod
-    x.y.z"). Feature PRs gate new code with `TOOL_MIN_MOD` set to the coming release.
+14. **The mod version (`mod/factorio-mcp/info.json`) changes only in a release PR** titled exactly
+    "Release mod x.y.z" with x.y.z equal to the new version. Feature PRs gate new code with `TOOL_MIN_MOD` set to the coming release.
 15. **No local traces.** No local paths, user or host names, e-mail addresses or secrets in code,
     tests, docs or commit messages. Test-only paths come from environment variables.
 16. **Behaviour changes get a live check before release.** Changes to how characters act in the game
