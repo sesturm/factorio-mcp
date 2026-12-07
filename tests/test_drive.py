@@ -3,6 +3,9 @@ it queues is unchanged (the route and the guard live in the mod)."""
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 from factorio_mcp import tools as T
 from factorio_mcp.bridge import Bridge
 from test_paket_w import QueueGame, queued, task_of
@@ -49,3 +52,26 @@ def test_drive_to_description_explains_the_way_out_of_a_base():
     assert "backing up if the way lies behind" in desc
     assert "nearest open spot" in desc  # a built-over goal
     assert "mod 0.3.8" in desc
+
+
+def _lua_constant(name: str) -> int:
+    src = (Path(__file__).resolve().parents[1] / "mod" / "factorio-mcp" / "scripts" / "actions" / "drive.lua").read_text()
+    m = re.search(rf"^local {name} = (\d+)", src, re.M)
+    assert m, f"{name} not found in drive.lua"
+    return int(m.group(1))
+
+
+def test_drive_to_description_explains_shunting():
+    """#59: corners tighter than the turning circle are taken by shunting,
+    with limits the agent can plan around, from mod 0.4.0 on."""
+    desc = reg(FakeRcon()).descriptions["drive_to"]
+    assert "shunting" in desc
+    assert f"at most {T.SHUNT_MAX_PER_CORNER} moves per corner" in desc
+    assert f"{T.SHUNT_MAX_PER_DRIVE} per drive" in desc
+    assert "Shunting needs mod 0.4.0" in desc
+    assert T.DRIVE_SHUNT_MIN_MOD == (0, 4, 0)
+
+
+def test_shunting_limits_agree_with_the_mod():
+    assert T.SHUNT_MAX_PER_CORNER == _lua_constant("SHUNT_MAX_PER_CORNER") == 5
+    assert T.SHUNT_MAX_PER_DRIVE == _lua_constant("SHUNT_MAX_PER_DRIVE") == 30
