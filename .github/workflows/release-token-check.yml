@@ -1,0 +1,39 @@
+# Manual check of the release App token (issue #75). The yeet job reports a refused
+# request only by method, path and status; this job repeats the first write yeet makes
+# (a git tree on top of main's tree) with the same App token and prints GitHub's answer:
+# status, message and the permissions GitHub expects. The tree it may create is not
+# referenced by any commit or ref and is garbage-collected by GitHub. No token is printed.
+name: Check release token
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Probe the App token
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.YEET_APP_ID }}
+          private-key: ${{ secrets.YEET_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+
+      - name: Try the write yeet makes first
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          base=$(gh api "repos/$REPO/commits/main" --jq .commit.tree.sha)
+          gh api -i -X POST "repos/$REPO/git/trees" \
+            -f base_tree="$base" \
+            -f 'tree[][path]=release-token-check.txt' -f 'tree[][mode]=100644' \
+            -f 'tree[][type]=blob' -f 'tree[][content]=check' > answer.txt 2>&1 || true
+          grep -i -E '^HTTP/|^x-accepted-github-permissions:|"message"' answer.txt || head -n 20 answer.txt

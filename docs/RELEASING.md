@@ -130,3 +130,13 @@ skip every job. Without `tag`, a manual run behaves like a push.
 `.github/workflows/release.yml` pins the image by tag and digest. Update both together: take the
 new tag from the [yeet releases](https://github.com/monkescience/yeet/releases) and its digest
 (`docker buildx imagetools inspect ghcr.io/monkescience/yeet:<tag>`, the index digest).
+
+### When the yeet job fails
+
+yeet's `ERROR` line names the refused request (method, path, status) but not GitHub's message.
+For a refused write (403), run the manual workflow **Check release token**
+(`.github/workflows/release-token-check.yml`): it makes the same first write with the same App
+token and prints the HTTP status, GitHub's message and the `x-accepted-github-permissions`
+header. "Resource not accessible by integration" means the App installation lacks a permission
+from the setup above: check the App's permissions and accept updated permissions on the
+installation.
