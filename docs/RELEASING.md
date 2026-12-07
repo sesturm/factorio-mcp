@@ -133,7 +133,10 @@ new tag from the [yeet releases](https://github.com/monkescience/yeet/releases) 
 
 ### When the yeet job fails
 
-yeet runs with `--verbose`. Its `ERROR` line names the failing request (method, path, status);
-the `failure detail` line right after it carries GitHub's own message. A 403 with "Resource not
-accessible by integration" means the App installation lacks a permission from the setup above:
-check the App's permissions and accept updated permissions on the installation.
+yeet's `ERROR` line names the refused request (method, path, status) but not GitHub's message.
+For a refused write (403), run the manual workflow **Check release token**
+(`.github/workflows/release-token-check.yml`): it makes the same first write with the same App
+token and prints the HTTP status, GitHub's message and the `x-accepted-github-permissions`
+header. "Resource not accessible by integration" means the App installation lacks a permission
+from the setup above: check the App's permissions and accept updated permissions on the
+installation.
