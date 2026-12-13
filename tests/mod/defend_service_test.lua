@@ -407,6 +407,29 @@ do -- unreachable warnings don't flood the shared event ring: one event per 30 s
   n = 0
   for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
   check(n <= 2, "unreachable events stay at one per 30 s (" .. n .. " after 60 s)")
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  check(has(all, "(14.0, 0.0)") and has(all, "(-14.0, 0.0)") and has(all, "(0.0, 14.0)"),
+    "every unreachable turret appears in an event within 60 s (" .. all .. ")")
+  guard(3600, task)
+  n = 0
+  for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
+  check(n <= 2, "nothing new to report: no further unreachable events (" .. n .. " after 2 min)")
+end
+
+do -- a combined unreachable event names at most 5 targets and counts the rest
+  _G.said, approached, unreachable, pushed = nil, {}, {}, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  for i = 0, 7 do
+    local x, y = 14 * math.cos(i * math.pi / 4), 14 * math.sin(i * math.pi / 4)
+    x, y = math.floor(x * 10 + 0.5) / 10, math.floor(y * 10 + 0.5) / 10
+    unreachable[#unreachable + 1] = { x = x, y = y }
+    turret(x, y)
+  end
+  guard(3600)
+  local last = pushed[#pushed] and pushed[#pushed].text or ""
+  check(#pushed == 2 and has(last, "+2 more"),
+    "eight unreachable turrets: two events, the combined one names 5 and counts 2 more (" .. last .. ")")
 end
 
 if failures > 0 then

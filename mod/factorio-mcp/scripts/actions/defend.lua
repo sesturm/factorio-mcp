@@ -94,6 +94,33 @@ local function repairs_held(def, c)
   return false
 end
 
+-- Unreachable targets as supply_warning events. The event ring is shared by
+-- every companion, so a duty pushes at most one such event per retry window:
+-- a single target with its own text, several combined (up to
+-- UNREACHABLE_EVENT_NAMES texts, the rest counted). Targets reported while
+-- the window was closed go out when it opens again (called every tick), so
+-- an agent that only reads events learns about every one of them.
+local UNREACHABLE_EVENT_NAMES = 5
+local function flush_unreachable(def)
+  local pending = def.unreachable_pending
+  if not pending or #pending == 0 then return end
+  if game.tick < (def.unreachable_event_until or 0) then return end
+  def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
+  local text
+  if #pending == 1 then
+    text = pending[1].text
+  else
+    local parts = {}
+    for i = 1, math.min(#pending, UNREACHABLE_EVENT_NAMES) do parts[#parts + 1] = pending[i].text end
+    text = table.concat(parts, "; ")
+    if #pending > UNREACHABLE_EVENT_NAMES then
+      text = text .. string.format(" (+%d more)", #pending - UNREACHABLE_EVENT_NAMES)
+    end
+  end
+  def.unreachable_pending = {}
+  pcall(events.push, "supply_warning", text)
+end
+
 local function where_of(e)
   local name, where = "structure", ""
   pcall(function() name = e.name end)
@@ -211,12 +238,10 @@ local function service(task, c, def)
       local text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
         where_of(target), tostring(reached.detail or "no path"), math.floor(SERVICE_RETRY_TICKS / 60))
       pcall(chat.say, { text = text })
-      -- the event ring is shared by every companion: at most one
-      -- unreachable event per duty per retry window, the rest chat only
-      if game.tick >= (def.unreachable_event_until or 0) then
-        def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
-        pcall(events.push, "supply_warning", text)
-      end
+      -- the event goes out with flush_unreachable (rate-limited, combined)
+      def.unreachable_pending = def.unreachable_pending or {}
+      table.insert(def.unreachable_pending, { key = key, text = text })
+      flush_unreachable(def)
     end
     -- unreachable is the target's state, not the service's: both kinds wait
     skip_for_now(def, "turret", target)
@@ -226,7 +251,14 @@ local function service(task, c, def)
     return false
   end
   if reached ~= "ok" then return true end
-  if def.warned_unreachable then def.warned_unreachable[skip_key(target)] = nil end
+  if def.warned_unreachable then
+    local key = skip_key(target)
+    def.warned_unreachable[key] = nil
+    -- reached after all: nothing left to report about it
+    for i = #(def.unreachable_pending or {}), 1, -1 do
+      if def.unreachable_pending[i].key == key then table.remove(def.unreachable_pending, i) end
+    end
+  end
 
   if def.service_kind == "turret" then
     -- checked again right now: the ammo may be gone or not fit any more
@@ -288,6 +320,7 @@ function M.tick(task)
     return { status = "failed", detail = "the companion character is gone" }
   end
   local def = task._def
+  flush_unreachable(def) -- unreachable targets held back by the event rate limit
 
   -- From a vehicle: guard from where it stands with its guns (no turret
   -- service or repairs from the driver's seat).
