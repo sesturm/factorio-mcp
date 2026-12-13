@@ -163,16 +163,29 @@ end
 script.on_init(initialize)
 script.on_configuration_changed(initialize)
 script.on_event(defines.events.on_console_chat, chat.on_console_chat)
-script.on_nth_tick(120, function()
-  companion.update_map_tag()
-end)
-script.on_nth_tick(vision.UPDATE_TICKS, function()
-  vision.update(companion.entities())
-  status.update_labels()
-end)
+-- Periodic housekeeping. script.on_nth_tick keeps ONE handler per interval:
+-- a second registration for the same n replaces the first (#78: the combat
+-- flush replaced the vision update, so walking explored nothing). So every
+-- periodic job goes through every_nth(), which collects the jobs per interval
+-- and registers one handler for each, running every job under its own pcall:
+-- one failing job must not stop the others.
+local nth_jobs = {}
+local function every_nth(n, job)
+  local list = nth_jobs[n]
+  if not list then list = {}; nth_jobs[n] = list end
+  list[#list + 1] = job
+end
+every_nth(120, function() companion.update_map_tag() end)
+every_nth(vision.UPDATE_TICKS, function() vision.update(companion.entities()) end)
+every_nth(vision.UPDATE_TICKS, function() status.update_labels() end)
+every_nth(30, function() events.flush_combat() end)
+every_nth(follow.CHECK_TICKS, function(e) follow.on_check(e) end)
+for n, list in pairs(nth_jobs) do
+  script.on_nth_tick(n, function(e)
+    for _, job in ipairs(list) do pcall(job, e) end
+  end)
+end
 script.on_event(defines.events.on_tick, tasks.on_tick)
-script.on_nth_tick(30, function() pcall(events.flush_combat) end)
-script.on_nth_tick(follow.CHECK_TICKS, follow.on_check)
 script.on_event(defines.events.on_gui_click, follow.on_gui_click)
 script.on_event({ defines.events.on_player_display_resolution_changed, defines.events.on_player_display_scale_changed },
   follow.on_display_changed)
