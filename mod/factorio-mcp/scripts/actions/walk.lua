@@ -4,6 +4,7 @@
 -- control.lua); storage.path_requests maps request id → task id.
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
+local free_spot = require("scripts.free_spot")
 
 local M = {}
 
@@ -182,6 +183,101 @@ local function no_path(state, c, why, task_id, try_coarse)
     .. "every way (an island?). Try a goal on this side, or walk in shorter legs", why, state.target.x, state.target.y, d))
 end
 
+-- The solid entity the character stands in or against, if any (#82). The
+-- engine pathfinder finds no path at all from a start that touches a
+-- collision box — even flush against a wall, as a straight walk into an
+-- obstacle leaves a character (measured on 2.1: one 0.6 tiles from the
+-- furnace's edge walked away fine, one flush against it got "no path" for
+-- every goal). The same holds inside a box. Only entities whose collision
+-- mask meets the character's count; an unreadable mask counts as solid (fail
+-- safe: the walker then just steps away first). nil when the check can't run
+-- at all (the walk then goes on as before, with the pathfinder's answer).
+local CHAR_HALF = 0.2 + 0.05 -- the character's box plus a margin: contact counts
+local function trapped_in(c)
+  local found
+  pcall(function()
+    local p = c.position
+    local mine = prototypes.entity["character"].collision_mask.layers
+    local list = c.surface.find_entities_filtered({
+      area = { { p.x - CHAR_HALF - 0.05, p.y - CHAR_HALF - 0.05 }, { p.x + CHAR_HALF + 0.05, p.y + CHAR_HALF + 0.05 } } })
+    for _, e in ipairs(list) do
+      if e.valid and e ~= c and e.type ~= "character" then
+        local layers, bb
+        pcall(function() layers = e.prototype.collision_mask.layers end)
+        pcall(function() bb = e.bounding_box end)
+        local solid = type(layers) ~= "table"
+        if not solid then
+          for layer in pairs(layers) do
+            if mine[layer] then solid = true break end
+          end
+        end
+        local touches = not bb or (bb.left_top.x < p.x + CHAR_HALF and bb.right_bottom.x > p.x - CHAR_HALF
+          and bb.left_top.y < p.y + CHAR_HALF and bb.right_bottom.y > p.y - CHAR_HALF)
+        if solid and touches then found = e return end
+      end
+    end
+  end)
+  return found
+end
+
+-- Where to step out of a trapping entity: beside its box, else the nearest
+-- free spot around the character.
+local function escape_spot(c, e)
+  local spot
+  pcall(function()
+    local bb = e.bounding_box
+    spot = free_spot.outside(c.surface, { { bb.left_top.x, bb.left_top.y }, { bb.right_bottom.x, bb.right_bottom.y } },
+      c.position)
+  end)
+  if not spot then
+    pcall(function() spot = c.surface.find_non_colliding_position("character", c.position, 8, 0.25) end)
+  end
+  return spot
+end
+
+local ESCAPE_ARRIVE_SQ = 0.25 * 0.25
+
+-- Before the first path request: a character in or against a building walks
+-- straight to the nearest free spot beside it. If the engine holds it in
+-- place, it is moved there when the short walk's time is up, as the game
+-- pushes a character out of a building placed on it. Returns nil to go on
+-- with the path request, "walking" while stepping out, or a failure table.
+local function escape(state, c)
+  if not state.escape then
+    local e = trapped_in(c)
+    if not e then return nil end
+    local what = string.format("the %s at (%.1f, %.1f)", tostring(e.name), e.position.x, e.position.y)
+    local spot = escape_spot(c, e)
+    if not spot then
+      return fail(state, c, string.format("I'm stuck against %s and there's no free spot near it to step to", what))
+    end
+    local d = math.sqrt(dist_sq(c.position, spot))
+    state.escape = { spot = { x = spot.x, y = spot.y }, what = what,
+      until_tick = game.tick + math.ceil(2 * d / SPEED_TILES_PER_TICK) + 60 }
+    state.phase = "escape"
+  end
+  local s = state.escape
+  if dist_sq(c.position, s.spot) > ESCAPE_ARRIVE_SQ then
+    if game.tick < s.until_tick then
+      c.walking_state = { walking = true, direction = direction_toward(c.position, s.spot) }
+      return "walking"
+    end
+    local ok = false
+    pcall(function() ok = c.teleport(s.spot) end)
+    if not ok then
+      return fail(state, c, string.format("I'm stuck against %s and couldn't get to (%.1f, %.1f)",
+        s.what, s.spot.x, s.spot.y))
+    end
+    state.escaped = string.format("first moved clear of %s I was stuck against (walking away didn't work)", s.what)
+  else
+    state.escaped = string.format("first stepped clear of %s I was stuck against", s.what)
+  end
+  state.escape = nil
+  c.walking_state = { walking = false }
+  state.phase = "request"
+  return nil
+end
+
 function M.step(state, c, task_id)
   local pos = c.position
   if game.tick % 3600 == 0 then prune_results() end
@@ -201,6 +297,13 @@ function M.step(state, c, task_id)
     return fail(state, c, string.format("gave up after walking %.0f s, at (%.1f, %.1f), still %.1f tiles from the "
       .. "target — the way there is blocked or much longer than expected",
       (game.tick - (state.moving_since or game.tick)) / 60, pos.x, pos.y, remaining))
+  end
+
+  if (state.phase == "request" and not state.escape_checked) or state.phase == "escape" then
+    state.escape_checked = true
+    local r = escape(state, c)
+    if r == "walking" then return nil end
+    if r then return r end
   end
 
   if state.phase == "request" then
@@ -393,12 +496,13 @@ function M.tick(task)
   end
   local r = M.step(task._walk, c, task.id)
   if r == "arrived" then
+    local note = task._walk.escaped and (" — " .. task._walk.escaped) or ""
     if task._walk.blocked_goal then
       return { status = "done", detail = string.format(
-        "arrived at (%.1f, %.1f), next to the goal — (%.1f, %.1f) itself is blocked (a rock, building or water)",
-        c.position.x, c.position.y, task.target.x, task.target.y) }
+        "arrived at (%.1f, %.1f), next to the goal — (%.1f, %.1f) itself is blocked (a rock, building or water)%s",
+        c.position.x, c.position.y, task.target.x, task.target.y, note) }
     end
-    return { status = "done", detail = string.format("arrived at (%.1f, %.1f)", c.position.x, c.position.y) }
+    return { status = "done", detail = string.format("arrived at (%.1f, %.1f)%s", c.position.x, c.position.y, note) }
   elseif type(r) == "table" then
     return { status = "failed", detail = r.failed }
   end

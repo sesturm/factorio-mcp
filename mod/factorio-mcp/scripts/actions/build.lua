@@ -99,6 +99,14 @@ function M.place.tick(task)
     }
   end
 
+  -- Another character in the footprint: the game won't build on it; name
+  -- who it is (#82). Same tick as create_entity below.
+  local in_way = placement.character_in_way(c, task._entity_name, task.position, task.direction)
+  if in_way then
+    return { status = "failed", detail = string.format("can't place %s at (%.1f, %.1f) — %s",
+      task.item, task.position.x, task.position.y, in_way) }
+  end
+
   -- The engine has no same-name fast replace: its manual build check refuses
   -- a tile held by an identical entity (the real game does nothing when you
   -- place a wall over a wall), so a same-item fast_replace always died at

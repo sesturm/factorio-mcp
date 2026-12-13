@@ -205,11 +205,18 @@ A tool call whose reply never reaches the agent (the client cancels it, the agen
   - `replace=true`.
 - **Footers.** Every tool result (except `read_chat`, `wait_for_events` and `status`) ends with the `get_events` and `get_chat` entries since the character's cursors. Reading advances the cursors, so each entry is shown once.
 
+### Characters in and against buildings (0.4.2+)
+
+Measured on 2.1 (#82): the manual build check refuses to build on any character, also one only touching the collision box, and nothing pushes it aside; the engine pathfinder finds no path from a start that touches or lies inside a collision box (a character walked straight into an obstacle stays flush against it).
+
+- **Placing.** `place`, `build_plan` and `build_blueprint` (which runs `build_plan`'s steps) check, right before placing and only for entities whose collision mask meets the character's (belts, rails and the like don't; an unreadable mask counts as meeting it), whether another character stands in or touches the footprint (its box plus 0.05 tiles). The placement is then refused with who it is: `the agent <name>`, `the player <name>` or `a character that isn't one of the agents`, `… is standing in the footprint at (x, y) — the game doesn't build on a character; ask them to step aside, or build somewhere else`. Nobody is moved. The acting character still steps out of the footprint first. The engine's own refusal text (`blocked by …`, also in `can_place`) names a character the same way.
+- **Walking.** A walk (`walk_to`, and the walk to reach of every other job) that starts in or against an entity whose collision mask meets the character's (the character's box plus 0.05 tiles touching it) first walks straight to the nearest free spot beside that entity, then asks for its path. If it has not got there after twice the walking time plus 1 s (the engine holds a character that overlaps a box), it is moved there, as the game would push it out. No free spot fails the job with the entity named. `walk_to` adds `first stepped clear of the <entity> at (x, y) I was stuck against` (or `first moved clear of … (walking away didn't work)`) to its result.
+
 ## Fairness rules enforced mod-side
 
 - **Movement:** `request_path` plus `walking_state`, with running-speed modifiers held at 0.
 - **Hand mining and deconstruction:** `mining_time / (0.5 × (1 + force bonus + character bonus))`, reach checked. Mined items are recorded in production statistics.
 - **Crafting:** only through `begin_crafting`, the real queue with real time.
-- **Placement:** build range, `can_place_entity` with the manual build check, and the item is consumed from the character's inventory (with quality).
+- **Placement:** build range, `can_place_entity` with the manual build check, never on a character (see "Characters in and against buildings"), and the item is consumed from the character's inventory (with quality).
 - **Transfers:** reach checked, and item counts are conserved.
 - **Starting items:** only the freeplay scenario's kits.

@@ -413,6 +413,14 @@ function M.tick(task)
       occ_items > 0 and string.format(" holding %d items", occ_items) or ""))
   end
 
+  -- Another character in the footprint: the game won't build on it; name
+  -- who it is (#82). Same tick as create_entity below.
+  local in_way = placement.character_in_way(c, entity_name, step.position, step.direction)
+  if in_way then
+    return advance(task, false, string.format("can't place %s at (%.1f, %.1f) — %s",
+      step.item, step.position.x, step.position.y, in_way))
+  end
+
   local can_place = c.surface.can_place_entity({
     name = entity_name,
     position = step.position,

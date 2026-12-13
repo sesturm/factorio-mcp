@@ -1,0 +1,380 @@
+-- Offline tests for #82: characters "trapped" in buildings.
+-- Measured on 2.1: the manual build check refuses to build on any character,
+-- even one only touching the box, and the engine pathfinder finds no path
+-- from a start that touches (or lies inside) a collision box.
+--   1. place / build_plan refuse a footprint another character stands in,
+--      naming who it is (agent or player); nobody is moved.
+--   2. a walk that starts in or flush against a collision box first steps
+--      clear of it, then paths normally.
+local here = (arg and arg[0] or "."):match("^(.*)/[^/]+$") or "."
+package.path = here .. "/../../mod/factorio-mcp/?.lua;" .. package.path
+
+local failures = 0
+local function check(cond, what)
+  if cond then print("ok   " .. what) else failures = failures + 1 print("FAIL " .. what) end
+end
+
+_G.defines = {
+  direction = { north = 0, northeast = 2, east = 4, southeast = 6, south = 8, southwest = 10, west = 12, northwest = 14 },
+  build_check_type = { manual = "manual" },
+}
+_G.game = { tick = 0 }
+_G.log = function() end
+_G.storage = { path_requests = {}, tasks = { by_companion = {} } }
+
+-- Collision layers as in the game: buildings collide with characters, belts
+-- don't (a character walks over a belt).
+local CHAR_MASK = { layers = { player = true, train = true, is_object = true, is_lower_object = true } }
+local BUILDING_MASK = { layers = { item = true, meltable = true, object = true, player = true, water_tile = true,
+  is_object = true, is_lower_object = true } }
+local BELT_MASK = { layers = { object = true, transport_belt = true, water_tile = true } }
+_G.prototypes = {
+  item = {},
+  entity = {
+    character = { name = "character", type = "character", collision_mask = CHAR_MASK,
+      collision_box = { left_top = { x = -0.2, y = -0.2 }, right_bottom = { x = 0.2, y = 0.2 } } },
+    ["stone-furnace"] = { name = "stone-furnace", type = "furnace", collision_mask = BUILDING_MASK,
+      tile_width = 2, tile_height = 2,
+      collision_box = { left_top = { x = -0.9, y = -0.9 }, right_bottom = { x = 0.9, y = 0.9 } } },
+    ["transport-belt"] = { name = "transport-belt", type = "transport-belt", collision_mask = BELT_MASK,
+      tile_width = 1, tile_height = 1,
+      collision_box = { left_top = { x = -0.4, y = -0.4 }, right_bottom = { x = 0.4, y = 0.4 } } },
+  },
+}
+
+for _, n in ipairs({ "stone-furnace", "transport-belt" }) do
+  prototypes.item[n] = { place_result = prototypes.entity[n] }
+end
+
+-- ------------------------------------------------------------ the world
+-- Entities with real boxes; find_entities_filtered and
+-- find_non_colliding_position honour them like the engine does.
+local world = {}
+local teleports = {}
+local function box_of(e)
+  local cb = prototypes.entity[e.name].collision_box
+  return { left_top = { x = e.position.x + cb.left_top.x, y = e.position.y + cb.left_top.y },
+    right_bottom = { x = e.position.x + cb.right_bottom.x, y = e.position.y + cb.right_bottom.y } }
+end
+local function overlaps(b, area)
+  return b.left_top.x < area[2][1] and b.right_bottom.x > area[1][1]
+    and b.left_top.y < area[2][2] and b.right_bottom.y > area[1][2]
+end
+local function layers_meet(a, b)
+  for k in pairs(a.layers) do if b.layers[k] then return true end end
+  return false
+end
+
+local surface = {}
+function surface.find_entities_filtered(f)
+  local out = {}
+  for _, e in ipairs(world) do
+    if e.valid and (not f.type or (type(f.type) == "string" and e.type == f.type)
+        or (type(f.type) == "table" and (function() for _, t in ipairs(f.type) do if t == e.type then return true end end end)()))
+      and (not f.area or overlaps(box_of(e), f.area)) then
+      out[#out + 1] = e
+    end
+  end
+  return out
+end
+-- a character fits where no solid (non-character) box overlaps its own
+local function char_fits(p)
+  local area = { { p.x - 0.2, p.y - 0.2 }, { p.x + 0.2, p.y + 0.2 } }
+  for _, e in ipairs(world) do
+    if e.valid and e.type ~= "character" and layers_meet(prototypes.entity[e.name].collision_mask, CHAR_MASK)
+      and overlaps(box_of(e), area) then return false end
+  end
+  return true
+end
+function surface.find_non_colliding_position(name, center, radius, precision)
+  assert(name == "character")
+  for r = 0, radius, precision do
+    for dx = -r, r, precision do
+      for _, dy in ipairs({ -r, r }) do
+        local p = { x = center.x + dx, y = center.y + dy }
+        if char_fits(p) then return p end
+        p = { x = center.x + dy, y = center.y + dx }
+        if char_fits(p) then return p end
+      end
+    end
+  end
+  return nil
+end
+-- the engine's manual check: refuses when any character touches the box
+function surface.can_place_entity(spec)
+  local proto = prototypes.entity[spec.name]
+  local cb = proto.collision_box
+  local area = { { spec.position.x + cb.left_top.x, spec.position.y + cb.left_top.y },
+    { spec.position.x + cb.right_bottom.x, spec.position.y + cb.right_bottom.y } }
+  if not layers_meet(proto.collision_mask, CHAR_MASK) then return true end
+  for _, e in ipairs(world) do
+    if e.valid and e.type == "character" then
+      local b = box_of(e)
+      if b.left_top.x <= area[2][1] and b.right_bottom.x >= area[1][1]
+        and b.left_top.y <= area[2][2] and b.right_bottom.y >= area[1][2] then return false end
+    end
+  end
+  return true
+end
+function surface.create_entity(spec)
+  local e = { name = spec.name, type = prototypes.entity[spec.name].type, valid = true,
+    position = { x = spec.position.x, y = spec.position.y }, direction = 0 }
+  e.prototype = prototypes.entity[spec.name]
+  e.bounding_box = box_of(e)
+  world[#world + 1] = e
+  return e
+end
+
+local function character(name, x, y, opts)
+  local e = { name = "character", type = "character", valid = true, position = { x = x, y = y },
+    walking_state = { walking = false }, surface = surface, force = "player" }
+  e.prototype = prototypes.entity.character
+  e.teleport = function(pos)
+    teleports[#teleports + 1] = { who = name, pos = pos }
+    e.position = { x = pos.x, y = pos.y }
+    return true
+  end
+  for k, v in pairs(opts or {}) do e[k] = v end
+  e._agent = name
+  world[#world + 1] = e
+  return e
+end
+
+local builder -- the acting agent
+local agents = {}
+package.loaded["scripts.companion"] = {
+  require_companion = function() return builder end,
+  get = function() return builder end,
+  context = function() return "Builder" end,
+  name_of = function(e)
+    for n, a in pairs(agents) do if a == e then return n end end
+    return nil
+  end,
+}
+package.loaded["scripts.vision"] = { check_walk_goal = function() end }
+package.loaded["scripts.items"] = {
+  parse = function(s) return s, "normal" end,
+  count = function() return 5 end,
+  spec = function(name, n) return { name = name, count = n } end,
+}
+package.loaded["scripts.actions.approach"] = {
+  ensure = function() return "ok" end,
+  step_aside = function() return "ok" end,
+}
+package.loaded["scripts.belts"] = { underground_note = function() return "stub", true end }
+package.loaded["scripts.actions.craft"] = {}
+package.loaded["scripts.provenance"] = { record = function() end }
+
+local placement = require("scripts.placement")
+local build = require("scripts.actions.build")
+local build_plan = require("scripts.actions.build_plan")
+
+local function reset()
+  world, teleports, agents = {}, {}, {}
+  builder = character("Builder", 10.5, 10.5)
+  builder.get_main_inventory = function() return {} end
+  builder.remove_item = function() end
+  builder.build_distance = 10
+  agents.Builder = builder
+end
+
+local function furnace_area(pos)
+  return placement.footprint(prototypes.entity["stone-furnace"], pos, 0)
+end
+
+local function place(item, pos)
+  local task = { item = item, position = pos }
+  build.place.start(task)
+  return build.place.tick(task)
+end
+
+-- 1a. place: a 2x2 furnace over another agent refuses, naming the agent; nobody moves
+do
+  reset()
+  local bob = character("Bob", 3.3, 4.2)
+  agents.Bob = bob
+  local before = #world
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  check(r.status == "failed" and r.detail:find("agent Bob", 1, true) ~= nil,
+    "place over another agent refuses and names the agent ('" .. tostring(r.detail) .. "')")
+  check(#world == before and #teleports == 0 and bob.position.x == 3.3, "nothing is built and nobody is moved")
+end
+
+-- 1b. place: a player's character in the footprint refuses, naming the player
+do
+  reset()
+  local human = character(nil, 3.1, 3.9, { player = { name = "alice" } })
+  local before = #world
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  check(r.status == "failed" and r.detail:find("player alice", 1, true) ~= nil,
+    "place over a player's character refuses and names the player ('" .. tostring(r.detail) .. "')")
+  check(#world == before and #teleports == 0 and human.position.x == 3.1,
+    "the player is not pushed and nothing is built")
+end
+
+-- 1c. a character nobody can name (not an agent, no player) also refuses (fail safe)
+do
+  reset()
+  character(nil, 3.1, 3.9)
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  check(r.status == "failed" and r.detail:find("isn't one of the agents", 1, true) ~= nil and #teleports == 0,
+    "an unknown character in the footprint refuses the build ('" .. tostring(r.detail) .. "')")
+end
+
+-- 1c2. an agent only touching the footprint's edge counts too (the game refuses on contact)
+do
+  reset()
+  agents.Bob = character("Bob", 3.7 + 0.2, 4)
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  check(r.status == "failed" and r.detail:find("agent Bob", 1, true) ~= nil,
+    "an agent flush against the footprint is named too ('" .. tostring(r.detail) .. "')")
+end
+
+-- 1c3. the engine's own refusal (explain, also used by can_place) names the character
+do
+  reset()
+  agents.Bob = character("Bob", 3.3, 4.2)
+  local why = placement.explain(builder, "stone-furnace", { x = 3, y = 4 }, 0)
+  check(why:find("agent Bob", 1, true) ~= nil, "explain names the agent in the way ('" .. why .. "')")
+end
+
+-- 1d. a belt does not collide with characters: nobody is moved
+do
+  reset()
+  agents.Bob = character("Bob", 3.5, 4.5)
+  local r = place("transport-belt", { x = 3.5, y = 4.5 })
+  check(r.status == "done" and #teleports == 0,
+    "a belt over another agent is placed (belts don't collide with characters)")
+end
+
+-- 1e. a character standing clear of the footprint is left alone
+do
+  reset()
+  agents.Bob = character("Bob", 5.5, 4)
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  check(r.status == "done" and #teleports == 0, "an agent clear of the footprint doesn't block it")
+end
+
+-- 1f. build_plan (and build_blueprint, which runs build_plan's tick): same rule
+do
+  reset()
+  local bob = character("Bob", 3.3, 4.2)
+  agents.Bob = bob
+  local task = { steps = { { item = "stone-furnace", position = { x = 3, y = 4 } } },
+    _index = 1, _placed = 0, _failures = {}, _auto_crafted = 0, _waiting_for_crafts = false }
+  local r = build_plan.tick(task)
+  check(r and r.status == "failed" and r.detail:find("agent Bob", 1, true) ~= nil and task._placed == 0,
+    "build_plan: another agent in the footprint fails the step, naming the agent ('" .. tostring(r and r.detail) .. "')")
+
+  reset()
+  character(nil, 3.1, 3.9, { player = { name = "alice" } })
+  task = { steps = { { item = "stone-furnace", position = { x = 3, y = 4 } } },
+    _index = 1, _placed = 0, _failures = {}, _auto_crafted = 0, _waiting_for_crafts = false }
+  r = build_plan.tick(task)
+  check(r and r.status == "failed" and r.detail:find("player alice", 1, true) ~= nil and task._placed == 0,
+    "build_plan: a player's character fails the step, naming the player ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 2. walk_to from inside a collision box: step out first, then path normally
+local walk = require("scripts.actions.walk")
+local UNIT = { [0] = { 0, -1 }, [2] = { 0.7071, -0.7071 }, [4] = { 1, 0 }, [6] = { 0.7071, 0.7071 },
+  [8] = { 0, 1 }, [10] = { -0.7071, 0.7071 }, [12] = { -1, 0 }, [14] = { -0.7071, -0.7071 } }
+local requests = {}
+surface.request_path = function(spec)
+  requests[#requests + 1] = spec
+  return #requests + 1000
+end
+local function step_char(c, frozen)
+  local ws = c.walking_state
+  if frozen or not ws.walking then return end
+  local u = UNIT[ws.direction]
+  c.position = { x = c.position.x + u[1] * 0.15, y = c.position.y + u[2] * 0.15 }
+end
+
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 3.2, 4.1)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  local r
+  for _ = 1, 600 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c)
+    if #requests > 0 then break end
+  end
+  check(#requests == 1, "trapped walker: a path is requested")
+  local start = requests[1] and requests[1].start
+  check(start and char_fits(start),
+    string.format("trapped walker: the path starts outside the furnace (%.2f, %.2f)", start and start.x or 0, start and start.y or 0))
+  walk.on_path_finished({ id = 1001, path = { { position = { x = start.x, y = start.y } }, { position = { x = 20.5, y = 4.5 } } } })
+  for _ = 1, 60 * 60 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c)
+    if r then break end
+  end
+  check(r and r.status == "done", "trapped walker: walk_to from inside a collision box arrives ('" .. tostring(r and r.detail) .. "')")
+  check(r and r.detail:find("stone-furnace", 1, true) ~= nil, "trapped walker: the result names the furnace it was stuck in")
+end
+
+-- 2b. if walking out doesn't work (the engine holds it), the walker still gets out within a bound
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 3.2, 4.1)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  for _ = 1, 10 * 60 do
+    game.tick = game.tick + 1
+    walk.tick(task)
+    step_char(c, true) -- can't move at all
+    if #requests > 0 then break end
+  end
+  check(#requests == 1 and char_fits(requests[1].start),
+    "stuck walker that can't walk out: moved out within the bound, then paths from outside")
+end
+
+-- 2d. flush against a building (contact, no overlap): the pathfinder finds no path from there
+-- either, so the walker steps clear first
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 3.7 + 0.2, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  for _ = 1, 600 do
+    game.tick = game.tick + 1
+    walk.tick(task)
+    step_char(c)
+    if #requests > 0 then break end
+  end
+  local st = requests[1] and requests[1].start
+  check(st and st.x - 3.7 > 0.3, string.format("flush walker: the path starts clear of the furnace's edge (x %.2f)",
+    st and st.x or 0))
+  check(#teleports == 0, "flush walker: it walked clear (no move needed)")
+end
+
+-- 2c. a free start position walks as before (no extra step)
+do
+  reset()
+  requests = {}
+  local c = character("Builder", 30.5, 30.5)
+  builder = c
+  local task = { target = { x = 40.5, y = 30.5 } }
+  walk.start(task)
+  game.tick = game.tick + 1
+  walk.tick(task)
+  check(#requests == 1 and requests[1].start.x == 30.5 and #teleports == 0,
+    "a free start position requests its path at once, from where it stands")
+end
+
+print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
+os.exit(failures == 0 and 0 or 1)
