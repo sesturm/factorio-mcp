@@ -20,6 +20,9 @@ local SCAN_INTERVAL_TICKS = 120
 local ENEMY_TYPES = { "unit", "unit-spawner", "turret" }
 local TURRET_LOW_AMMO = 5
 local TURRET_TOP_UP = 10
+-- A service target the character couldn't reach (or fill/repair) is left
+-- alone this long, so it doesn't starve the work behind it (#84).
+local SERVICE_RETRY_TICKS = 1800
 
 local function dist_sq(a, b)
   local dx, dy = a.x - b.x, a.y - b.y
@@ -58,14 +61,116 @@ local function stop_shooting(c)
 end
 
 -- First ammo item carried in the MAIN inventory (turret refills come from
--- there, not from the character's own ammo slots).
-local function carried_ammo_item(c)
-  for _, item in ipairs(c.get_main_inventory().get_contents()) do
+-- there, not from the character's own ammo slots) that turret t takes right
+-- now. Returns the name, or nil and true when t couldn't be asked about some
+-- carried ammo, or nil, true, "inventory" when the inventory itself can't be
+-- read (unknown: never filled blindly, never reported as "none carried").
+local function ammo_for(c, t)
+  local unknown = false
+  local ok, contents = pcall(function() return c.get_main_inventory().get_contents() end)
+  if not ok or type(contents) ~= "table" then return nil, true, "inventory" end
+  for _, item in ipairs(contents) do
     local is_ammo = false
     pcall(function() is_ammo = prototypes.item[item.name].type == "ammo" end)
-    if is_ammo then return item.name end
+    if is_ammo then
+      local ok, fits = pcall(function() return t.can_insert({ name = item.name, count = 1 }) end)
+      if not ok then
+        unknown = true
+      elseif fits then
+        return item.name
+      end
+    end
   end
-  return nil
+  return nil, unknown
+end
+
+-- Repairs held because the packs couldn't be read: until the pack count
+-- changes or the retry time is up.
+local function repairs_held(def, c)
+  local hold = def.repair_hold
+  if not hold then return false end
+  if game.tick < hold.until_tick and repair.pack_count(c) == hold.packs then return true end
+  def.repair_hold = nil
+  return false
+end
+
+-- Unreachable targets as supply_warning events. The event ring is shared by
+-- every companion, so a duty pushes at most one such event per retry window
+-- (SERVICE_RETRY_TICKS). Each target that couldn't be reached waits in
+-- def.unreachable_pending; flush_unreachable runs right after a failure and
+-- every tick, and while the window is open pushes one event naming the first
+-- UNREACHABLE_EVENT_NAMES waiting targets (one target: its own text; more
+-- waiting: "(+N more)"), which stay waiting for the next window. Entries
+-- whose target is no longer valid (destroyed, mined) or was reached in the
+-- meantime are dropped. When the duty ends (M.stop: cancel, replace,
+-- failure) everything still waiting goes out at once in one event.
+local UNREACHABLE_EVENT_NAMES = 5
+
+local function unreachable_text(pending, names)
+  local parts = {}
+  for i = 1, math.min(#pending, names) do parts[#parts + 1] = pending[i].text end
+  local text = table.concat(parts, "; ")
+  if #pending > names then text = text .. string.format(" (+%d more)", #pending - names) end
+  return text
+end
+
+local function drop_invalid_unreachable(def)
+  local pending = def.unreachable_pending
+  if not pending then return end
+  for i = #pending, 1, -1 do
+    local ok = false
+    pcall(function() ok = pending[i].entity.valid == true end)
+    if not ok then table.remove(pending, i) end
+  end
+end
+
+local function flush_unreachable(def)
+  if not def.unreachable_pending or #def.unreachable_pending == 0 then return end
+  if game.tick < (def.unreachable_event_until or 0) then return end
+  drop_invalid_unreachable(def)
+  local pending = def.unreachable_pending
+  if #pending == 0 then return end
+  def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
+  local text = unreachable_text(pending, UNREACHABLE_EVENT_NAMES)
+  local rest = {}
+  for i = UNREACHABLE_EVENT_NAMES + 1, #pending do rest[#rest + 1] = pending[i] end
+  def.unreachable_pending = rest
+  pcall(events.push, "supply_warning", text)
+end
+
+local function where_of(e)
+  local name, where = "structure", ""
+  pcall(function() name = e.name end)
+  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
+  return name .. where
+end
+
+local function skip_key(e)
+  local key = nil
+  pcall(function() key = e.unit_number end)
+  if key then return key end
+  pcall(function() key = string.format("%s@%.1f,%.1f", e.name, e.position.x, e.position.y) end)
+  return key or "?"
+end
+
+-- Leave e out of the service scan for SERVICE_RETRY_TICKS, for one kind
+-- of service ("turret" refill or "repair") only: a turret whose refill took
+-- nothing is still repaired, one whose repair was refused still refilled.
+local function skip_for_now(def, kind, e)
+  def.skip = def.skip or {}
+  def.skip[kind .. ":" .. tostring(skip_key(e))] = game.tick + SERVICE_RETRY_TICKS
+end
+
+local function skipped(def, kind, e)
+  if not def.skip then return false end
+  local key = kind .. ":" .. tostring(skip_key(e))
+  local until_tick = def.skip[key]
+  if not until_tick then return false end
+  if game.tick >= until_tick then
+    def.skip[key] = nil
+    return false
+  end
+  return true
 end
 
 local function say_once(def, key, text)
@@ -78,11 +183,7 @@ end
 
 -- A structure the repair helper can't judge (unknown data): named once per duty.
 local function say_unjudgeable(def, e, why)
-  local where = ""
-  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
-  local name = "structure"
-  pcall(function() name = e.name end)
-  say_once(def, "warned_repair_unknown", string.format("I can't repair the %s%s: %s", name, where, why))
+  say_once(def, "warned_repair_unknown", string.format("I can't repair the %s: %s", where_of(e), why))
 end
 
 function M.start(task)
@@ -146,27 +247,55 @@ local function service(task, c, def)
   end
   local reached = approach.ensure(task, c, target.position, c.reach_distance)
   if type(reached) == "table" then
+    -- can't get there: leave it for a while, the scan moves on (#84)
+    local key = skip_key(target)
+    def.warned_unreachable = def.warned_unreachable or {}
+    if not def.warned_unreachable[key] then
+      def.warned_unreachable[key] = true
+      local why = tostring(reached.detail or "no path")
+      pcall(chat.say, { text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
+        where_of(target), why, math.floor(SERVICE_RETRY_TICKS / 60)) })
+      -- the event goes out with flush_unreachable (rate-limited, combined),
+      -- maybe later or after the duty ended: only what happened, no retry
+      -- promise
+      def.unreachable_pending = def.unreachable_pending or {}
+      table.insert(def.unreachable_pending, { key = key, entity = target,
+        text = string.format("I couldn't reach the %s (%s)", where_of(target), why) })
+      flush_unreachable(def)
+    end
+    -- unreachable is the target's state, not the service's: both kinds wait
+    skip_for_now(def, "turret", target)
+    skip_for_now(def, "repair", target)
     def.service = nil
     task._approach = nil
     return false
   end
   if reached ~= "ok" then return true end
+  if def.warned_unreachable then
+    local key = skip_key(target)
+    def.warned_unreachable[key] = nil
+    -- reached after all: nothing left to report about it
+    for i = #(def.unreachable_pending or {}), 1, -1 do
+      if def.unreachable_pending[i].key == key then table.remove(def.unreachable_pending, i) end
+    end
+  end
 
   if def.service_kind == "turret" then
-    local ammo_name = carried_ammo_item(c)
+    -- checked again right now: the ammo may be gone or not fit any more
+    local ammo_name = ammo_for(c, target)
+    local inserted = 0
     if ammo_name then
       local n = math.min(c.get_main_inventory().get_item_count(ammo_name), TURRET_TOP_UP)
-      local inserted = 0
       pcall(function() inserted = target.insert({ name = ammo_name, count = n }) end)
       if inserted > 0 then
         c.remove_item({ name = ammo_name, count = inserted })
         def.refills = (def.refills or 0) + 1
         def.warned_turret_ammo = nil
+        def.warned_turret_unknown = nil
       end
-    else
-      say_once(def, "warned_turret_ammo",
-        "the turrets need ammo but I carry none — bring me magazines to hand out")
     end
+    -- nothing went in: the next scan decides again (no ammo -> not picked)
+    if inserted == 0 then skip_for_now(def, "turret", target) end
     def.service = nil
     return false
   end
@@ -181,14 +310,22 @@ local function service(task, c, def)
   end
   if not heal then
     if res == "unreadable" then
+      -- the packs' fault, not the target's: hold all repairs until the
+      -- packs change or the retry time is up (no wandering from target to
+      -- target healing nothing)
+      def.repair_hold = { until_tick = game.tick + SERVICE_RETRY_TICKS, packs = repair.pack_count(c) }
       say_once(def, "warned_repair_unreadable", "I can't read my repair packs' durability, so I can't repair")
-    elseif res == "cant" and unknown then
+    elseif res == "cant" then
+      skip_for_now(def, "repair", target) -- this target only
+    end
+    if res == "cant" and unknown then
       say_unjudgeable(def, target, why)
     end
     def.service = nil
     return false
   end
   def.warned_repair = nil
+  def.warned_repair_unreadable = nil
   local hp, max = repair.health_of(target)
   if not hp or repair.is_full(hp, max) then
     def.repairs = (def.repairs or 0) + 1
@@ -203,6 +340,7 @@ function M.tick(task)
     return { status = "failed", detail = "the companion character is gone" }
   end
   local def = task._def
+  flush_unreachable(def) -- unreachable targets held back by the event rate limit
 
   -- From a vehicle: guard from where it stands with its guns (no turret
   -- service or repairs from the driver's seat).
@@ -277,17 +415,31 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if t.valid then
+    if t.valid and not skipped(def, "turret", t) then
       local count = 0
       pcall(function()
         local inv = t.get_inventory(defines.inventory.turret_ammo)
         if inv then count = inv.get_item_count() end
       end)
       if count < TURRET_LOW_AMMO then
-        def.service = t
-        def.service_kind = "turret"
-        task._approach = nil
-        return nil
+        -- only picked when we carry ammo it takes; otherwise said once and
+        -- passed over, so repairs aren't starved (#84); checked every scan
+        local ammo_name, unknown, what = ammo_for(c, t)
+        if ammo_name then
+          def.service = t
+          def.service_kind = "turret"
+          task._approach = nil
+          return nil
+        elseif what == "inventory" then
+          say_once(def, "warned_inventory_unknown", string.format(
+            "I can't read my inventory, so I don't fill the %s", where_of(t)))
+        elseif unknown then
+          say_once(def, "warned_turret_unknown", string.format(
+            "I can't tell whether the %s takes the ammo I carry, so I don't fill it", where_of(t)))
+        else
+          say_once(def, "warned_turret_ammo", string.format(
+            "the %s needs ammo but I carry none it takes — bring me magazines to hand out", where_of(t)))
+        end
       end
     end
   end
@@ -298,8 +450,14 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if e.valid then
+    if e.valid and not skipped(def, "repair", e) then
       local damaged, why = repair.is_damaged(e, c.force)
+      if damaged and repair.pack_count(c) == 0 then
+        -- nothing to repair with: said once, no walking to it
+        say_once(def, "warned_repair", "structures are damaged but I have no repair packs left")
+        break
+      end
+      if damaged and repairs_held(def, c) then break end -- packs unreadable, said once
       if damaged then
         def.service = e
         def.service_kind = "repair"
@@ -312,6 +470,19 @@ function M.tick(task)
   end
 
   return nil -- persistent: only cancel/replace ends this duty
+end
+
+-- The duty ends (cancel, replace or failure; tasks.finish calls this):
+-- unreachable targets still waiting for their event are reported now, all
+-- in one event, without the rate limit.
+function M.stop(task)
+  local def = task and task._def
+  if not def then return end
+  drop_invalid_unreachable(def)
+  local pending = def.unreachable_pending
+  if not pending or #pending == 0 then return end
+  def.unreachable_pending = {}
+  pcall(events.push, "supply_warning", unreachable_text(pending, #pending))
 end
 
 return M

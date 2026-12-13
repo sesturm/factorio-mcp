@@ -15,3 +15,9 @@ def test_fight_description_qualifies_friendly_fire_guard_by_mod_version():
 def test_defend_area_description_says_it_holds_fire():
     desc = reg(FakeRcon()).descriptions["defend_area"]
     assert "mod 0.3.8+" in desc and "holds fire and says so once" in desc
+
+
+def test_defend_area_description_says_unsuppliable_service_is_passed_over():
+    """#84: a turret without fitting ammo (or a target out of reach) no longer blocks the repairs."""
+    desc = reg(FakeRcon()).descriptions["defend_area"]
+    assert "mod 0.5.0+" in desc and "ammo it takes" in desc and "passed over" in desc

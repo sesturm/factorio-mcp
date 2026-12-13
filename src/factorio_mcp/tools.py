@@ -2186,7 +2186,10 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Persistent job: guard an area — shoot enemies that come near, refill ammo turrets and repair structures "
           "from your inventory — until cancelled. In a car or tank: the parked vehicle shoots enemies within its "
           "guns' range and does not drive (no turret service or repairs from the seat); mod 0.3.8+: never where a shot "
-          "would hit our own entities — it holds fire and says so once. Replaces your current jobs.")
+          "would hit our own entities — it holds fire and says so once. On foot, mod 0.5.0+: a turret is only "
+          "visited when you carry ammo it takes and damage only with repair packs; otherwise you are told once and "
+          "it is passed over until that changes, and a target you can't reach is passed over for 30 s, so the "
+          "rest of the duty goes on. Replaces your current jobs.")
     async def defend_area(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=8, le=32)] = 16,
                           vehicle_weapon: VehicleWeapon = "auto") -> str:
         return await run_job({"type": "defend_area", "center": xy(x, y), "radius": radius,
