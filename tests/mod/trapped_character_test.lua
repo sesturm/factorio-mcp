@@ -132,8 +132,10 @@ function surface.create_entity(spec)
   return e
 end
 
+local next_unit = 0
 local function character(name, x, y, opts)
-  local e = { name = "character", type = "character", valid = true, position = { x = x, y = y },
+  next_unit = next_unit + 1
+  local e = { name = "character", type = "character", valid = true, position = { x = x, y = y }, unit_number = next_unit,
     walking_state = { walking = false }, surface = surface, force = "player" }
   e.prototype = prototypes.entity.character
   e.teleport = function(pos)
@@ -231,7 +233,7 @@ end
 -- 1c2. an agent only touching the footprint's edge counts too (the game refuses on contact)
 do
   reset()
-  agents.Bob = character("Bob", 3.7 + 0.2, 4)
+  agents.Bob = character("Bob", 3.9 + 0.2, 4) -- contact only: the test furnace's east edge is at 3.9
   local r = place("stone-furnace", { x = 3, y = 4 })
   check(r.status == "failed" and r.detail:find("agent Bob", 1, true) ~= nil,
     "an agent flush against the footprint is named too ('" .. tostring(r.detail) .. "')")
@@ -328,7 +330,8 @@ do
   check(r and r.detail:find("stone-furnace", 1, true) ~= nil, "trapped walker: the result names the furnace it was stuck in")
 end
 
--- 2b. if walking out doesn't work (the engine holds it), the walker still gets out within a bound
+-- 2b. held inside (the engine doesn't let it walk out of an overlap): never teleported; the request
+-- goes out from where it stands, and a walk that then fails names the furnace
 do
   reset()
   requests = {}
@@ -337,14 +340,23 @@ do
   builder = c
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
+  local r
   for _ = 1, 10 * 60 do
     game.tick = game.tick + 1
-    walk.tick(task)
+    r = walk.tick(task)
     step_char(c, true) -- can't move at all
-    if #requests > 0 then break end
+    if r or #requests > 0 then break end
   end
-  check(#requests == 1 and char_fits(requests[1].start),
-    "stuck walker that can't walk out: moved out within the bound, then paths from outside")
+  check(r == nil and #requests == 1 and requests[1].start.x == 3.2 and #teleports == 0,
+    "held inside: no teleport; the path is asked for from where it stands")
+  walk.on_path_finished({ id = 1001, path = nil })
+  for _ = 1, 600 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    if r or #requests > 1 then break end
+  end
+  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #teleports == 0,
+    "held inside: the failed walk names the furnace ('" .. tostring(r and r.detail) .. "')")
 end
 
 -- 2d. flush against a building (contact, no overlap): the pathfinder finds no path from there
@@ -353,7 +365,7 @@ do
   reset()
   requests = {}
   surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
-  local c = character("Builder", 3.7 + 0.2, 4)
+  local c = character("Builder", 3.9 + 0.2, 4) -- contact only: the test furnace's east edge is at 3.9
   builder = c
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
@@ -364,8 +376,8 @@ do
     if #requests > 0 then break end
   end
   local st = requests[1] and requests[1].start
-  check(st and st.x - 3.7 > 0.3, string.format("flush walker: the path starts clear of the furnace's edge (x %.2f)",
-    st and st.x or 0))
+  check(st and (st.x - 0.2) - 3.9 > 0.2, string.format(
+    "flush walker: the path starts with a real gap beyond the furnace's edge (x %.2f)", st and st.x or 0))
   check(#teleports == 0, "flush walker: it walked clear (no move needed)")
 end
 
@@ -465,41 +477,6 @@ do
   check(r and r.status == "failed" and r.detail:find("no path", 1, true) ~= nil
     and r.detail:find("stone-furnace", 1, true) ~= nil,
     "the walk fails where it failed before (no path), naming the failed escape ('" .. tostring(r and r.detail) .. "')")
-end
-
--- 3d. inside, held, and the spot got built on meanwhile: no teleport into it
-do
-  reset()
-  requests = {}
-  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
-  local c = character("Builder", 3.2, 4.1)
-  builder = c
-  local task = { target = { x = 20.5, y = 4.5 } }
-  walk.start(task)
-  run_walk(task, c, 1, true, function(i)
-    if i == 5 and task._walk.escape then
-      surface.create_entity({ name = "stone-wall", position = { x = task._walk.escape.spot.x, y = task._walk.escape.spot.y } })
-    end
-  end)
-  check(#teleports == 0 and #requests == 1 and requests[1].start.x == 3.2,
-    "inside and held, spot built on meanwhile: no teleport; the request goes out from where it stands")
-end
-
--- 3e. inside, held, and a wall between the character and the spot: no teleport through it
-do
-  reset()
-  requests = {}
-  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
-  surface.create_entity({ name = "stone-wall", position = { x = 4.6, y = 4 } })
-  local c = character("Builder", 3.2, 4.1)
-  builder = c
-  local real = surface.find_non_colliding_position
-  surface.find_non_colliding_position = function() return { x = 5.6, y = 4 } end -- beyond the wall
-  local task = { target = { x = 20.5, y = 4.5 } }
-  walk.start(task)
-  run_walk(task, c, 1, true)
-  surface.find_non_colliding_position = real
-  check(#teleports == 0 and #requests == 1, "inside and held, a wall between it and the spot: no teleport through the wall")
 end
 
 -- 3f. the only "free" spot anywhere is the flush position itself: no claim of having stepped clear
@@ -604,6 +581,56 @@ do
   game.tick = game.tick + 1
   walk.tick(task)
   check(#requests == 1 and requests[1].start.x == 4.1, "after 3 escapes in one walk no further escape is started")
+end
+
+-- 3k. a spot whose surroundings can't be read is not taken as an escape target
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local real = surface.find_entities_filtered
+  surface.find_entities_filtered = function(f)
+    if f.area then
+      local cx, cy = (f.area[1][1] + f.area[2][1]) / 2, (f.area[1][2] + f.area[2][2]) / 2
+      if (cx - 4.6) ^ 2 + (cy - 4) ^ 2 < 0.3 ^ 2 then error("unreadable here") end
+    end
+    return real(f)
+  end
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  game.tick = game.tick + 1
+  walk.tick(task)
+  local e = task._walk.escape
+  surface.find_entities_filtered = real
+  check(e and (e.spot.x - 4.6) ^ 2 + (e.spot.y - 4) ^ 2 >= 0.3 ^ 2, string.format(
+    "an unreadable spot is turned down; another one is chosen (%.2f, %.2f)", e and e.spot.x or 0, e and e.spot.y or 0))
+end
+
+-- 3l. a new body (death and respawn) mid-escape: the old body's spot is dropped, the new body starts fresh
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 40.5, y = 30.5 } }
+  walk.start(task)
+  game.tick = game.tick + 1
+  walk.tick(task)
+  check(task._walk.escape ~= nil, "the first body starts an escape")
+  local fresh = character("Builder", 30.5, 30.5) -- respawned elsewhere, free
+  builder = fresh
+  local before = 0
+  for _ = 1, 600 do
+    game.tick = game.tick + 1
+    walk.tick(task)
+    step_char(fresh)
+    if #requests > before then break end
+  end
+  check(#requests == 1 and requests[1].start.x == 30.5 and requests[1].start.y == 30.5,
+    "the new body asks for its path from where it stands, not steered to the old spot")
 end
 
 -- 2c. a free start position walks as before (no extra step)

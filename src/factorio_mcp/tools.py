@@ -1538,7 +1538,8 @@ def register(app: MCPServer, game: Game) -> None:
         return await run_job(task, wait_s, replace)
 
     @tool("Place a building from your inventory (walks within build range, steps out of the footprint; normal "
-          "placement rules; refused while another character stands in the footprint, naming who it is). "
+          "placement rules; a building that collides with characters is refused while another character stands in "
+          "its footprint, naming who it is — belts, rails and the like are placed under a character as usual). "
           "Inserters: their direction is the side they pick up from (facing north = picks from the "
           "north tile, drops south); or pass drop_to / pickup_from and the direction is worked out.")
     async def place_entity(item: str, x: Coord, y: Coord, direction: Direction | None = None,
@@ -1895,7 +1896,8 @@ def register(app: MCPServer, game: Game) -> None:
         return "\n".join(lines)
 
     @tool("Build many entities as ONE job: steps are placed in order (walking within build range, items from your "
-          "inventory, normal placement rules; a step fails while another character stands in its footprint), each "
+          "inventory, normal placement rules; a step with a building that collides with characters fails while another "
+          "character stands in its footprint — belts, rails and the like are placed as usual), each "
           "optionally setting a recipe and inserting items. Failed steps are "
           "reported and skipped unless stop_on_error. auto_craft hand-crafts missing placeable items first. "
           "Inserter steps can give drop_to / pickup_from instead of a direction — preferred, because an inserter's "

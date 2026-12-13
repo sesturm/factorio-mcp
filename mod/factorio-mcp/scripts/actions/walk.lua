@@ -226,9 +226,12 @@ local function box_meets(bb, pos, half)
     and bb.left_top.y < pos.y + half and bb.right_bottom.y > pos.y - half
 end
 
+-- Returns the entity, nil when nothing is there, or UNKNOWN when the scan
+-- itself can't run (then the spot is neither free nor known to be blocked).
+local UNKNOWN = "unknown"
 local function solid_at(c, pos, ignore)
   local found
-  pcall(function()
+  local ok = pcall(function()
     local mine = prototypes.entity["character"].collision_mask.layers
     local r = CHAR_HALF + 0.05
     local list = c.surface.find_entities_filtered({ area = { { pos.x - r, pos.y - r }, { pos.x + r, pos.y + r } } })
@@ -247,7 +250,14 @@ local function solid_at(c, pos, ignore)
       end
     end
   end)
+  if not ok then return UNKNOWN end
   return found
+end
+
+-- the entity a character at pos stands in or against (nil when none or unknown)
+local function blocker_at(c, pos)
+  local e = solid_at(c, pos)
+  return type(e) == "table" and e or nil
 end
 
 local ESCAPE_SEARCH_TILES = 8
@@ -256,7 +266,7 @@ local ESCAPE_SEARCH_TILES = 8
 -- character's own flush position "fits", but is no way out). Beside the
 -- trapping entity's box first, else the nearest such spot around.
 local function escape_spot(c, e)
-  local function clear(p) return solid_at(c, p) == nil end
+  local function clear(p) return solid_at(c, p) == nil end -- UNKNOWN is not clear
   local spot
   pcall(function()
     local bb = e.bounding_box
@@ -282,43 +292,12 @@ local function escape_spot(c, e)
   return spot
 end
 
--- The push-out: a character held inside a building (the engine doesn't let
--- it walk out of an overlap) is moved to the free spot beside it, as the game
--- pushes a character out of a building built on it. Switched off, a held
--- character fails with the building named instead. Only when the character
--- really overlaps the building (not merely flush against it), the spot is
--- still free and clear right now, it is close, and nothing solid but that
--- building lies between the character and the spot.
-local ALLOW_PUSH_OUT = true
-local PUSH_OUT_MAX_TILES = 4
-local function push_out(c, s)
-  if not ALLOW_PUSH_OUT then return false end
-  local blocker, spot, p = s.blocker, s.spot, c.position
-  if not (blocker and blocker.valid) then return false end
-  local bb
-  pcall(function() bb = blocker.bounding_box end)
-  if not bb or not box_meets(bb, p, 0.2 - 0.01) then return false end
-  if dist_sq(p, spot) > PUSH_OUT_MAX_TILES ^ 2 or solid_at(c, spot) then return false end
-  local fits = false
-  pcall(function() fits = c.surface.can_place_entity({ name = "character", position = spot }) end)
-  if not fits then return false end
-  local d = math.sqrt(dist_sq(p, spot))
-  local n = math.max(1, math.ceil(d / 0.2))
-  for i = 1, n do
-    local t = i / n
-    if solid_at(c, { x = p.x + (spot.x - p.x) * t, y = p.y + (spot.y - p.y) * t }, blocker) then return false end
-  end
-  local ok = false
-  pcall(function() ok = c.teleport(spot) end)
-  return ok == true
-end
-
 local ESCAPE_ARRIVE_SQ = 0.25 * 0.25
 local give_up
 local MAX_ESCAPES = 3 -- per walk; after that the pathfinder's answer stands
 
 escape_needed = function(state, c)
-  return (state.escapes or 0) < MAX_ESCAPES and solid_at(c, c.position) ~= nil
+  return (state.escapes or 0) < MAX_ESCAPES and blocker_at(c, c.position) ~= nil
 end
 
 -- An escape that didn't work: the request goes out from where the character
@@ -334,15 +313,23 @@ give_up = function(state, c, why)
   return nil
 end
 
+local function body_id(c)
+  local id
+  pcall(function() id = c.unit_number end)
+  return id
+end
+
 -- Before a path request: a character in or against a building walks
--- straight to the nearest spot beside it with a gap. Held there (the engine
--- doesn't let a character walk out of an overlap), the push-out may move it
--- when the short walk's time is up; otherwise the job fails, naming the
--- building. Returns nil to go on with the path request, "walking" while
--- stepping clear, or a failure table.
+-- straight to the nearest spot beside it with a gap. Walking only: held
+-- (the engine doesn't let a character walk out of an overlap) or without a
+-- spot, it gives up the escape and the request goes out from where it
+-- stands. Returns nil to go on with the path request, or "walking" while
+-- stepping clear.
 local function escape(state, c)
+  -- a new body (death and respawn) never follows the old body's escape
+  if state.escape and state.escape.body ~= body_id(c) then state.escape = nil end
   if not state.escape then
-    local e = solid_at(c, c.position)
+    local e = blocker_at(c, c.position)
     if not e then
       state.phase = "request"
       return nil
@@ -354,7 +341,7 @@ local function escape(state, c)
       return give_up(state, c, string.format("I was stuck against %s and found no free spot near it to step to", what))
     end
     local d = math.sqrt(dist_sq(c.position, spot))
-    state.escape = { spot = { x = spot.x, y = spot.y }, what = what, blocker = e,
+    state.escape = { spot = { x = spot.x, y = spot.y }, what = what, blocker = e, body = body_id(c),
       until_tick = game.tick + math.ceil(2 * d / SPEED_TILES_PER_TICK) + 60 }
   end
   local s = state.escape
@@ -368,11 +355,8 @@ local function escape(state, c)
   elseif game.tick < s.until_tick then
     c.walking_state = { walking = true, direction = direction_toward(c.position, s.spot) }
     return "walking"
-  elseif push_out(c, s) then
-    state.escaped = string.format("first moved clear of %s I was stuck in (walking out didn't work)", s.what)
   else
-    state.escape = nil
-    return give_up(state, c, string.format("I was stuck against %s and couldn't step clear of it to (%.1f, %.1f)",
+    return give_up(state, c, string.format("I was stuck against %s and couldn't walk clear of it to (%.1f, %.1f)",
       s.what, s.spot.x, s.spot.y))
   end
   state.escape = nil
