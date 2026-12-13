@@ -41,6 +41,9 @@ _G.prototypes = {
       collision_box = { left_top = { x = -0.49, y = -0.49 }, right_bottom = { x = 0.49, y = 0.49 } } },
     car = { name = "car", type = "car", collision_mask = CHAR_MASK,
       collision_box = { left_top = { x = -0.7, y = -1 }, right_bottom = { x = 0.7, y = 1 } } },
+    tree = { name = "tree", type = "tree", collision_mask = BUILDING_MASK,
+      mineable_properties = { minable = true, mining_time = 1 },
+      collision_box = { left_top = { x = -0.2, y = -0.2 }, right_bottom = { x = 0.2, y = 0.2 } } },
     ["small-biter"] = { name = "small-biter", type = "unit", collision_mask = CHAR_MASK,
       collision_box = { left_top = { x = -0.2, y = -0.2 }, right_bottom = { x = 0.2, y = 0.2 } } },
     ["transport-belt"] = { name = "transport-belt", type = "transport-belt", collision_mask = BELT_MASK,
@@ -160,7 +163,17 @@ package.loaded["scripts.companion"] = {
     return nil
   end,
 }
-package.loaded["scripts.vision"] = { check_walk_goal = function() end, require_known = function() end }
+-- perception like the game's rule: an entity flagged _hidden (an uncharted chunk, out of sight)
+-- is not perceivable for the acting force
+package.loaded["scripts.vision"] = {
+  check_walk_goal = function() end,
+  require_known = function() end,
+  filter_perceivable = function(list)
+    local out = {}
+    for _, e in ipairs(list) do if not e._hidden then out[#out + 1] = e end end
+    return out
+  end,
+}
 package.loaded["scripts.items"] = {
   parse = function(s) return s, "normal" end,
   count = function() return 5 end,
@@ -566,6 +579,8 @@ do
   end
   check(held and r == nil and #requests == 1,
     "flush with a neighbour at the spot: no failure, the walk asks for its path ('" .. tostring(r and r.detail) .. "')")
+  check((task._walk.escapes or 0) >= 2,
+    "…and the new neighbour got its own escape check before that first request")
 end
 
 -- 3g. escapes are bounded per walk: after 3 the request goes out from where it stands
@@ -689,6 +704,137 @@ do
   local r = build.place.tick(task)
   check(r.status == "done" and r.detail:find("replaced the old one", 1, true) ~= nil,
     "a same-item refresh beside a standing agent goes ahead ('" .. tostring(r.detail) .. "')")
+end
+
+-- 5a. a character the force can't perceive: the refusal stands, but names nobody and no position
+do
+  reset()
+  agents.Bob = character("Bob", 3.3, 4.2, { _hidden = true })
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  local cp = spatial.can_place({ item = "stone-furnace", position = { x = 3, y = 4 } })
+  local why = placement.explain(builder, "stone-furnace", { x = 3, y = 4 }, 0)
+  check(r.status == "failed" and r.detail:find("something is standing", 1, true) ~= nil
+    and r.detail:find("Bob", 1, true) == nil and r.detail:find("3.3", 1, true) == nil,
+    "place: an unperceivable character refuses without name or position ('" .. tostring(r.detail) .. "')")
+  check(cp.can_place == false and tostring(cp.reason):find("Bob", 1, true) == nil
+    and tostring(cp.reason):find("3.3", 1, true) == nil, "can_place: the same ('" .. tostring(cp.reason) .. "')")
+  check(why:find("Bob", 1, true) == nil and why:find("3.3", 1, true) == nil, "explain: the same ('" .. why .. "')")
+end
+
+-- 5b. the walker doesn't name a blocker the force can't perceive
+do
+  reset()
+  requests = {}
+  local f = surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  f._hidden = true
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  game.tick = game.tick + 1
+  walk.tick(task)
+  local e = task._walk.escape
+  check(e and e.what:find("stone-furnace", 1, true) == nil and e.what:find("3.0", 1, true) == nil,
+    "an unperceivable blocker is described generically ('" .. tostring(e and e.what) .. "')")
+end
+
+-- 5c. the start check can't be read: retried a few ticks, then the walk goes on and says so
+do
+  reset()
+  requests = {}
+  local c = character("Builder", 30.5, 30.5)
+  builder = c
+  local real = surface.find_entities_filtered
+  surface.find_entities_filtered = function(f)
+    if f.area then
+      local cx, cy = (f.area[1][1] + f.area[2][1]) / 2, (f.area[1][2] + f.area[2][2]) / 2
+      if (cx - 30.5) ^ 2 + (cy - 30.5) ^ 2 < 0.01 then error("unreadable") end
+    end
+    return real(f)
+  end
+  local task = { target = { x = 40.5, y = 30.5 } }
+  walk.start(task)
+  local ticks = 0
+  for _ = 1, 60 do
+    game.tick = game.tick + 1
+    ticks = ticks + 1
+    walk.tick(task)
+    if #requests > 0 then break end
+  end
+  check(#requests == 1 and ticks > 1 and ticks <= 10, "unreadable start: retried for a few ticks, then the path is asked for")
+  walk.on_path_finished({ id = 1001, path = { { position = { x = 30.5, y = 30.5 } }, { position = { x = 40.5, y = 30.5 } } } })
+  local r
+  for _ = 1, 60 * 60 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c)
+    if r then break end
+  end
+  surface.find_entities_filtered = real
+  check(r and r.status == "done" and r.detail:find("couldn't be read", 1, true) ~= nil,
+    "…and the result says the start check couldn't be read ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 5d. fast_replace with the same item but a shifted footprint is no refresh: the old one is not
+-- taken down, and the normal checks (here: a character in the new footprint) apply
+do
+  reset()
+  local old = surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local mined = false
+  old.mine = function() mined = true return true end
+  agents.Bob = character("Bob", 4.9 + 0.2, 4)
+  local task = { item = "stone-furnace", position = { x = 4, y = 4 }, fast_replace = true }
+  build.place.start(task)
+  local r = build.place.tick(task)
+  check(not mined and r.status == "failed" and r.detail:find("agent Bob", 1, true) ~= nil,
+    "a shifted same-item fast_replace is no refresh: nothing mined, the character check applies ('" .. tostring(r.detail) .. "')")
+end
+
+-- 5e. a walk starting inside a building with the goal within tolerance steps clear first
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 3.2, 4.1)
+  builder = c
+  local task = { target = { x = 3.5, y = 4.1 }, arrive_within = 1 }
+  walk.start(task)
+  game.tick = game.tick + 1
+  local r = walk.tick(task)
+  check(r == nil and task._walk.escape ~= nil, "inside a building, goal within tolerance: an escape starts, no instant 'arrived'")
+
+  reset()
+  requests = {}
+  local c2 = character("Builder", 30.5, 30.5)
+  builder = c2
+  task = { target = { x = 30.8, y = 30.5 }, arrive_within = 1 }
+  walk.start(task)
+  game.tick = game.tick + 1
+  r = walk.tick(task)
+  check(r and r.status == "done", "a clear start within tolerance still arrives at once")
+end
+
+-- 5f. the character check runs before any tree is felled (no partial effect on a refusal)
+do
+  for _, which in ipairs({ "place", "build_plan" }) do
+    reset()
+    local tree = surface.create_entity({ name = "tree", position = { x = 2.6, y = 3.6 } })
+    tree.minable = true
+    agents.Bob = character("Bob", 3.3, 4.2)
+    local r, task
+    if which == "place" then
+      task = { item = "stone-furnace", position = { x = 3, y = 4 } }
+      build.place.start(task)
+      r = build.place.tick(task)
+    else
+      task = { steps = { { item = "stone-furnace", position = { x = 3, y = 4 } } },
+        _index = 1, _placed = 0, _failures = {}, _auto_crafted = 0, _waiting_for_crafts = false }
+      r = build_plan.tick(task)
+    end
+    check(r and r.status == "failed" and r.detail:find("agent Bob", 1, true) ~= nil
+      and not (task._clear and task._clear.target), which .. ": refused before felling the tree in the footprint ('"
+      .. tostring(r and r.detail) .. "')")
+  end
 end
 
 -- 2c. a free start position walks as before (no extra step)

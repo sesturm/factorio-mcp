@@ -3,6 +3,7 @@
 local rail_geometry = require("scripts.rail_geometry")
 local free_spot = require("scripts.free_spot")
 local companion = require("scripts.companion")
+local vision = require("scripts.vision")
 
 local M = {}
 
@@ -123,6 +124,14 @@ local function player_name(e)
   return name
 end
 
+-- May the acting character's force perceive e (the same rule as every scan:
+-- own and neutral entities on known ground, others only in sight)? A check
+-- that can't run counts as no.
+function M.perceivable(c, e)
+  local ok, list = pcall(vision.filter_perceivable, { e }, c.surface, c.force)
+  return ok and type(list) == "table" and list[1] ~= nil
+end
+
 -- Who a character is, for messages: another agent by name, a player by
 -- name, else "a character that isn't one of the agents".
 function M.describe_character(e)
@@ -149,6 +158,11 @@ function M.character_in_way(c, entity_name, pos, direction)
   local grown = { { area[1][1] - 0.3, area[1][2] - 0.3 }, { area[2][1] + 0.3, area[2][2] + 0.3 } }
   for _, e in ipairs(c.surface.find_entities_filtered({ area = grown, type = "character" })) do
     if e.valid and e ~= c and M.character_inside(e, area) then
+      if not M.perceivable(c, e) then
+        -- the refusal stands, but nothing the force can't perceive is named
+        return "something is standing in the footprint — the game doesn't build on a character; "
+          .. "wait for it to move, or build somewhere else"
+      end
       return string.format("%s is standing in the footprint at (%.1f, %.1f) — the game doesn't build on a "
         .. "character; ask them to step aside, or build somewhere else", M.describe_character(e),
         e.position.x, e.position.y)
@@ -278,10 +292,13 @@ function M.explain(c, entity_name, pos, direction)
     end
   end
   if blocker then
+    local too = me and "; your character is standing in the footprint too" or ""
+    if blocker.type == "character" and not M.perceivable(c, blocker) then
+      return "blocked by something standing in the footprint" .. too
+    end
     local what = blocker.name
     if blocker.type == "character" then what = M.describe_character(blocker) .. " (a character)" end
-    return string.format("blocked by %s at (%.1f, %.1f)", what, blocker.position.x, blocker.position.y)
-      .. (me and "; your character is standing in the footprint too" or "")
+    return string.format("blocked by %s at (%.1f, %.1f)", what, blocker.position.x, blocker.position.y) .. too
   end
   if proto.type == "offshore-pump" then
     -- Its footprint is meant to reach over water, so the generic water

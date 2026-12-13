@@ -401,6 +401,14 @@ function M.tick(task)
   if aside ~= "ok" then return nil end
 
   -- fell trees/rocks in the footprint first (vanilla hand-mining time each)
+  -- Another character in the footprint refuses before any tree is felled
+  -- (no partial work on a refusal); checked again right before placing.
+  local early = placement.character_in_way(c, entity_name, step.position, step.direction)
+  if early then
+    return advance(task, false, string.format("can't place %s at (%.1f, %.1f) — %s",
+      step.item, step.position.x, step.position.y, early))
+  end
+
   local clear = placement.clear_natural(task, c, entity_name, step.position, step.direction)
   if type(clear) == "table" then return advance(task, false, clear.detail) end
   if clear ~= "ok" then return nil end

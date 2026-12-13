@@ -37,6 +37,7 @@ local function make_char(x, y, wall_x)
       return next_id
     end,
     can_place_entity = function() return true end,
+    find_entities_filtered = function() return {} end, -- open ground: nothing to step clear of
   }
   function c.move()
     local ws = c.walking_state

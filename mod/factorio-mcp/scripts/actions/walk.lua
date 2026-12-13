@@ -165,6 +165,7 @@ local function fail(state, c, reason)
   if state.request_id then storage.path_requests[state.request_id] = nil end
   c.walking_state = { walking = false }
   if state.escape_failed then reason = reason .. " (before that: " .. state.escape_failed .. ")" end
+  if state.unread_note then reason = reason .. " (" .. state.unread_note .. ")" end
   return { failed = reason }
 end
 
@@ -298,8 +299,30 @@ local ESCAPE_ARRIVE_SQ = 0.25 * 0.25
 local give_up
 local MAX_ESCAPES = 3 -- per walk; after that the pathfinder's answer stands
 
+local MAX_UNREAD_TICKS = 3 -- an unreadable start check is tried this often, then the walk goes on
+
 escape_needed = function(state, c)
-  return (state.escapes or 0) < MAX_ESCAPES and blocker_at(c, c.position) ~= nil
+  if (state.escapes or 0) >= MAX_ESCAPES then return false end
+  local e = solid_at(c, c.position)
+  if e == UNKNOWN then return (state.unread or 0) < MAX_UNREAD_TICKS end
+  return e ~= nil
+end
+
+-- What to call a blocker in a detail: by name and position only when the
+-- force may perceive it (the same rule as every scan).
+local function describe(c, e)
+  local ok, list = pcall(vision.filter_perceivable, { e }, c.surface, c.force)
+  if ok and type(list) == "table" and list[1] ~= nil then
+    return string.format("the %s at (%.1f, %.1f)", tostring(e.name), e.position.x, e.position.y)
+  end
+  return "something solid"
+end
+
+-- Is the character really inside e's box (not merely against it)?
+local function inside(e, pos)
+  local bb
+  pcall(function() bb = e.bounding_box end)
+  return bb ~= nil and box_meets(bb, pos, 0.2 - 0.01)
 end
 
 -- An escape that didn't work: the request goes out from where the character
@@ -331,13 +354,22 @@ local function escape(state, c)
   -- a new body (death and respawn) never follows the old body's escape
   if state.escape and state.escape.body ~= body_id(c) then state.escape = nil end
   if not state.escape then
-    local e = blocker_at(c, c.position)
+    local e = solid_at(c, c.position)
+    if e == UNKNOWN then
+      state.unread = (state.unread or 0) + 1
+      if state.unread < MAX_UNREAD_TICKS then
+        c.walking_state = { walking = false }
+        return "walking" -- stand and look again next tick
+      end
+      state.unread_note = "the check whether I stood against something couldn't be read"
+      e = nil
+    end
     if not e then
       state.phase = "request"
       return nil
     end
     state.escapes = (state.escapes or 0) + 1
-    local what = string.format("the %s at (%.1f, %.1f)", tostring(e.name), e.position.x, e.position.y)
+    local what = describe(c, e)
     local spot = escape_spot(c, e)
     if not spot then
       return give_up(state, c, string.format("I was stuck against %s and found no free spot near it to step to", what))
@@ -372,8 +404,16 @@ function M.step(state, c, task_id)
   if game.tick % 3600 == 0 then prune_results() end
 
   if dist_sq(pos, state.target) <= state.arrive_within * state.arrive_within then
-    c.walking_state = { walking = false }
-    return "arrived"
+    -- a start inside a building steps clear first, even with the goal this close
+    if not state.inside_checked then
+      state.inside_checked = true
+      local e = blocker_at(c, pos)
+      if e and inside(e, pos) and (state.escapes or 0) < MAX_ESCAPES then state.phase = "escape" end
+    end
+    if state.phase ~= "escape" then
+      c.walking_state = { walking = false }
+      return "arrived"
+    end
   end
   if state.deadline and game.tick > state.deadline then
     local remaining = math.sqrt(dist_sq(pos, state.target))
@@ -395,6 +435,10 @@ function M.step(state, c, task_id)
     local r = escape(state, c)
     if r == "walking" then return nil end
     if r then return r end
+    if dist_sq(c.position, state.target) <= state.arrive_within * state.arrive_within then
+      c.walking_state = { walking = false }
+      return "arrived"
+    end
     request_path(state, c, task_id)
     if state.phase == "escape" then -- still against something: next tick
       c.walking_state = { walking = false }
@@ -594,7 +638,8 @@ function M.tick(task)
   end
   local r = M.step(task._walk, c, task.id)
   if r == "arrived" then
-    local note = task._walk.escaped and (" — " .. task._walk.escaped) or ""
+    local w = task._walk
+    local note = (w.escaped and (" — " .. w.escaped) or "") .. (w.unread_note and (" — note: " .. w.unread_note) or "")
     if task._walk.blocked_goal then
       return { status = "done", detail = string.format(
         "arrived at (%.1f, %.1f), next to the goal — (%.1f, %.1f) itself is blocked (a rock, building or water)%s",
