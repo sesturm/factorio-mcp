@@ -22,10 +22,11 @@ M.FALLBACK_HP_PER_PACK = 150
 
 -- Entities a repair never applies to (no health of their own, or not
 -- repairable by a player).
-local SKIP_TYPES = {
+M.SKIP_TYPES = {
   character = true, ["character-corpse"] = true, corpse = true, ["entity-ghost"] = true, ["tile-ghost"] = true,
   ["item-entity"] = true, resource = true, tree = true, ["item-request-proxy"] = true, ["deconstructible-tile-proxy"] = true,
 }
+local SKIP_TYPES = M.SKIP_TYPES
 
 local function positive(v)
   return type(v) == "number" and v > 0 and v or nil

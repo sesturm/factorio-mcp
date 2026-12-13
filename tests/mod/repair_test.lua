@@ -323,6 +323,40 @@ do -- health is a float32 in the game: a hair below max counts as full (live: 20
   check(b.health == 100, "repair: the chest got nothing after the pack ran out")
 end
 
+-- like the engine: reading anything but .valid from a destroyed entity errors
+local function destroy(e)
+  e.valid = false
+  local pos = e.position
+  e.position = nil
+  setmetatable(e, { __index = function(_, k)
+    if k == "position" then error("LuaEntity API call when LuaEntity was invalid.") end
+  end })
+  return pos
+end
+
+do -- the current target destroyed mid-repair: marked gone, the job goes on and reports
+  character(packs(5), 0, 0)
+  local a = entity({ name = "gun-turret", type = "ammo-turret", x = 2, y = 0, health = 40, max = 400 })
+  local b = entity({ name = "iron-chest", type = "container", x = -2, y = 0, health = 100, max = 200 })
+  local ok, r = pcall(run, { target = { x = 0, y = 0 }, radius = 5 }, 2000, function(i)
+    if i == 3 then destroy(a) end
+  end)
+  check(ok and r and r.status == "done" and b.health == 200,
+    "repair: current target destroyed -> no Lua error, the next one is repaired (" .. tostring(r and r.detail or r) .. ")")
+  check(ok and r and has(r.detail, "gun-turret@(2.0, 0.0) (it is gone)"), "repair: the destroyed target is reported as gone")
+end
+
+do -- radius 0: a proxy or ghost on the point doesn't hide the damaged building
+  character(packs(5), 0, 0)
+  entity({ name = "item-request-proxy", type = "item-request-proxy", x = 0.5, y = 0.5, health = 0, max = 0 })
+  entity({ name = "tile-ghost", type = "tile-ghost", x = 0.6, y = 0.5, health = 0, max = 0 })
+  entity({ name = "character-corpse", type = "character-corpse", x = 0.4, y = 0.5, health = 0, max = 0 })
+  local t = entity({ name = "gun-turret", type = "ammo-turret", x = 1, y = 1, health = 100, max = 400 })
+  local r = run({ target = { x = 0.5, y = 0.5 } })
+  check(r and r.status == "done" and t.health == 400,
+    "repair x,y: the damaged turret under a proxy/ghost/corpse is repaired (" .. tostring(r and r.detail) .. ")")
+end
+
 do -- an unreachable target is skipped and named; all unreachable -> failed
   character(packs(5), 0, 0)
   local a = entity({ name = "iron-chest", type = "container", x = 4, y = 0, health = 100, max = 200 })

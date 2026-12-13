@@ -55,7 +55,10 @@ local function scope_point(task, c, rp)
     position = rp.center, radius = M.POINT_RADIUS, force = c.force,
   }), c.surface, c.force)
   local e, note = approach.pick_on_rails(cands, rp.center, function(x)
-    return x ~= c and x.type ~= "character" and x.type ~= "entity-ghost" and x.type ~= "corpse"
+    -- never a proxy, ghost, corpse or character standing on the point
+    -- (repair.SKIP_TYPES); other own entities are picked and then checked
+    -- with can_repair, so a refusal names the real reason
+    return x ~= c and not repair.SKIP_TYPES[x.type]
   end)
   if note then task._pick_note = note end
   if not e then
@@ -222,6 +225,13 @@ function M.tick(task)
     if not en then return finish(rp, c, nil) end
   end
 
+  -- destroyed or mined since it was picked: settle it and take the next one
+  if not en.e.valid then
+    en.state, en.why = "gone", "it is gone"
+    rp.cur = nil
+    task._approach = nil
+    return nil
+  end
   local reached = approach.ensure(task, c, en.e.position, c.reach_distance)
   if type(reached) == "table" then
     en.state, en.why = "skipped", reached.detail or "couldn't get in range"
