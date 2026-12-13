@@ -59,14 +59,15 @@ local function packs(n, durability)
 end
 
 local world = {}
+local c -- the character (character() below); entities share its surface
 local function entity(o)
   local flags = o.flags or {}
   local e = {
     name = o.name, type = o.type or o.name, force = o.force or pf, valid = true,
     position = { x = o.x, y = o.y }, health = o.health, max_health = o.max,
-    unknown = o.unknown,
+    unknown = o.unknown, surface = o.surface or (c and c.surface),
     prototype = {
-      repair_speed_modifier = o.modifier or 1,
+      repair_speed_modifier = (not o.no_modifier) and (o.modifier or 1) or nil,
       has_flag = function(f) return flags[f] == true end,
     },
   }
@@ -75,7 +76,6 @@ local function entity(o)
   return e
 end
 
-local c
 local function character(main, x, y)
   world = {}
   c = { valid = true, name = "character", type = "character", force = pf, position = { x = x or 0, y = y or 0 },
@@ -83,6 +83,7 @@ local function character(main, x, y)
   c.get_main_inventory = function() return main end
   c.get_item_count = function(n) return main.count_of(n) end
   c.surface = {
+    index = 1, name = "nauvis",
     find_entities_filtered = function(f)
       local out = {}
       for _, e in ipairs(world) do
@@ -209,6 +210,8 @@ do
   check(h3 == nil and r3 == "unreadable" and chest3.health == 10, "heal_tick: unreadable pack durability heals nothing")
   check(rep.packs_text(450, 300) == "1.5 repair packs" and rep.packs_text(300, 300) == "1 repair pack",
     "packs_text: pack equivalents")
+  check(rep.packs_text(2, 300) == "less than 0.1 repair packs" and rep.packs_text(0, 300) == "0 repair packs",
+    "packs_text: a little durability used is not reported as 0 packs")
 end
 
 -- ------------------------------------------------- repair job: one target
@@ -411,6 +414,93 @@ do
   check(chest.health == 200, "defend_area: repairs through the shared helper")
   check(main.count_of("repair-pack") == 2 and math.abs(main[1].durability - 250) < 1e-6,
     "defend_area: 100 HP drained 50 durability from the pack (prototype numbers)")
+end
+
+-- -------------------------------------- review round (PR #85)
+do -- repair_speed_modifier 0 or unreadable refuses (fail safe), positive ones (walls 2) work
+  character(packs(5), 0, 0)
+  local zero = entity({ name = "odd-wall", type = "wall", x = 2, y = 0, health = 10, max = 350, modifier = 0 })
+  local blank = entity({ name = "odd-chest", type = "container", x = 3, y = 0, health = 10, max = 200, no_modifier = true })
+  local wall = entity({ name = "stone-wall", type = "wall", x = 4, y = 0, health = 10, max = 350, modifier = 2 })
+  local ok0, why0 = rep.can_repair(zero, pf)
+  check(not ok0 and has(why0, "repair speed"), "can_repair: repair_speed_modifier 0 refuses with a reason (" .. tostring(why0) .. ")")
+  local okn, whyn = rep.can_repair(blank, pf)
+  check(not okn and has(whyn, "repair speed"), "can_repair: unreadable repair_speed_modifier refuses with a reason")
+  check(rep.can_repair(wall, pf), "can_repair: a wall (modifier 2) is repairable")
+  local h0, r0 = rep.heal_tick(c, zero, pf)
+  local hn, rn = rep.heal_tick(c, blank, pf)
+  check(h0 == nil and r0 == "cant" and zero.health == 10 and hn == nil and rn == "cant" and blank.health == 10,
+    "heal_tick: modifier 0 or unreadable heals nothing")
+  check(rep.numbers(zero) == nil and rep.numbers(blank) == nil, "numbers: no numbers without a positive modifier")
+end
+
+do -- radius: an entity whose prototype can't be read is named with the reason, not silently left out
+  character(packs(5), 0, 0)
+  local blind = entity({ name = "odd", type = "container", x = 2, y = 0, health = 1, max = 10, no_proto = true })
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 })
+  check(r and r.status == "failed" and not has(r.detail, "nothing damaged")
+    and has(r.detail, "odd@(2.0, 0.0) (its prototype can't be read)"),
+    "repair radius: only an unreadable entity -> failed, named with the reason (" .. tostring(r and r.detail) .. ")")
+  local chest = entity({ name = "iron-chest", type = "container", x = -2, y = 0, health = 100, max = 200 })
+  local r2 = run({ target = { x = 0, y = 0 }, radius = 5 })
+  check(r2 and r2.status == "done" and chest.health == 200 and has(r2.detail, "PARTIAL")
+    and has(r2.detail, "odd@(2.0, 0.0) (its prototype can't be read)"),
+    "repair radius: the readable one repaired, the unreadable one named, PARTIAL (" .. tostring(r2 and r2.detail) .. ")")
+  character(inventory({}), 0, 0)
+  entity({ name = "odd", type = "container", x = 2, y = 0, health = 1, max = 10, no_proto = true })
+  entity({ name = "iron-chest", type = "container", x = -2, y = 0, health = 100, max = 200 })
+  local ok3, r3 = pcall(run, { target = { x = 0, y = 0 }, radius = 5 })
+  check(ok3 and r3 and r3.status == "failed" and has(r3.detail, "I carry no repair packs")
+    and has(r3.detail, "damaged: iron-chest@(-2.0, 0.0) 100/200; can't check: odd@(2.0, 0.0) (its prototype can't be read)"),
+    "repair radius: no packs -> names the unreadable one too, no Lua error ("
+    .. tostring(r3 and r3.detail or r3) .. ")")
+  -- entities without health (projectiles, beams: max_health 0) are known exclusions
+  character(packs(5), 0, 0)
+  entity({ name = "laser-beam", type = "beam", x = 1, y = 0, health = 0, max = 0 })
+  local r4 = run({ target = { x = 0, y = 0 }, radius = 5 })
+  check(r4 and r4.status == "done" and has(r4.detail, "nothing damaged"), "repair radius: an entity without health is no reason to fail")
+end
+
+do -- a target that moves to another surface (at the same coordinates) is not healed
+  character(packs(5), 0, 0)
+  local car = entity({ name = "car", type = "car", x = 2, y = 0, health = 100, max = 450 })
+  local other = { index = 2, name = "elsewhere" }
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 }, 400, function(i) if i == 3 then car.surface = other end end)
+  local hp_then = car.health
+  check(r and has(r.detail, "car@(2.0, 0.0) (it is on another surface)") and hp_then < 450,
+    "repair: target on another surface -> skipped with the reason (" .. tostring(r and r.detail) .. ")")
+  car.surface = other
+  local h, res = rep.heal_tick(c, car, pf)
+  check(h == nil and res == "cant" and car.health == hp_then, "heal_tick: never heals across surfaces")
+end
+
+do -- the heal that crosses the budget and fills the target settles it as repaired
+  character(packs(5), 0, 0)
+  local a = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 6, max = 10 })
+  -- damaged back to 6 for 15 ticks (30 HP healed = the budget), then left alone
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 }, 200, function(i) if i <= 15 then a.health = 6 end end)
+  check(r and r.status == "done" and a.health == 10 and not has(r.detail, "PARTIAL")
+    and not has(r.detail, "keeps taking damage") and has(r.detail, "repaired 1: iron-chest"),
+    "repair: last heal past the budget that makes it full -> repaired, not skipped (" .. tostring(r and r.detail) .. ")")
+end
+
+do -- healed, then destroyed: gone, PARTIAL (not "repaired ...→gone")
+  character(packs(5), 0, 0)
+  local a = entity({ name = "gun-turret", type = "ammo-turret", x = 2, y = 0, health = 100, max = 200 })
+  local b = entity({ name = "iron-chest", type = "container", x = -2, y = 0, health = 150, max = 200 })
+  local ok, r = pcall(run, { target = { x = 0, y = 0 }, radius = 5 }, 500, function(i) if i == 60 then destroy(a) end end)
+  check(ok and r and b.health == 200 and has(r.detail, "PARTIAL")
+    and not has(r.detail, "→gone") and has(r.detail, "gun-turret@(2.0, 0.0) (it is gone)"),
+    "repair: a repaired target destroyed later is reported gone, PARTIAL (" .. tostring(r and r.detail or r) .. ")")
+end
+
+do -- untouched target destroyed before packs run out: still reported as gone
+  character(packs(1, 50), 0, 0) -- 100 HP
+  local a = entity({ name = "stone-furnace", type = "furnace", x = 2, y = 0, health = 100, max = 1000 })
+  local b = entity({ name = "iron-chest", type = "container", x = -2, y = 0, health = 150, max = 200 })
+  local ok, r = pcall(run, { target = { x = 0, y = 0 }, radius = 5 }, 500, function(i) if i == 10 then destroy(b) end end)
+  check(ok and r and has(r.detail, "PARTIAL") and has(r.detail, "iron-chest@(-2.0, 0.0) (it is gone)"),
+    "repair: an untouched target destroyed meanwhile is named as gone (" .. tostring(r and r.detail or r) .. ")")
 end
 
 if failures > 0 then

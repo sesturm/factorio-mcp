@@ -12,7 +12,8 @@
 --
 -- When the pack's speed can't be read, the old fixed numbers apply
 -- (FALLBACK_HEAL_PER_TICK, FALLBACK_HP_PER_PACK), which restore less per
--- pack: never more HP than the pack is known to give.
+-- pack: never more HP than the pack is known to give. A target whose
+-- repair_speed_modifier is 0 or can't be read is not repaired at all.
 local M = {}
 
 M.PACK = "repair-pack"
@@ -63,37 +64,70 @@ function M.is_full(hp, max)
   return hp >= max - M.FULL_EPSILON
 end
 
+-- The target prototype's repair_speed_modifier: a positive number, or nil,
+-- the reason and true when the reason is unknown data. 0 (or less) repairs
+-- nothing; unreadable is unknown. Every entity with health in base and
+-- Space Age 2.1 has a positive one (1; walls 2).
+local function speed_modifier(e)
+  local m = nil
+  local ok = pcall(function() m = e.prototype.repair_speed_modifier end)
+  if not ok or type(m) ~= "number" then return nil, "its repair speed can't be read", true end
+  if m <= 0 then return nil, "its repair speed is 0" end
+  return m
+end
+
 -- Can a player of `force` repair e at all (ignoring its health)? Returns
--- true, or false and the reason. A prototype that can't be read refuses.
+-- true, or false, the reason and whether the reason is unknown data (an
+-- unreadable prototype, health or repair speed: the caller must report it,
+-- never treat it as "not damaged"). Known exclusions (skipped types, another
+-- force, not-repairable, no health at all, repair speed 0) have no third value.
 function M.can_repair(e, force)
   if not (e and e.valid) then return false, "it is gone" end
   if SKIP_TYPES[e.type] then return false, "a " .. tostring(e.type) .. " can't be repaired" end
   if force and e.force ~= force then return false, "it isn't ours" end
   local flagged = nil
   local ok = pcall(function() flagged = e.prototype.has_flag("not-repairable") end)
-  if not ok or flagged == nil then return false, "its prototype can't be read" end
+  if not ok or flagged == nil then return false, "its prototype can't be read", true end
   if flagged then return false, "it is not repairable" end
-  if not M.health_of(e) then return false, "its health can't be read" end
+  local okh, max = pcall(function() return e.max_health end)
+  -- max_health is 0 for entities without health (projectiles, beams...)
+  if okh and max == 0 then return false, "it has no health" end
+  if not M.health_of(e) then return false, "its health can't be read", true end
+  local m, why, unknown = speed_modifier(e)
+  if not m then return false, why, unknown end
   return true
 end
 
--- Damaged and repairable by `force`?
+-- Damaged and repairable by `force`? Second value: why not, when that is
+-- unknown data (see can_repair); nil for known exclusions and full health.
 function M.is_damaged(e, force)
-  if not M.can_repair(e, force) then return false end
+  local ok, why, unknown = M.can_repair(e, force)
+  if not ok then return false, unknown and why or nil end
   local hp, max = M.health_of(e)
   return not M.is_full(hp, max)
 end
 
+-- Is e on the character's surface? Unreadable counts as no.
+function M.same_surface(c, e)
+  local same = nil
+  pcall(function() same = e.surface.index == c.surface.index end)
+  return same == true
+end
+
+-- The repair pack's durability (for "packs used" reports).
+function M.pack_durability()
+  local durability = pack_proto_numbers()
+  return durability or M.FALLBACK_HP_PER_PACK
+end
+
 -- Repair numbers for target e: hp_per_durability, heal_per_tick,
 -- pack_durability (for "packs used" reports) and source ("prototype" or
--- "fallback").
+-- "fallback"); nil and the reason when e's repair speed modifier is 0 or
+-- can't be read (fail safe: no guessed speed).
 function M.numbers(e)
+  local modifier, why = speed_modifier(e)
+  if not modifier then return nil, why end
   local durability, speed = pack_proto_numbers()
-  local modifier = 1
-  pcall(function()
-    local m = positive(e.prototype.repair_speed_modifier)
-    if m then modifier = m end
-  end)
   local pack_durability = durability or M.FALLBACK_HP_PER_PACK
   if speed then
     local hpd = speed * modifier
@@ -140,6 +174,7 @@ end
 function M.heal_tick(c, e, force, numbers)
   local ok, why = M.can_repair(e, force)
   if not ok then return nil, "cant", why end
+  if not M.same_surface(c, e) then return nil, "cant", "it is on another surface" end
   local hp, max = M.health_of(e)
   if M.is_full(hp, max) then return nil, "full" end
   local st = M.pack_stack(c)
@@ -147,7 +182,9 @@ function M.heal_tick(c, e, force, numbers)
   local left = nil
   pcall(function() left = st.durability end)
   if type(left) ~= "number" or left <= 0 then return nil, "unreadable" end
-  local n = numbers or M.numbers(e)
+  local n, nwhy = numbers, nil
+  if not n then n, nwhy = M.numbers(e) end
+  if not n then return nil, "cant", nwhy end
   local heal = math.min(n.heal_per_tick, max - hp, left * n.hp_per_durability)
   local used = heal / n.hp_per_durability
   -- drain first: a pack that can't be drained heals nothing
@@ -159,6 +196,8 @@ end
 -- "1.5 repair packs" from durability used.
 function M.packs_text(used, pack_durability)
   local packs = used / (pack_durability or M.FALLBACK_HP_PER_PACK)
+  -- a little durability used is not "0 packs"
+  if packs > 0 and packs < 0.05 then return "less than 0.1 repair packs" end
   local s = string.format("%.1f", packs):gsub("%.0$", "")
   return s .. " repair pack" .. (s == "1" and "" or "s")
 end

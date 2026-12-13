@@ -190,13 +190,13 @@ local function make_tank(x, y)
     return (i == 1 and name == "cannon-shell") or (i == 2 and name == "piercing-rounds-magazine")
   end)
   local fuel = inventory(2)
-  local t = add { name = "tank", type = "car", force = pf, position = { x = x, y = y }, orientation = 0, speed = 0,
+  local t = add { name = "tank", type = "car", force = pf, surface = surface, position = { x = x, y = y }, orientation = 0, speed = 0,
     health = 2000, max_health = 2000,
     -- a real tank has a collision mask and box; the drive guard refuses one it can't read (#74)
     prototype = { indexed_guns = { gun("tank-cannon", 30), gun("tank-machine-gun", 20) },
       collision_mask = { layers = { object = true, player = true, train = true } },
       collision_box = { left_top = { x = -0.9, y = -1.3 }, right_bottom = { x = 0.9, y = 1.3 } },
-      has_flag = function() return false end },
+      has_flag = function() return false end, repair_speed_modifier = 1 },
     selected_gun_index = 2 }
   t.get_inventory = function(k) if k == defines.inventory.car_ammo then return ammo end end
   t.get_fuel_inventory = function() return fuel end
@@ -404,6 +404,61 @@ do
   check(c.vehicle == tank and has(r.detail, "back at the wheel"), "service_vehicle: back in the driver's seat")
   local e = err_of(function() service.start({ fuel = { coal = 5 } }) end)
   check(has(e, "I carry 0 coal"), "service_vehicle: missing items refused up front")
+end
+
+do -- repair-only service that runs out of packs with damage left fails (stops chained jobs)
+  main.remove({ name = "repair-pack", count = main.get_item_count("repair-pack") })
+  main.insert({ name = "repair-pack", count = 1 }) -- 600 HP
+  c.vehicle = nil
+  c.driving = false
+  tank.health = 1000
+  local task = { repair = true }
+  service.start(task)
+  local r
+  for _ = 1, 1000 do
+    r = service.tick(task)
+    if r then break end
+  end
+  check(r and r.status == "failed" and tank.health == 1600 and has(r.detail, "out of repair packs"),
+    "service_vehicle: repair-only, packs ran out with damage left -> failed (" .. tostring(r and r.detail) .. ")")
+  -- with fuel as well, the fuel was delivered: done, the report says NOT at full health
+  main.insert({ name = "repair-pack", count = 1 })
+  main.insert({ name = "coal", count = 5 })
+  tank._fuel.remove({ name = "coal", count = 50 })
+  tank.health = 1000
+  local task2 = { fuel = { coal = 5 }, repair = true }
+  service.start(task2)
+  local r2
+  for _ = 1, 1000 do
+    r2 = service.tick(task2)
+    if r2 then break end
+  end
+  check(r2 and r2.status == "done" and has(r2.detail, "NOT at full health") and has(r2.detail, "fuel 5 coal"),
+    "service_vehicle: fuel + repair, packs ran out -> done, says NOT at full health (" .. tostring(r2 and r2.detail) .. ")")
+  tank.health = 2000
+end
+
+do -- a vehicle moved to another surface is neither loaded nor repaired
+  main.insert({ name = "coal", count = 5 })
+  main.insert({ name = "repair-pack", count = 1 })
+  c.vehicle = nil
+  tank.health = 1000
+  tank.surface = { name = "elsewhere", index = 2 }
+  local fuel_before = tank._fuel.get_item_count("coal")
+  local task = { fuel = { coal = 5 }, repair = true, target = { x = tank.position.x, y = tank.position.y } }
+  service.start(task)
+  task._sv.car = tank -- picked before it moved
+  local r
+  for _ = 1, 100 do
+    r = service.tick(task)
+    if r then break end
+  end
+  check(r and r.status == "failed" and has(r.detail, "another surface") and tank.health == 1000
+    and tank._fuel.get_item_count("coal") == fuel_before,
+    "service_vehicle: vehicle on another surface -> failed, nothing moved or healed (" .. tostring(r and r.detail) .. ")")
+  tank.surface = surface
+  tank.health = 2000
+  main.remove({ name = "coal", count = 5 })
 end
 
 -- ------------------------------------------------------------------ armor grid

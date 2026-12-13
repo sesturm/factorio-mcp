@@ -1650,7 +1650,8 @@ def register(app: MCPServer, game: Game) -> None:
           "repair modifier 2: 1200 HP per pack, 240 HP/s); a started pack stays in your inventory with what it has "
           "left. Ends when everything in scope is at full health, the packs run out or the rest can't be reached: "
           "the report names each entity with HP before→after, the HP restored and packs used, and (marked PARTIAL) "
-          "what is still damaged and why (an entity healed for 3x its max health without staying repaired is "
+          "what is still damaged and why, what was skipped (unreachable, gone, moved to another surface, health or "
+          "repair speed unreadable) (an entity healed for 3x its max health without staying repaired is "
           f"given up; at most {REPAIR_MAX_TARGETS} entities per job, the rest are counted). On foot only. Nothing "
           "damaged = done; no repair packs at the start = failed; nothing repaired at all = failed. "
           f"Needs mod {fmt_version(TOOL_MIN_MOD['repair'])}; older mods don't offer it.")
@@ -2194,7 +2195,8 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Service a vehicle (car, tank, locomotive...): fuel and ammo from your inventory into it, and repair it "
           "with repair packs. Without x, y: the vehicle you sit in, else ours within 10 tiles. Walks within reach; "
           "fuel and ammo also go in from the driver's seat; repairing is done on foot — a driver gets out, repairs "
-          "to full (or until the packs run out) and gets back in.")
+          "to full (or until the packs run out) and gets back in. With repair only, a vehicle left below full health "
+          "(no packs, packs ran out) fails the job; with fuel or ammo it is done and says NOT at full health.")
     async def service_vehicle(
         x: float | None = None, y: float | None = None,
         fuel: Annotated[dict[str, int] | None, Field(description='e.g. {"coal": 50}')] = None,

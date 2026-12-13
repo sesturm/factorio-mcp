@@ -123,6 +123,10 @@ function M.tick(task)
   end
   local car = sv.car
   if not car.valid then return { status = "failed", detail = "the vehicle is gone" } end
+  -- moved to another surface since it was picked: its coordinates mean nothing here
+  if not repair.same_surface(c, car) then
+    return { status = "failed", detail = "the " .. tostring(car.name) .. " is on another surface now" }
+  end
 
   -- fuel and ammo: from the seat, or within reach
   if not sv.loaded_done and (task.fuel or task.ammo) then
@@ -153,16 +157,16 @@ function M.tick(task)
         sv.start_hp = sv.start_hp or hp
         -- shared mechanics (scripts/repair.lua): rechecks the vehicle now,
         -- drains the pack's durability; a started pack stays in the inventory
-        local heal, res = repair.heal_tick(c, car, c.force)
+        local heal, res, why = repair.heal_tick(c, car, c.force)
         if heal then
           sv.used = (sv.used or 0) + res
-          sv.pack_durability = sv.pack_durability or repair.numbers(car).pack_durability
+          sv.pack_durability = sv.pack_durability or repair.pack_durability()
           local now = health(car)
           if now and not repair.is_full(now, max) then return nil end
         elseif res == "unreadable" then
           sv.unreadable = true
         elseif res == "cant" then
-          sv.cant = true
+          sv.cant = why or "it can't be repaired"
         end
         -- no_packs: ran out mid-repair, reported below
         if res == "no_packs" then sv.ran_out = true end
@@ -176,21 +180,32 @@ function M.tick(task)
   local hp, max = health(car)
   local parts = {}
   if sv.loaded and sv.loaded ~= "" then parts[#parts + 1] = sv.loaded end
-  if sv.start_hp then
+  -- repair asked for but the vehicle isn't (known to be) at full health
+  local incomplete = false
+  if task.repair and not (hp and max) then
+    incomplete = true
+    parts[#parts + 1] = "NOT repaired: its health can't be read"
+  elseif sv.start_hp then
     parts[#parts + 1] = string.format("repaired %d HP with %s", math.floor(hp - sv.start_hp + 0.5),
       repair.packs_text(sv.used or 0, sv.pack_durability))
-    if hp and max and not repair.is_full(hp, max) then
+    if not repair.is_full(hp, max) then
+      incomplete = true
       parts[#parts + 1] = "NOT at full health: " .. (sv.unreadable and "the repair pack's durability can't be read"
-        or sv.cant and "it can't be repaired" or sv.ran_out and "out of repair packs" or "repair stopped")
+        or sv.cant or sv.ran_out and "out of repair packs" or "repair stopped")
     end
   elseif task.repair and not sv.no_packs then
     parts[#parts + 1] = "no repair needed"
   end
-  if sv.no_packs then parts[#parts + 1] = "NOT repaired: I carry no repair packs" end
+  if sv.no_packs then
+    incomplete = true
+    parts[#parts + 1] = "NOT repaired: I carry no repair packs"
+  end
   local detail = string.format("%s at (%.1f, %.1f): %s; health %d/%d%s", car.name, car.position.x, car.position.y,
     table.concat(parts, "; "), math.floor((hp or 0) + 0.5), math.floor((max or 0) + 0.5),
     (sv.left_seat and sv.was_driver) and (c.vehicle == car and "; back at the wheel" or "; could not get back in") or "")
-  return { status = sv.no_packs and task.repair and not task.fuel and not task.ammo and "failed" or "done", detail = detail }
+  -- repair only: an incomplete repair fails (stops chained jobs); with fuel or
+  -- ammo delivered the job is done and the report says what is missing
+  return { status = incomplete and not task.fuel and not task.ammo and "failed" or "done", detail = detail }
 end
 
 return M

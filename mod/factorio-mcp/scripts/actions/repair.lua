@@ -77,15 +77,26 @@ local function scope_point(task, c, rp)
   return { entry(e) }
 end
 
--- Scope for radius > 0: every damaged own entity on known ground.
+-- Scope for radius > 0: every damaged own entity on known ground, worst
+-- first. An entity whose damage can't be judged (unreadable prototype,
+-- health or repair speed) is kept as skipped with the reason, after the
+-- damaged ones: never silently left out of the report.
 local function scope_area(c, rp)
-  local list = {}
+  local list, unknown = {}, {}
   for _, e in ipairs(vision.filter_known(c.surface.find_entities_filtered({
     position = rp.center, radius = rp.radius, force = c.force,
   }), c.surface, c.force)) do
-    if e ~= c and repair.is_damaged(e, c.force) then list[#list + 1] = entry(e) end
+    if e ~= c then
+      local damaged, why = repair.is_damaged(e, c.force)
+      if damaged then
+        list[#list + 1] = entry(e)
+      elseif why then
+        unknown[#unknown + 1] = { e = e, name = e.name, pos = { x = e.position.x, y = e.position.y }, healed = 0,
+          state = "skipped", why = why }
+      end
+    end
   end
-  if #list == 0 then
+  if #list == 0 and #unknown == 0 then
     return { status = "done", detail = string.format("nothing damaged of ours within %g tiles of %s",
       rp.radius, pos_text(rp.center)) }
   end
@@ -99,6 +110,7 @@ local function scope_area(c, rp)
     table.remove(list)
     rp.omitted = rp.omitted + 1
   end
+  for _, u in ipairs(unknown) do list[#list + 1] = u end
   return list
 end
 
@@ -117,19 +129,23 @@ local function list_text(items, fmt)
 end
 
 -- The final report; status done when anything was repaired (PARTIAL when
--- something is left), failed when nothing was.
+-- something is left, skipped or gone), failed when nothing was. Every entry
+-- is judged as it is now: one destroyed meanwhile is gone, healed or not.
 local function finish(rp, c, why_stopped)
   local repaired, left, skipped = {}, {}, {}
   for _, en in ipairs(rp.entries) do
-    local hp = en.e.valid and repair.health_of(en.e) or nil
+    local valid = en.e.valid
+    local hp = valid and repair.health_of(en.e) or nil
     en.after = hp
-    if en.state == "skipped" then
+    if not valid then
+      en.state, en.why = "gone", "it is gone"
       skipped[#skipped + 1] = en
-    elseif en.healed > 0 and hp and repair.is_full(hp, en.max) then
-      repaired[#repaired + 1] = en
-    elseif en.state == "gone" then
+    elseif en.state == "skipped" then
       skipped[#skipped + 1] = en
-    elseif hp and not repair.is_full(hp, en.max) then
+    elseif not hp then
+      en.state, en.why = "skipped", "its health can't be read"
+      skipped[#skipped + 1] = en
+    elseif not repair.is_full(hp, en.max) then
       left[#left + 1] = en
     elseif en.healed > 0 then
       repaired[#repaired + 1] = en
@@ -140,8 +156,7 @@ local function finish(rp, c, why_stopped)
   for _, en in ipairs(rp.entries) do healed_total = healed_total + en.healed end
   if #repaired > 0 then
     parts[#parts + 1] = string.format("repaired %d: %s", #repaired, list_text(repaired, function(en)
-      return string.format("%s@%s %s→%s", en.name, pos_text(en.pos), hp_text(en.before),
-        en.after and hp_text(en.after) or "gone")
+      return string.format("%s@%s %s→%s", en.name, pos_text(en.pos), hp_text(en.before), hp_text(en.after))
     end))
   end
   parts[#parts + 1] = string.format("restored %s HP with %s", hp_text(healed_total),
@@ -203,12 +218,25 @@ function M.tick(task)
     local scope = rp.radius > 0 and scope_area(c, rp) or scope_point(task, c, rp)
     if scope.status then return scope end
     rp.entries = scope
-    rp.pack_durability = repair.numbers(scope[1].e).pack_durability
+    rp.pack_durability = repair.pack_durability()
+    local todo = 0
+    for _, en in ipairs(scope) do if en.state == "todo" then todo = todo + 1 end end
+    -- only entities whose damage can't be judged: report them
+    if todo == 0 then return finish(rp, c, nil) end
     if repair.pack_count(c) == 0 then
-      return { status = "failed", detail = string.format("I carry no repair packs; damaged: %s",
-        list_text(scope, function(en)
-          return string.format("%s@%s %s/%s", en.name, pos_text(en.pos), hp_text(en.before), hp_text(en.max))
-        end)) }
+      local damaged, unknown = {}, {}
+      for _, en in ipairs(scope) do
+        if en.state == "todo" then damaged[#damaged + 1] = en else unknown[#unknown + 1] = en end
+      end
+      local detail = string.format("I carry no repair packs; damaged: %s", list_text(damaged, function(en)
+        return string.format("%s@%s %s/%s", en.name, pos_text(en.pos), hp_text(en.before), hp_text(en.max))
+      end))
+      if #unknown > 0 then
+        detail = detail .. "; can't check: " .. list_text(unknown, function(en)
+          return string.format("%s@%s (%s)", en.name, pos_text(en.pos), en.why)
+        end)
+      end
+      return { status = "failed", detail = detail }
     end
   end
 
@@ -232,6 +260,13 @@ function M.tick(task)
     task._approach = nil
     return nil
   end
+  -- moved to another surface (a teleported car): the coordinates mean nothing
+  if not repair.same_surface(c, en.e) then
+    en.state, en.why = "skipped", "it is on another surface"
+    rp.cur = nil
+    task._approach = nil
+    return nil
+  end
   local reached = approach.ensure(task, c, en.e.position, c.reach_distance)
   if type(reached) == "table" then
     en.state, en.why = "skipped", reached.detail or "couldn't get in range"
@@ -240,11 +275,16 @@ function M.tick(task)
   end
   if reached ~= "ok" then return nil end
 
-  local heal, res, why = repair.heal_tick(c, en.e, c.force, repair.numbers(en.e))
+  local heal, res, why = repair.heal_tick(c, en.e, c.force, (repair.numbers(en.e)))
   if heal then
     en.healed = en.healed + heal
     rp.used = rp.used + res
-    if en.healed > M.HEAL_BUDGET * en.max then
+    -- full first: the heal that crosses the budget may be the one that fills it
+    local hp, max = repair.health_of(en.e)
+    if hp and repair.is_full(hp, max) then
+      en.state = "done"
+      rp.cur = nil
+    elseif en.healed > M.HEAL_BUDGET * en.max then
       en.state, en.why = "skipped", "it keeps taking damage faster than I repair"
       rp.cur = nil
     end
