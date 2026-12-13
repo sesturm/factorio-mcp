@@ -169,8 +169,11 @@ package.loaded["scripts.vision"] = {
   filter_visible = function() return {} end, -- no enemies in these tests
 }
 package.loaded["scripts.actions.approach"] = {
+  -- like approach.ensure: within reach is "ok" before any pathfinding; only
+  -- a target out of reach can fail to be reached
   ensure = function(_, ch, pos, reach)
     approached[#approached + 1] = { x = pos.x, y = pos.y }
+    if (ch.position.x - pos.x) ^ 2 + (ch.position.y - pos.y) ^ 2 <= reach * reach then return "ok" end
     for _, u in ipairs(unreachable) do
       if u.x == pos.x and u.y == pos.y then return { status = "failed", detail = "couldn't get in range: no path" } end
     end
@@ -183,7 +186,8 @@ package.loaded["scripts.actions.approach"] = {
 package.loaded["scripts.equipment"] = { current_gun = function() return "pistol" end }
 package.loaded["scripts.actions.walk"] = { begin = function() end, step = function() return "arrived" end }
 package.loaded["scripts.chat"] = { say = function(m) _G.said = (_G.said or "") .. m.text .. "\n" end }
-package.loaded["scripts.events"] = { push = function() end }
+local pushed = {}
+package.loaded["scripts.events"] = { push = function(kind, text) pushed[#pushed + 1] = { kind = kind, text = text } end }
 package.loaded["scripts.actions.vehicle_fight"] = { in_vehicle = function() return nil end }
 
 local defend = require("scripts.actions.defend")
@@ -262,13 +266,13 @@ do -- the turret's ammo slot accepts nothing readable: held, said, no starving
 end
 
 do -- a turret it can't reach doesn't starve the repairs; said once, retried later
-  _G.said, approached, unreachable = nil, {}, { { x = 3, y = 0 } }
+  _G.said, approached, unreachable = nil, {}, { { x = 14, y = 0 } } -- out of reach (10), inside the radius
   character({ packs(5), { name = "firearm-magazine", count = 20 } })
-  local t = turret(3, 0)
+  local t = turret(14, 0)
   local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
   local task = guard(600)
   check(wall.health == 350, "unreachable turret: the wall still gets repaired")
-  check(approaches_to(3, 0) == 1, "unreachable turret: tried once in 10 s, not every scan (" .. approaches_to(3, 0) .. ")")
+  check(approaches_to(14, 0) == 1, "unreachable turret: tried once in 10 s, not every scan (" .. approaches_to(14, 0) .. ")")
   check(count_of(_G.said, "can't reach the gun-turret") == 1,
     "unreachable turret: said once with the name (" .. tostring(_G.said) .. ")")
   unreachable = {}
@@ -277,13 +281,13 @@ do -- a turret it can't reach doesn't starve the repairs; said once, retried lat
 end
 
 do -- an unreachable damaged structure doesn't starve the next one
-  _G.said, approached, unreachable = nil, {}, { { x = -3, y = 0 } }
+  _G.said, approached, unreachable = nil, {}, { { x = -14, y = 0 } }
   character({ packs(5) })
-  local far = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local far = entity({ name = "stone-wall", type = "wall", x = -14, y = 0, health = 50, max = 350, modifier = 2 })
   local near = entity({ name = "stone-wall", type = "wall", x = 4, y = 0, health = 50, max = 350, modifier = 2 })
   guard(600)
   check(near.health == 350 and far.health == 50, "unreachable wall: the next damaged wall gets repaired")
-  check(approaches_to(-3, 0) == 1, "unreachable wall: tried once, not every scan")
+  check(approaches_to(-14, 0) == 1, "unreachable wall: tried once, not every scan")
 end
 
 do -- no repair packs: damage is reported once, no walking to every damaged wall
@@ -356,17 +360,53 @@ do -- a turret whose refill took nothing is still repaired
 end
 
 do -- unreachable is the target's state: a turret needing ammo and repair is approached once per 30 s
-  _G.said, approached, unreachable = nil, {}, { { x = 3, y = 0 } }
+  _G.said, approached, unreachable = nil, {}, { { x = 14, y = 0 } }
   character({ packs(5), { name = "firearm-magazine", count = 20 } })
-  local t = turret(3, 0)
+  local t = turret(14, 0)
   t.health = 100
   local task = guard(1700)
-  check(approaches_to(3, 0) == 1,
-    "unreachable turret needing ammo and repair: one approach in 30 s (" .. approaches_to(3, 0) .. ")")
+  check(approaches_to(14, 0) == 1,
+    "unreachable turret needing ammo and repair: one approach in 30 s (" .. approaches_to(14, 0) .. ")")
   check(count_of(_G.said, "can't reach the gun-turret") == 1, "unreachable turret needing both: said once")
   unreachable = {}
   guard(600, task)
   check(t.ammo == 10 and t.health == 400, "reachable again after 30 s: refilled and repaired")
+end
+
+do -- an unreadable inventory is reported as such, not as "I carry none"
+  _G.said, approached, unreachable = nil, {}, {}
+  character({ { name = "firearm-magazine", count = 20 } })
+  main.get_contents = function() error("can't read") end
+  local t = turret(3, 0)
+  guard(300)
+  check(t.ammo == 0 and has(_G.said, "can't read my inventory") and not has(_G.said, "carry none"),
+    "inventory unreadable: not filled, said as unreadable (" .. tostring(_G.said) .. ")")
+end
+
+do -- an empty inventory read fine: "I carry none it takes"
+  _G.said, approached, unreachable = nil, {}, {}
+  character({})
+  local t = turret(3, 0)
+  guard(300)
+  check(t.ammo == 0 and has(_G.said, "carry none it takes") and not has(_G.said, "can't read"),
+    "inventory empty: said as carrying none (" .. tostring(_G.said) .. ")")
+end
+
+do -- unreachable warnings don't flood the shared event ring: one event per 30 s, chat names each
+  _G.said, approached, unreachable, pushed = nil, {}, { { x = 14, y = 0 }, { x = -14, y = 0 }, { x = 0, y = 14 } }, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  turret(14, 0)
+  turret(-14, 0)
+  turret(0, 14)
+  local task = guard(1700)
+  local n = 0
+  for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
+  check(count_of(_G.said, "can't reach the gun-turret") == 3, "three unreachable turrets: each named in chat once")
+  check(n == 1, "three unreachable turrets within 30 s: one supply_warning event (" .. n .. ")")
+  guard(1900, task)
+  n = 0
+  for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
+  check(n <= 2, "unreachable events stay at one per 30 s (" .. n .. " after 60 s)")
 end
 
 if failures > 0 then

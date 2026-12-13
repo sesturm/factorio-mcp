@@ -63,11 +63,12 @@ end
 -- First ammo item carried in the MAIN inventory (turret refills come from
 -- there, not from the character's own ammo slots) that turret t takes right
 -- now. Returns the name, or nil and true when t couldn't be asked about some
--- carried ammo (unknown: never filled blindly).
+-- carried ammo, or nil, true, "inventory" when the inventory itself can't be
+-- read (unknown: never filled blindly, never reported as "none carried").
 local function ammo_for(c, t)
   local unknown = false
-  local contents = {}
-  pcall(function() contents = c.get_main_inventory().get_contents() end)
+  local ok, contents = pcall(function() return c.get_main_inventory().get_contents() end)
+  if not ok or type(contents) ~= "table" then return nil, true, "inventory" end
   for _, item in ipairs(contents) do
     local is_ammo = false
     pcall(function() is_ammo = prototypes.item[item.name].type == "ammo" end)
@@ -210,7 +211,12 @@ local function service(task, c, def)
       local text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
         where_of(target), tostring(reached.detail or "no path"), math.floor(SERVICE_RETRY_TICKS / 60))
       pcall(chat.say, { text = text })
-      pcall(events.push, "supply_warning", text)
+      -- the event ring is shared by every companion: at most one
+      -- unreachable event per duty per retry window, the rest chat only
+      if game.tick >= (def.unreachable_event_until or 0) then
+        def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
+        pcall(events.push, "supply_warning", text)
+      end
     end
     -- unreachable is the target's state, not the service's: both kinds wait
     skip_for_now(def, "turret", target)
@@ -365,12 +371,15 @@ function M.tick(task)
       if count < TURRET_LOW_AMMO then
         -- only picked when we carry ammo it takes; otherwise said once and
         -- passed over, so repairs aren't starved (#84); checked every scan
-        local ammo_name, unknown = ammo_for(c, t)
+        local ammo_name, unknown, what = ammo_for(c, t)
         if ammo_name then
           def.service = t
           def.service_kind = "turret"
           task._approach = nil
           return nil
+        elseif what == "inventory" then
+          say_once(def, "warned_inventory_unknown", string.format(
+            "I can't read my inventory, so I don't fill the %s", where_of(t)))
         elseif unknown then
           say_once(def, "warned_turret_unknown", string.format(
             "I can't tell whether the %s takes the ammo I carry, so I don't fill it", where_of(t)))
