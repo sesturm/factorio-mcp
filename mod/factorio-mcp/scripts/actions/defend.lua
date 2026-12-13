@@ -95,29 +95,46 @@ local function repairs_held(def, c)
 end
 
 -- Unreachable targets as supply_warning events. The event ring is shared by
--- every companion, so a duty pushes at most one such event per retry window:
--- a single target with its own text, several combined (up to
--- UNREACHABLE_EVENT_NAMES texts, the rest counted). Targets reported while
--- the window was closed go out when it opens again (called every tick), so
--- an agent that only reads events learns about every one of them.
+-- every companion, so a duty pushes at most one such event per retry window
+-- (SERVICE_RETRY_TICKS). Each target that couldn't be reached waits in
+-- def.unreachable_pending; flush_unreachable runs right after a failure and
+-- every tick, and while the window is open pushes one event naming the first
+-- UNREACHABLE_EVENT_NAMES waiting targets (one target: its own text; more
+-- waiting: "(+N more)"), which stay waiting for the next window. Entries
+-- whose target is no longer valid (destroyed, mined) or was reached in the
+-- meantime are dropped. When the duty ends (M.stop: cancel, replace,
+-- failure) everything still waiting goes out at once in one event.
 local UNREACHABLE_EVENT_NAMES = 5
-local function flush_unreachable(def)
+
+local function unreachable_text(pending, names)
+  local parts = {}
+  for i = 1, math.min(#pending, names) do parts[#parts + 1] = pending[i].text end
+  local text = table.concat(parts, "; ")
+  if #pending > names then text = text .. string.format(" (+%d more)", #pending - names) end
+  return text
+end
+
+local function drop_invalid_unreachable(def)
   local pending = def.unreachable_pending
-  if not pending or #pending == 0 then return end
-  if game.tick < (def.unreachable_event_until or 0) then return end
-  def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
-  local text
-  if #pending == 1 then
-    text = pending[1].text
-  else
-    local parts = {}
-    for i = 1, math.min(#pending, UNREACHABLE_EVENT_NAMES) do parts[#parts + 1] = pending[i].text end
-    text = table.concat(parts, "; ")
-    if #pending > UNREACHABLE_EVENT_NAMES then
-      text = text .. string.format(" (+%d more)", #pending - UNREACHABLE_EVENT_NAMES)
-    end
+  if not pending then return end
+  for i = #pending, 1, -1 do
+    local ok = false
+    pcall(function() ok = pending[i].entity.valid == true end)
+    if not ok then table.remove(pending, i) end
   end
-  def.unreachable_pending = {}
+end
+
+local function flush_unreachable(def)
+  if not def.unreachable_pending or #def.unreachable_pending == 0 then return end
+  if game.tick < (def.unreachable_event_until or 0) then return end
+  drop_invalid_unreachable(def)
+  local pending = def.unreachable_pending
+  if #pending == 0 then return end
+  def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
+  local text = unreachable_text(pending, UNREACHABLE_EVENT_NAMES)
+  local rest = {}
+  for i = UNREACHABLE_EVENT_NAMES + 1, #pending do rest[#rest + 1] = pending[i] end
+  def.unreachable_pending = rest
   pcall(events.push, "supply_warning", text)
 end
 
@@ -240,7 +257,7 @@ local function service(task, c, def)
       pcall(chat.say, { text = text })
       -- the event goes out with flush_unreachable (rate-limited, combined)
       def.unreachable_pending = def.unreachable_pending or {}
-      table.insert(def.unreachable_pending, { key = key, text = text })
+      table.insert(def.unreachable_pending, { key = key, entity = target, text = text })
       flush_unreachable(def)
     end
     -- unreachable is the target's state, not the service's: both kinds wait
@@ -450,6 +467,19 @@ function M.tick(task)
   end
 
   return nil -- persistent: only cancel/replace ends this duty
+end
+
+-- The duty ends (cancel, replace or failure; tasks.finish calls this):
+-- unreachable targets still waiting for their event are reported now, all
+-- in one event, without the rate limit.
+function M.stop(task)
+  local def = task and task._def
+  if not def then return end
+  drop_invalid_unreachable(def)
+  local pending = def.unreachable_pending
+  if not pending or #pending == 0 then return end
+  def.unreachable_pending = {}
+  pcall(events.push, "supply_warning", unreachable_text(pending, #pending))
 end
 
 return M

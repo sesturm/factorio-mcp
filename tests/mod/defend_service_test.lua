@@ -426,10 +426,48 @@ do -- a combined unreachable event names at most 5 targets and counts the rest
     unreachable[#unreachable + 1] = { x = x, y = y }
     turret(x, y)
   end
-  guard(3600)
+  local task = guard(3600)
+  local second = pushed[2] and pushed[2].text or ""
+  check(#pushed == 2 and has(second, "+2 more") and count_of(second, "can't reach") == 5,
+    "eight unreachable turrets: the combined event names 5 and counts 2 more (" .. second .. ")")
+  guard(1900, task)
+  local third = pushed[3] and pushed[3].text or ""
+  check(#pushed == 3 and count_of(third, "can't reach") == 2 and not has(third, "more"),
+    "eight unreachable turrets: the 2 counted ones are named in the next window (" .. third .. ")")
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  check(count_of(all, "can't reach") == 8, "eight unreachable turrets: each named in exactly one event")
+end
+
+do -- a target destroyed while its report waits is not reported as unreachable
+  _G.said, approached, unreachable, pushed = nil, {}, { { x = 14, y = 0 }, { x = -14, y = 0 }, { x = 0, y = 14 } }, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  turret(14, 0)
+  local gone = turret(-14, 0)
+  turret(0, 14)
+  local task = guard(600)
+  gone.valid = false
+  guard(1500, task)
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  check(#pushed == 2 and not has(all, "(-14.0, 0.0)") and has(all, "(0.0, 14.0)"),
+    "destroyed meanwhile: dropped from the waiting report (" .. all .. ")")
+end
+
+do -- cancelling or replacing the duty reports what still waits, at once
+  _G.said, approached, unreachable, pushed = nil, {}, { { x = 14, y = 0 }, { x = -14, y = 0 }, { x = 0, y = 14 } }, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  turret(14, 0)
+  turret(-14, 0)
+  turret(0, 14)
+  local task = guard(600)
+  check(#pushed == 1, "before the stop: one unreachable event")
+  defend.stop(task)
   local last = pushed[#pushed] and pushed[#pushed].text or ""
-  check(#pushed == 2 and has(last, "+2 more"),
-    "eight unreachable turrets: two events, the combined one names 5 and counts 2 more (" .. last .. ")")
+  check(#pushed == 2 and has(last, "(-14.0, 0.0)") and has(last, "(0.0, 14.0)"),
+    "duty stopped: the waiting targets go out in one event right away (" .. last .. ")")
+  defend.stop(task)
+  check(#pushed == 2, "duty stopped again with nothing waiting: no event")
 end
 
 if failures > 0 then
