@@ -179,10 +179,12 @@ do
     "heal_tick: one tick heals 2 HP and drains 1 durability from the pack stack")
 
   prototypes.item["repair-pack"].speed = nil
-  local nf = rep.numbers(chest)
-  check(nf.source == "fallback" and nf.heal_per_tick == rep.FALLBACK_HEAL_PER_TICK
-    and nf.hp_per_durability * nf.pack_durability == rep.FALLBACK_HP_PER_PACK,
-    "numbers: speed unreadable -> the old fixed numbers (3 HP per tick, 150 HP per pack)")
+  local nf, nwhy, nunknown = rep.numbers(chest)
+  check(nf == nil and nwhy == "the repair pack's repair speed can't be read" and nunknown == true,
+    "numbers: pack speed unreadable -> refused as unknown data (no assumed rate)")
+  local hf, rf, wf, uf = rep.heal_tick(c, chest, pf)
+  check(hf == nil and rf == "cant" and has(wf, "repair speed can't be read") and uf == true and chest.health == 12,
+    "heal_tick: pack speed unreadable -> heals nothing, unknown")
   prototypes.item["repair-pack"].speed = 2
 
   local enemy_wall = entity({ name = "stone-wall", type = "wall", force = ef, x = 4, y = 0, health = 10, max = 350 })

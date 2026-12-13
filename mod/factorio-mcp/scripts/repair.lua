@@ -10,15 +10,14 @@
 -- is drained from the pack stack itself, so a started pack stays in the
 -- inventory with what it has left, as for a player.
 --
--- When the pack's speed can't be read, the old fixed numbers apply
--- (FALLBACK_HEAL_PER_TICK, FALLBACK_HP_PER_PACK), which restore less per
--- pack: never more HP than the pack is known to give. A target whose
--- repair_speed_modifier is 0 or can't be read is not repaired at all.
+-- When the pack's speed can't be read, nothing is repaired (unknown data,
+-- no assumed rate); likewise for a target whose repair_speed_modifier is 0
+-- or can't be read. FALLBACK_HP_PER_PACK only stands in for an unreadable
+-- pack durability in "packs used" reports.
 local M = {}
 
 M.PACK = "repair-pack"
 M.DURABILITY_PER_TICK = 1
-M.FALLBACK_HEAL_PER_TICK = 3
 M.FALLBACK_HP_PER_PACK = 150
 
 -- Entities a repair never applies to (no health of their own, or not
@@ -125,21 +124,19 @@ function M.pack_durability()
 end
 
 -- Repair numbers for target e: hp_per_durability, heal_per_tick,
--- pack_durability (for "packs used" reports) and source ("prototype" or
--- "fallback"); nil and the reason when e's repair speed modifier is 0 or
--- can't be read (fail safe: no guessed speed), plus true when unreadable.
+-- pack_durability (for "packs used" reports) and source ("prototype"); nil,
+-- the reason and true (unknown) when the repair pack's speed can't be read;
+-- nil and the reason when e's repair speed modifier is 0 or can't be read
+-- (true when unreadable). Fail safe: no guessed speed.
 function M.numbers(e)
   local modifier, why, unknown = speed_modifier(e)
   if not modifier then return nil, why, unknown end
   local durability, speed = pack_proto_numbers()
+  if not speed then return nil, "the repair pack's repair speed can't be read", true end
   local pack_durability = durability or M.FALLBACK_HP_PER_PACK
-  if speed then
-    local hpd = speed * modifier
-    return { hp_per_durability = hpd, heal_per_tick = hpd * M.DURABILITY_PER_TICK,
-      pack_durability = pack_durability, source = "prototype" }
-  end
-  return { hp_per_durability = M.FALLBACK_HP_PER_PACK / pack_durability, heal_per_tick = M.FALLBACK_HEAL_PER_TICK,
-    pack_durability = pack_durability, source = "fallback" }
+  local hpd = speed * modifier
+  return { hp_per_durability = hpd, heal_per_tick = hpd * M.DURABILITY_PER_TICK,
+    pack_durability = pack_durability, source = "prototype" }
 end
 
 -- The first repair-pack stack in the character's main inventory (any
