@@ -39,6 +39,8 @@ _G.prototypes = {
     ["stone-wall"] = { name = "stone-wall", type = "wall", collision_mask = BUILDING_MASK,
       tile_width = 1, tile_height = 1,
       collision_box = { left_top = { x = -0.49, y = -0.49 }, right_bottom = { x = 0.49, y = 0.49 } } },
+    car = { name = "car", type = "car", collision_mask = CHAR_MASK,
+      collision_box = { left_top = { x = -0.7, y = -1 }, right_bottom = { x = 0.7, y = 1 } } },
     ["small-biter"] = { name = "small-biter", type = "unit", collision_mask = CHAR_MASK,
       collision_box = { left_top = { x = -0.2, y = -0.2 }, right_bottom = { x = 0.2, y = 0.2 } } },
     ["transport-belt"] = { name = "transport-belt", type = "transport-belt", collision_mask = BELT_MASK,
@@ -427,7 +429,26 @@ do
     "a biter touching the character: no escape step, no teleport, the path is asked for at once")
 end
 
--- 3c. flush (not overlapping) and unable to walk away: never moved, the job fails naming the entity
+-- answer the walker's latest request with "no path"
+local function no_path_answer()
+  walk.on_path_finished({ id = #requests + 1000, path = nil })
+end
+
+-- run a walk until it ends or has sent `n` requests
+local function run_walk(task, c, n, frozen, each)
+  local r
+  for i = 1, 20 * 60 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c, frozen)
+    if each then each(i) end
+    if r or #requests >= n then break end
+  end
+  return r
+end
+
+-- 3c. flush (not overlapping) and unable to walk away: never moved; the request goes out from
+-- where it stands, and if the walk then fails, the failed escape is named in the detail
 do
   reset()
   requests = {}
@@ -436,15 +457,14 @@ do
   builder = c
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
-  local r
-  for _ = 1, 10 * 60 do
-    game.tick = game.tick + 1
-    r = walk.tick(task)
-    step_char(c, true)
-    if r or #requests > 0 then break end
-  end
-  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #teleports == 0,
-    "flush and held: not teleported, fails naming the furnace ('" .. tostring(r and r.detail) .. "')")
+  local r = run_walk(task, c, 1, true)
+  check(r == nil and #requests == 1 and requests[1].start.x == 4.1 and #teleports == 0,
+    "flush and held: not teleported; the path is asked for from where it stands")
+  no_path_answer()
+  r = run_walk(task, c, 2, true)
+  check(r and r.status == "failed" and r.detail:find("no path", 1, true) ~= nil
+    and r.detail:find("stone-furnace", 1, true) ~= nil,
+    "the walk fails where it failed before (no path), naming the failed escape ('" .. tostring(r and r.detail) .. "')")
 end
 
 -- 3d. inside, held, and the spot got built on meanwhile: no teleport into it
@@ -456,18 +476,13 @@ do
   builder = c
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
-  local r
-  for i = 1, 10 * 60 do
-    game.tick = game.tick + 1
-    r = walk.tick(task)
-    step_char(c, true)
+  run_walk(task, c, 1, true, function(i)
     if i == 5 and task._walk.escape then
       surface.create_entity({ name = "stone-wall", position = { x = task._walk.escape.spot.x, y = task._walk.escape.spot.y } })
     end
-    if r or #requests > 0 then break end
-  end
-  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #teleports == 0,
-    "inside and held, spot built on meanwhile: no teleport, fails naming the furnace ('" .. tostring(r and r.detail) .. "')")
+  end)
+  check(#teleports == 0 and #requests == 1 and requests[1].start.x == 3.2,
+    "inside and held, spot built on meanwhile: no teleport; the request goes out from where it stands")
 end
 
 -- 3e. inside, held, and a wall between the character and the spot: no teleport through it
@@ -482,19 +497,12 @@ do
   surface.find_non_colliding_position = function() return { x = 5.6, y = 4 } end -- beyond the wall
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
-  local r
-  for _ = 1, 10 * 60 do
-    game.tick = game.tick + 1
-    r = walk.tick(task)
-    step_char(c, true)
-    if r or #requests > 0 then break end
-  end
+  run_walk(task, c, 1, true)
   surface.find_non_colliding_position = real
-  check(r and r.status == "failed" and #teleports == 0,
-    "inside and held, a wall between it and the spot: no teleport through the wall ('" .. tostring(r and r.detail) .. "')")
+  check(#teleports == 0 and #requests == 1, "inside and held, a wall between it and the spot: no teleport through the wall")
 end
 
--- 3f. the only "free" spot is the flush position itself: no claim of having stepped clear
+-- 3f. the only "free" spot anywhere is the flush position itself: no claim of having stepped clear
 do
   reset()
   requests = {}
@@ -505,16 +513,82 @@ do
   surface.find_non_colliding_position = function() return { x = c.position.x, y = c.position.y } end
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
-  local r
-  for _ = 1, 600 do
+  run_walk(task, c, 1)
+  check(#requests == 1 and requests[1].start.x == 4.1 and task._walk.escaped == nil,
+    "no spot with a gap: no 'stepped clear' claim; the request goes out from where it stands")
+  no_path_answer()
+  local r = run_walk(task, c, 2)
+  surface.find_non_colliding_position = real
+  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil,
+    "…and the failed walk names the furnace it couldn't step clear of ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 3h. the nearest searches only find the flush position: the search goes on farther out
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local real = surface.find_non_colliding_position
+  surface.find_non_colliding_position = function(name, center, radius, precision)
+    if (center.x - 4.1) ^ 2 + (center.y - 4) ^ 2 <= 3.5 ^ 2 then return { x = 4.1, y = 4 } end
+    return real(name, center, radius, precision)
+  end
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  run_walk(task, c, 1)
+  surface.find_non_colliding_position = real
+  local st = requests[1] and requests[1].start
+  check(st and furnace_gap(st) > 0.2 and task._walk.escaped ~= nil, string.format(
+    "nearest spots rejected: a spot farther out is found and the path starts clear (gap %.2f)", st and furnace_gap(st) or -1))
+end
+
+-- 3i. parked vehicles count as solid (agents end up flush against wagons); moving ones don't;
+-- an unreadable speed counts as parked
+for _, case in ipairs({ { 0, true, "a parked car" }, { 0.1, false, "a moving car" }, { "?", true, "a car with unreadable speed" } }) do
+  reset()
+  requests = {}
+  local car = surface.create_entity({ name = "car", position = { x = 3, y = 4 } })
+  if case[1] == "?" then
+    setmetatable(car, { __index = function(_, k) if k == "speed" then error("unreadable") end end })
+  else
+    car.speed = case[1]
+  end
+  local c = character("Builder", 3.7 + 0.2, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  run_walk(task, c, 1)
+  local moved = requests[1] and requests[1].start.x > 4.0
+  check(moved == case[2], case[3] .. (case[2] and " flush against the character: it steps clear first"
+    or " touching the character: no escape step"))
+end
+
+-- 3j. arriving near the spot, but flush with a neighbour there (and held): accepted, the next
+-- check before the request handles the rest
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  local held, r = false, nil
+  for _ = 1, 20 * 60 do
     game.tick = game.tick + 1
     r = walk.tick(task)
-    step_char(c)
-    if r or #requests > 0 then break end
+    step_char(c, held)
+    local e = task._walk.escape
+    if e and not held and (c.position.x - e.spot.x) ^ 2 + (c.position.y - e.spot.y) ^ 2 <= 0.25 ^ 2 then
+      held = true -- a neighbour flush on the far side, and the character stops here
+      surface.create_entity({ name = "stone-wall", position = { x = c.position.x + 0.2 + 0.49, y = c.position.y } })
+    end
+    if r or #requests >= 1 then break end
   end
-  surface.find_non_colliding_position = real
-  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #requests == 0,
-    "no spot with a gap: fails naming the furnace instead of 'stepped clear' ('" .. tostring(r and r.detail) .. "')")
+  check(held and r == nil and #requests == 1,
+    "flush with a neighbour at the spot: no failure, the walk asks for its path ('" .. tostring(r and r.detail) .. "')")
 end
 
 -- 3g. escapes are bounded per walk: after 3 the request goes out from where it stands

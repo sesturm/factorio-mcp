@@ -164,6 +164,7 @@ end
 local function fail(state, c, reason)
   if state.request_id then storage.path_requests[state.request_id] = nil end
   c.walking_state = { walking = false }
+  if state.escape_failed then reason = reason .. " (before that: " .. state.escape_failed .. ")" end
   return { failed = reason }
 end
 
@@ -207,9 +208,18 @@ end
 -- a fight must not make the character step aside. nil when the check can't
 -- run at all (the walk then goes on as before, with the pathfinder's answer).
 local CHAR_HALF = 0.2 + 0.05 -- the character's box plus a margin: contact counts
-local MOVES = { character = true, unit = true, car = true, ["spider-vehicle"] = true, ["spider-leg"] = true,
-  locomotive = true, ["cargo-wagon"] = true, ["fluid-wagon"] = true, ["artillery-wagon"] = true,
+-- things that move by themselves never count
+local MOVES = { character = true, unit = true, ["spider-leg"] = true,
   ["combat-robot"] = true, ["construction-robot"] = true, ["logistic-robot"] = true }
+-- vehicles and trains count while they stand (agents end up flush against
+-- parked wagons at stations); an unreadable speed counts as standing
+local VEHICLES = { car = true, ["spider-vehicle"] = true, locomotive = true, ["cargo-wagon"] = true,
+  ["fluid-wagon"] = true, ["artillery-wagon"] = true }
+local function moving(e)
+  if not VEHICLES[e.type] then return false end
+  local ok, v = pcall(function() return e.speed end)
+  return ok and type(v) == "number" and v ~= 0
+end
 
 local function box_meets(bb, pos, half)
   return bb.left_top.x < pos.x + half and bb.right_bottom.x > pos.x - half
@@ -223,7 +233,7 @@ local function solid_at(c, pos, ignore)
     local r = CHAR_HALF + 0.05
     local list = c.surface.find_entities_filtered({ area = { { pos.x - r, pos.y - r }, { pos.x + r, pos.y + r } } })
     for _, e in ipairs(list) do
-      if e.valid and e ~= c and e ~= ignore and not MOVES[e.type] then
+      if e.valid and e ~= c and e ~= ignore and not MOVES[e.type] and not moving(e) then
         local layers, bb
         pcall(function() layers = e.prototype.collision_mask.layers end)
         pcall(function() bb = e.bounding_box end)
@@ -240,6 +250,8 @@ local function solid_at(c, pos, ignore)
   return found
 end
 
+local ESCAPE_SEARCH_TILES = 8
+
 -- A spot to step to: free, and with a gap to every solid thing (the
 -- character's own flush position "fits", but is no way out). Beside the
 -- trapping entity's box first, else the nearest such spot around.
@@ -252,8 +264,20 @@ local function escape_spot(c, e)
       c.position, clear)
   end)
   if not spot then
-    pcall(function() spot = c.surface.find_non_colliding_position("character", c.position, 8, 0.25) end)
-    if spot and not clear(spot) then spot = nil end
+    -- farther out, ring by ring: the nearest free position is often the
+    -- flush one itself, which clear() turns down (at most 8 x 12 probes)
+    local p = c.position
+    for r = 1, ESCAPE_SEARCH_TILES do
+      for k = 0, 11 do
+        local a = k * math.pi / 6
+        local free
+        pcall(function()
+          free = c.surface.find_non_colliding_position("character",
+            { x = p.x + r * math.cos(a), y = p.y + r * math.sin(a) }, 0.5, 0.25)
+        end)
+        if free and clear(free) then return free end
+      end
+    end
   end
   return spot
 end
@@ -290,10 +314,24 @@ local function push_out(c, s)
 end
 
 local ESCAPE_ARRIVE_SQ = 0.25 * 0.25
+local give_up
 local MAX_ESCAPES = 3 -- per walk; after that the pathfinder's answer stands
 
 escape_needed = function(state, c)
   return (state.escapes or 0) < MAX_ESCAPES and solid_at(c, c.position) ~= nil
+end
+
+-- An escape that didn't work: the request goes out from where the character
+-- stands (as after MAX_ESCAPES), and the walk goes on with the usual no-path
+-- handling (coarse search, short straight hop). It only fails where it
+-- would have failed anyway; that failure then names the escape.
+give_up = function(state, c, why)
+  state.escape = nil
+  state.escapes = MAX_ESCAPES
+  state.escape_failed = why
+  c.walking_state = { walking = false }
+  state.phase = "request"
+  return nil
 end
 
 -- Before a path request: a character in or against a building walks
@@ -313,7 +351,7 @@ local function escape(state, c)
     local what = string.format("the %s at (%.1f, %.1f)", tostring(e.name), e.position.x, e.position.y)
     local spot = escape_spot(c, e)
     if not spot then
-      return fail(state, c, string.format("I'm stuck against %s and there's no free spot near it to step to", what))
+      return give_up(state, c, string.format("I was stuck against %s and found no free spot near it to step to", what))
     end
     local d = math.sqrt(dist_sq(c.position, spot))
     state.escape = { spot = { x = spot.x, y = spot.y }, what = what, blocker = e,
@@ -321,9 +359,12 @@ local function escape(state, c)
   end
   local s = state.escape
   local gone = not (s.blocker and s.blocker.valid) -- taken down meanwhile
-  if (gone or dist_sq(c.position, s.spot) <= ESCAPE_ARRIVE_SQ) and solid_at(c, c.position) == nil then
-    state.escaped = gone and string.format("%s I was stuck against was taken down meanwhile", s.what)
-      or string.format("first stepped clear of %s I was stuck against", s.what)
+  if gone and solid_at(c, c.position) == nil then
+    state.escaped = string.format("%s I was stuck against was taken down meanwhile", s.what)
+  elseif dist_sq(c.position, s.spot) <= ESCAPE_ARRIVE_SQ then
+    -- there, give or take the last step: anything still touching is for the
+    -- next check before the request (bounded by MAX_ESCAPES)
+    state.escaped = string.format("first stepped away from %s I was stuck against", s.what)
   elseif game.tick < s.until_tick then
     c.walking_state = { walking = true, direction = direction_toward(c.position, s.spot) }
     return "walking"
@@ -331,7 +372,7 @@ local function escape(state, c)
     state.escaped = string.format("first moved clear of %s I was stuck in (walking out didn't work)", s.what)
   else
     state.escape = nil
-    return fail(state, c, string.format("I'm stuck against %s and couldn't step clear of it to (%.1f, %.1f)",
+    return give_up(state, c, string.format("I was stuck against %s and couldn't step clear of it to (%.1f, %.1f)",
       s.what, s.spot.x, s.spot.y))
   end
   state.escape = nil
