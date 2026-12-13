@@ -20,6 +20,9 @@ local SCAN_INTERVAL_TICKS = 120
 local ENEMY_TYPES = { "unit", "unit-spawner", "turret" }
 local TURRET_LOW_AMMO = 5
 local TURRET_TOP_UP = 10
+-- A service target the character couldn't reach (or fill/repair) is left
+-- alone this long, so it doesn't starve the work behind it (#84).
+local SERVICE_RETRY_TICKS = 1800
 
 local function dist_sq(a, b)
   local dx, dy = a.x - b.x, a.y - b.y
@@ -58,14 +61,59 @@ local function stop_shooting(c)
 end
 
 -- First ammo item carried in the MAIN inventory (turret refills come from
--- there, not from the character's own ammo slots).
-local function carried_ammo_item(c)
-  for _, item in ipairs(c.get_main_inventory().get_contents()) do
+-- there, not from the character's own ammo slots) that turret t takes right
+-- now. Returns the name, or nil and true when t couldn't be asked about some
+-- carried ammo (unknown: never filled blindly).
+local function ammo_for(c, t)
+  local unknown = false
+  local contents = {}
+  pcall(function() contents = c.get_main_inventory().get_contents() end)
+  for _, item in ipairs(contents) do
     local is_ammo = false
     pcall(function() is_ammo = prototypes.item[item.name].type == "ammo" end)
-    if is_ammo then return item.name end
+    if is_ammo then
+      local ok, fits = pcall(function() return t.can_insert({ name = item.name, count = 1 }) end)
+      if not ok then
+        unknown = true
+      elseif fits then
+        return item.name
+      end
+    end
   end
-  return nil
+  return nil, unknown
+end
+
+local function where_of(e)
+  local name, where = "structure", ""
+  pcall(function() name = e.name end)
+  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
+  return name .. where
+end
+
+local function skip_key(e)
+  local key = nil
+  pcall(function() key = e.unit_number end)
+  if key then return key end
+  pcall(function() key = string.format("%s@%.1f,%.1f", e.name, e.position.x, e.position.y) end)
+  return key or "?"
+end
+
+-- Leave e out of the service scan for SERVICE_RETRY_TICKS.
+local function skip_for_now(def, e)
+  def.skip = def.skip or {}
+  def.skip[skip_key(e)] = game.tick + SERVICE_RETRY_TICKS
+end
+
+local function skipped(def, e)
+  if not def.skip then return false end
+  local key = skip_key(e)
+  local until_tick = def.skip[key]
+  if not until_tick then return false end
+  if game.tick >= until_tick then
+    def.skip[key] = nil
+    return false
+  end
+  return true
 end
 
 local function say_once(def, key, text)
@@ -78,11 +126,7 @@ end
 
 -- A structure the repair helper can't judge (unknown data): named once per duty.
 local function say_unjudgeable(def, e, why)
-  local where = ""
-  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
-  local name = "structure"
-  pcall(function() name = e.name end)
-  say_once(def, "warned_repair_unknown", string.format("I can't repair the %s%s: %s", name, where, why))
+  say_once(def, "warned_repair_unknown", string.format("I can't repair the %s: %s", where_of(e), why))
 end
 
 function M.start(task)
@@ -146,27 +190,40 @@ local function service(task, c, def)
   end
   local reached = approach.ensure(task, c, target.position, c.reach_distance)
   if type(reached) == "table" then
+    -- can't get there: leave it for a while, the scan moves on (#84)
+    local key = skip_key(target)
+    def.warned_unreachable = def.warned_unreachable or {}
+    if not def.warned_unreachable[key] then
+      def.warned_unreachable[key] = true
+      local text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
+        where_of(target), tostring(reached.detail or "no path"), math.floor(SERVICE_RETRY_TICKS / 60))
+      pcall(chat.say, { text = text })
+      pcall(events.push, "supply_warning", text)
+    end
+    skip_for_now(def, target)
     def.service = nil
     task._approach = nil
     return false
   end
   if reached ~= "ok" then return true end
+  if def.warned_unreachable then def.warned_unreachable[skip_key(target)] = nil end
 
   if def.service_kind == "turret" then
-    local ammo_name = carried_ammo_item(c)
+    -- checked again right now: the ammo may be gone or not fit any more
+    local ammo_name = ammo_for(c, target)
+    local inserted = 0
     if ammo_name then
       local n = math.min(c.get_main_inventory().get_item_count(ammo_name), TURRET_TOP_UP)
-      local inserted = 0
       pcall(function() inserted = target.insert({ name = ammo_name, count = n }) end)
       if inserted > 0 then
         c.remove_item({ name = ammo_name, count = inserted })
         def.refills = (def.refills or 0) + 1
         def.warned_turret_ammo = nil
+        def.warned_turret_unknown = nil
       end
-    else
-      say_once(def, "warned_turret_ammo",
-        "the turrets need ammo but I carry none — bring me magazines to hand out")
     end
+    -- nothing went in: the next scan decides again (no ammo -> not picked)
+    if inserted == 0 then skip_for_now(def, target) end
     def.service = nil
     return false
   end
@@ -180,6 +237,7 @@ local function service(task, c, def)
     return false
   end
   if not heal then
+    if res ~= "full" then skip_for_now(def, target) end
     if res == "unreadable" then
       say_once(def, "warned_repair_unreadable", "I can't read my repair packs' durability, so I can't repair")
     elseif res == "cant" and unknown then
@@ -277,17 +335,28 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if t.valid then
+    if t.valid and not skipped(def, t) then
       local count = 0
       pcall(function()
         local inv = t.get_inventory(defines.inventory.turret_ammo)
         if inv then count = inv.get_item_count() end
       end)
       if count < TURRET_LOW_AMMO then
-        def.service = t
-        def.service_kind = "turret"
-        task._approach = nil
-        return nil
+        -- only picked when we carry ammo it takes; otherwise said once and
+        -- passed over, so repairs aren't starved (#84); checked every scan
+        local ammo_name, unknown = ammo_for(c, t)
+        if ammo_name then
+          def.service = t
+          def.service_kind = "turret"
+          task._approach = nil
+          return nil
+        elseif unknown then
+          say_once(def, "warned_turret_unknown", string.format(
+            "I can't tell whether the %s takes the ammo I carry, so I don't fill it", where_of(t)))
+        else
+          say_once(def, "warned_turret_ammo", string.format(
+            "the %s needs ammo but I carry none it takes — bring me magazines to hand out", where_of(t)))
+        end
       end
     end
   end
@@ -298,8 +367,13 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if e.valid then
+    if e.valid and not skipped(def, e) then
       local damaged, why = repair.is_damaged(e, c.force)
+      if damaged and repair.pack_count(c) == 0 then
+        -- nothing to repair with: said once, no walking to it
+        say_once(def, "warned_repair", "structures are damaged but I have no repair packs left")
+        break
+      end
       if damaged then
         def.service = e
         def.service_kind = "repair"
