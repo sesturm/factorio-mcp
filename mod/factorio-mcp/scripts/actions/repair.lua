@@ -64,12 +64,15 @@ local function scope_point(task, c, rp)
   if not e then
     return { status = "failed", detail = "nothing of ours to repair at " .. pos_text(rp.center) }
   end
-  local ok, why = repair.can_repair(e, c.force)
+  -- health first: at full health nothing is to be done, whatever else
+  -- can't be read (as in the radius scope)
+  local hp, max = repair.health_of(e)
+  local ok, why = true, nil
+  if not (hp and repair.is_full(hp, max)) then ok, why = repair.can_repair(e, c.force) end
   if not ok then
     return { status = "failed", detail = string.format("can't repair the %s at %s: %s", e.name,
       pos_text(e.position), why) }
   end
-  local hp, max = repair.health_of(e)
   if repair.is_full(hp, max) then
     return { status = "done", detail = string.format("nothing to repair: the %s at %s is at full health (%d/%d)",
       e.name, pos_text(e.position), math.floor(hp + 0.5), math.floor(max + 0.5)) }
@@ -129,15 +132,21 @@ local function list_text(items, fmt)
 end
 
 -- The final report; status done when anything was repaired (PARTIAL when
--- something is left, skipped or gone), failed when nothing was. Every entry
--- is judged as it is now: one destroyed meanwhile is gone, healed or not.
+-- something is left, skipped, gone or lost), failed when nothing was. Every
+-- entry is judged as it is now: one destroyed after it was repaired to full
+-- stays repaired, noted "(lost afterwards)"; any other destroyed one is gone.
 local function finish(rp, c, why_stopped)
   local repaired, left, skipped = {}, {}, {}
+  local lost = 0
   for _, en in ipairs(rp.entries) do
     local valid = en.e.valid
     local hp = valid and repair.health_of(en.e) or nil
     en.after = hp
-    if not valid then
+    if not valid and en.state == "done" and en.healed > 0 then
+      en.after, en.lost = en.max, true
+      lost = lost + 1
+      repaired[#repaired + 1] = en
+    elseif not valid then
       en.state, en.why = "gone", "it is gone"
       skipped[#skipped + 1] = en
     elseif en.state == "skipped" then
@@ -156,7 +165,8 @@ local function finish(rp, c, why_stopped)
   for _, en in ipairs(rp.entries) do healed_total = healed_total + en.healed end
   if #repaired > 0 then
     parts[#parts + 1] = string.format("repaired %d: %s", #repaired, list_text(repaired, function(en)
-      return string.format("%s@%s %s→%s", en.name, pos_text(en.pos), hp_text(en.before), hp_text(en.after))
+      return string.format("%s@%s %s→%s%s", en.name, pos_text(en.pos), hp_text(en.before), hp_text(en.after),
+        en.lost and " (lost afterwards)" or "")
     end))
   end
   parts[#parts + 1] = string.format("restored %s HP with %s", hp_text(healed_total),
@@ -177,7 +187,7 @@ local function finish(rp, c, why_stopped)
     parts[#parts + 1] = string.format("%d more damaged beyond the first %d were not in this job",
       rp.omitted, M.MAX_TARGETS)
   end
-  local partial = #left > 0 or #skipped > 0 or (rp.omitted or 0) > 0
+  local partial = #left > 0 or #skipped > 0 or lost > 0 or (rp.omitted or 0) > 0
   local detail = ((partial and healed_total > 0) and "PARTIAL: " or "") .. table.concat(parts, "; ")
   if healed_total <= 0 and partial then return { status = "failed", detail = detail } end
   return { status = "done", detail = detail }

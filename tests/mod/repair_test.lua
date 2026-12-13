@@ -484,14 +484,50 @@ do -- the heal that crosses the budget and fills the target settles it as repair
     "repair: last heal past the budget that makes it full -> repaired, not skipped (" .. tostring(r and r.detail) .. ")")
 end
 
-do -- healed, then destroyed: gone, PARTIAL (not "repaired ...→gone")
+do -- repaired to full, then destroyed: stays in the repaired list, noted as lost; PARTIAL, not failed
   character(packs(5), 0, 0)
   local a = entity({ name = "gun-turret", type = "ammo-turret", x = 2, y = 0, health = 100, max = 200 })
   local b = entity({ name = "iron-chest", type = "container", x = -2, y = 0, health = 150, max = 200 })
   local ok, r = pcall(run, { target = { x = 0, y = 0 }, radius = 5 }, 500, function(i) if i == 60 then destroy(a) end end)
-  check(ok and r and b.health == 200 and has(r.detail, "PARTIAL")
-    and not has(r.detail, "→gone") and has(r.detail, "gun-turret@(2.0, 0.0) (it is gone)"),
-    "repair: a repaired target destroyed later is reported gone, PARTIAL (" .. tostring(r and r.detail or r) .. ")")
+  check(ok and r and r.status == "done" and b.health == 200 and has(r.detail, "PARTIAL")
+    and not has(r.detail, "→gone") and has(r.detail, "repaired 2: gun-turret@(2.0, 0.0) 100→200 (lost afterwards)")
+    and not has(r.detail, "(it is gone)"),
+    "repair: a repaired target destroyed later stays repaired, noted as lost, PARTIAL (" .. tostring(r and r.detail or r) .. ")")
+  -- the only healed target lost afterwards, the other unreachable: still done (HP were restored), PARTIAL
+  character(packs(5), 0, 0)
+  local a2 = entity({ name = "gun-turret", type = "ammo-turret", x = 2, y = 0, health = 100, max = 200 })
+  entity({ name = "iron-chest", type = "container", x = -4, y = 0, health = 150, max = 200 })
+  unreachable = { { x = -4, y = 0 } }
+  local ok2, r2 = pcall(run, { target = { x = 0, y = 0 }, radius = 5 }, 500, function(i)
+    if i > 1 and a2.valid and a2.health == 200 then destroy(a2) end
+  end)
+  unreachable = {}
+  check(ok2 and r2 and r2.status == "done" and has(r2.detail, "PARTIAL")
+    and has(r2.detail, "gun-turret@(2.0, 0.0) 100→200 (lost afterwards)"),
+    "repair: lost-after-repair target keeps the job done, not failed (" .. tostring(r2 and r2.detail or r2) .. ")")
+end
+
+do -- radius over an undamaged area with an unreadable full-health entity: nothing damaged -> done
+  character(packs(5), 0, 0)
+  entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 200, max = 200 })
+  entity({ name = "odd-chest", type = "container", x = -2, y = 0, health = 200, max = 200, no_modifier = true })
+  entity({ name = "odd", type = "container", x = 0, y = 2, health = 10, max = 10, no_proto = true })
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 })
+  check(r and r.status == "done" and has(r.detail, "nothing damaged"),
+    "repair radius: full-health entities with unreadable prototype/modifier -> done (" .. tostring(r and r.detail) .. ")")
+  -- radius 0: same rule at the point
+  local rp0 = run({ target = { x = -2, y = 0 } })
+  check(rp0 and rp0.status == "done" and has(rp0.detail, "full health"),
+    "repair x,y: full-health entity with unreadable modifier -> done (" .. tostring(rp0 and rp0.detail) .. ")")
+  -- damaged with an unreadable modifier, or health unreadable: still named
+  character(packs(5), 0, 0)
+  entity({ name = "odd-chest", type = "container", x = -2, y = 0, health = 100, max = 200, no_modifier = true })
+  local nohp = entity({ name = "blank", type = "container", x = 2, y = 0, health = 100, max = 200 })
+  nohp.health = nil
+  local r2 = run({ target = { x = 0, y = 0 }, radius = 5 })
+  check(r2 and r2.status == "failed" and has(r2.detail, "odd-chest@(-2.0, 0.0) (its repair speed can't be read)")
+    and has(r2.detail, "blank@(2.0, 0.0) (its health can't be read)"),
+    "repair radius: damaged+unreadable modifier and unreadable health are named (" .. tostring(r2 and r2.detail) .. ")")
 end
 
 do -- untouched target destroyed before packs run out: still reported as gone

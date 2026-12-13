@@ -100,11 +100,15 @@ end
 
 -- Damaged and repairable by `force`? Second value: why not, when that is
 -- unknown data (see can_repair); nil for known exclusions and full health.
+-- Health is read first: an entity at full health is not damaged whatever
+-- else can't be read; only one below max (or whose health can't be read)
+-- is judged for repairability.
 function M.is_damaged(e, force)
+  local hp, max = M.health_of(e)
+  if hp and M.is_full(hp, max) then return false end
   local ok, why, unknown = M.can_repair(e, force)
   if not ok then return false, unknown and why or nil end
-  local hp, max = M.health_of(e)
-  return not M.is_full(hp, max)
+  return true
 end
 
 -- Is e on the character's surface? Unreadable counts as no.
