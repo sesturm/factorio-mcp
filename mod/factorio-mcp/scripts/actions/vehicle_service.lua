@@ -86,16 +86,18 @@ local function load_items(c, car, task, sv)
   for key, n in pairs(task.fuel or {}) do
     local inv = nil
     pcall(function() inv = car.get_fuel_inventory() end)
-    if not inv then return "the " .. car.name .. " burns no fuel" end
+    if not inv then sv.loaded = table.concat(parts, ", "); return "the " .. car.name .. " burns no fuel" end
     local put = move(c, inv, key, math.min(n, items.count(c, key)))
+    sv.moved = (sv.moved or 0) + put
     parts[#parts + 1] = string.format("fuel %d %s%s", put, key, put < n and " (no room for more)" or "")
   end
   for key, n in pairs(task.ammo or {}) do
     local inv = nil
     pcall(function() inv = car.get_inventory(defines.inventory.car_ammo) end)
     if not inv then pcall(function() inv = car.get_inventory(defines.inventory.spider_ammo) end) end
-    if not inv then return "the " .. car.name .. " has no ammo slots" end
+    if not inv then sv.loaded = table.concat(parts, ", "); return "the " .. car.name .. " has no ammo slots" end
     local put = move(c, inv, key, math.min(n, items.count(c, key)))
+    sv.moved = (sv.moved or 0) + put
     parts[#parts + 1] = string.format("ammo %d %s%s", put, key, put < n and " (no fitting slot/room)" or "")
   end
   sv.loaded = table.concat(parts, ", ")
@@ -108,10 +110,28 @@ local function health(car)
   return hp, max
 end
 
+-- What this job has already done (fuel/ammo moved, HP repaired), for a
+-- refusal after earlier ticks; "" when nothing yet.
+local function progress(sv)
+  local parts = {}
+  if sv.loaded and sv.loaded ~= "" then parts[#parts + 1] = sv.loaded end
+  if (sv.healed or 0) > 0 then
+    parts[#parts + 1] = string.format("repaired %d HP with %s", math.floor(sv.healed + 0.5),
+      repair.packs_text(sv.used or 0, sv.pack_durability))
+  end
+  return table.concat(parts, ", ")
+end
+
+local function refused(sv, detail)
+  local done = sv and progress(sv) or ""
+  if done ~= "" then detail = detail .. "; done before that: " .. done end
+  return { status = "failed", detail = detail }
+end
+
 function M.tick(task)
   local c = companion.get()
-  if not c then return gone() end
   local sv = task._sv
+  if not c then return refused(sv, gone().detail) end
   if not sv.car then
     local car = find_vehicle(c, task.target)
     if not car then
@@ -122,21 +142,21 @@ function M.tick(task)
     sv.was_driver = (c.vehicle == car)
   end
   local car = sv.car
-  if not car.valid then return { status = "failed", detail = "the vehicle is gone" } end
+  if not car.valid then return refused(sv, "the vehicle is gone") end
   -- moved to another surface since it was picked: its coordinates mean nothing here
   if not repair.same_surface(c, car) then
-    return { status = "failed", detail = "the " .. tostring(car.name) .. " is on another surface now" }
+    return refused(sv, "the " .. tostring(car.name) .. " is on another surface now")
   end
 
   -- fuel and ammo: from the seat, or within reach
   if not sv.loaded_done and (task.fuel or task.ammo) then
     if c.vehicle ~= car then
       local reached = approach.ensure(task, c, car.position, c.reach_distance)
-      if type(reached) == "table" then return reached end
+      if type(reached) == "table" then return refused(sv, reached.detail or "couldn't get in range") end
       if reached ~= "ok" then return nil end
     end
     local err = load_items(c, car, task, sv)
-    if err then return { status = "failed", detail = err } end
+    if err then return refused(sv, err) end
     sv.loaded_done = true
   end
 
@@ -152,13 +172,14 @@ function M.tick(task)
           sv.left_seat = true
         end
         local reached = approach.ensure(task, c, car.position, c.reach_distance)
-        if type(reached) == "table" then return reached end
+        if type(reached) == "table" then return refused(sv, reached.detail or "couldn't get in range") end
         if reached ~= "ok" then return nil end
         sv.start_hp = sv.start_hp or hp
         -- shared mechanics (scripts/repair.lua): rechecks the vehicle now,
         -- drains the pack's durability; a started pack stays in the inventory
         local heal, res, why = repair.heal_tick(c, car, c.force)
         if heal then
+          sv.healed = (sv.healed or 0) + heal
           sv.used = (sv.used or 0) + res
           sv.pack_durability = sv.pack_durability or repair.pack_durability()
           local now = health(car)
@@ -203,9 +224,11 @@ function M.tick(task)
   local detail = string.format("%s at (%.1f, %.1f): %s; health %d/%d%s", car.name, car.position.x, car.position.y,
     table.concat(parts, "; "), math.floor((hp or 0) + 0.5), math.floor((max or 0) + 0.5),
     (sv.left_seat and sv.was_driver) and (c.vehicle == car and "; back at the wheel" or "; could not get back in") or "")
-  -- repair only: an incomplete repair fails (stops chained jobs); with fuel or
-  -- ammo delivered the job is done and the report says what is missing
-  return { status = incomplete and not task.fuel and not task.ammo and "failed" or "done", detail = detail }
+  -- an incomplete repair fails (stops chained jobs) unless fuel or ammo really
+  -- went in (more than 0 items): then the job is done and the report says
+  -- what is missing
+  local delivered = (sv.moved or 0) > 0
+  return { status = incomplete and not delivered and "failed" or "done", detail = detail }
 end
 
 return M

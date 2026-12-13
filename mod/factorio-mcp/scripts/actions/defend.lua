@@ -76,6 +76,15 @@ local function say_once(def, key, text)
   end
 end
 
+-- A structure the repair helper can't judge (unknown data): named once per duty.
+local function say_unjudgeable(def, e, why)
+  local where = ""
+  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
+  local name = "structure"
+  pcall(function() name = e.name end)
+  say_once(def, "warned_repair_unknown", string.format("I can't repair the %s%s: %s", name, where, why))
+end
+
 function M.start(task)
   local c = companion.require_companion()
   if not equipment.current_gun(c) and not vehicle_fight.in_vehicle(c) then
@@ -164,7 +173,7 @@ local function service(task, c, def)
 
   -- repair (shared mechanics, scripts/repair.lua: one tick, pack drained
   -- from the inventory, target rechecked right now)
-  local heal, res = repair.heal_tick(c, target, c.force)
+  local heal, res, why, unknown = repair.heal_tick(c, target, c.force)
   if res == "no_packs" then
     say_once(def, "warned_repair", "structures are damaged but I have no repair packs left")
     def.service = nil
@@ -173,6 +182,8 @@ local function service(task, c, def)
   if not heal then
     if res == "unreadable" then
       say_once(def, "warned_repair_unreadable", "I can't read my repair packs' durability, so I can't repair")
+    elseif res == "cant" and unknown then
+      say_unjudgeable(def, target, why)
     end
     def.service = nil
     return false
@@ -287,11 +298,16 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if e.valid and repair.is_damaged(e, c.force) then
-      def.service = e
-      def.service_kind = "repair"
-      task._approach = nil
-      return nil
+    if e.valid then
+      local damaged, why = repair.is_damaged(e, c.force)
+      if damaged then
+        def.service = e
+        def.service_kind = "repair"
+        task._approach = nil
+        return nil
+      end
+      -- damage or repairability can't be judged: not healed, said once
+      if why then say_unjudgeable(def, e, why) end
     end
   end
 

@@ -461,6 +461,81 @@ do -- a vehicle moved to another surface is neither loaded nor repaired
   main.remove({ name = "coal", count = 5 })
 end
 
+do -- the vehicle moves away or is destroyed after the first tick: refused, the work done is reported
+  local function run_until_lost(lose, x)
+    main.remove({ name = "repair-pack", count = main.get_item_count("repair-pack") })
+    main.insert({ name = "coal", count = 5 })
+    main.insert({ name = "repair-pack", count = 2 })
+    c.vehicle = nil
+    local v = make_tank(x, x)
+    v.health = 1000
+    local task = { fuel = { coal = 5 }, repair = true, target = { x = x, y = x } }
+    service.start(task)
+    local r = service.tick(task) -- loads the fuel and heals once
+    if not r then
+      lose(v)
+      r = service.tick(task)
+    end
+    return r
+  end
+  local r = run_until_lost(function(v) v.surface = { name = "elsewhere", index = 2 } end, 70)
+  check(r and r.status == "failed" and has(r.detail, "another surface") and has(r.detail, "fuel 5 coal")
+    and has(r.detail, "repaired 2 HP"),
+    "service_vehicle: moved to another surface after a tick -> failed, says what was done (" .. tostring(r and r.detail) .. ")")
+  local r2 = run_until_lost(function(v) v.valid = false end, 80)
+  check(r2 and r2.status == "failed" and has(r2.detail, "gone") and has(r2.detail, "fuel 5 coal")
+    and has(r2.detail, "repaired 2 HP"),
+    "service_vehicle: destroyed after a tick -> failed, says what was done (" .. tostring(r2 and r2.detail) .. ")")
+end
+
+do -- the repair walk fails after the fuel went in: failed, the fuel is still reported
+  main.remove({ name = "repair-pack", count = main.get_item_count("repair-pack") })
+  main.insert({ name = "coal", count = 5 })
+  main.insert({ name = "repair-pack", count = 1 })
+  c.vehicle = nil
+  local v = make_tank(110, 110)
+  v.health = 1000
+  local ap = require("scripts.actions.approach")
+  local real, calls = ap.ensure, 0
+  ap.ensure = function()
+    calls = calls + 1
+    if calls == 1 then return "ok" end
+    return { status = "failed", detail = "couldn't get in range: no path" }
+  end
+  local task = { fuel = { coal = 5 }, repair = true, target = { x = 110, y = 110 } }
+  service.start(task)
+  local r
+  for _ = 1, 10 do
+    r = service.tick(task)
+    if r then break end
+  end
+  ap.ensure = real
+  check(r and r.status == "failed" and has(r.detail, "no path") and has(r.detail, "fuel 5 coal"),
+    "service_vehicle: approach fails after loading -> failed, says the fuel went in (" .. tostring(r and r.detail) .. ")")
+  v.valid = false
+end
+
+do -- fuel + repair where no fuel fits and the repair can't happen: failed, says 0 moved
+  main.remove({ name = "repair-pack", count = main.get_item_count("repair-pack") })
+  main.insert({ name = "coal", count = 5 })
+  c.vehicle = nil
+  local v = make_tank(90, 90)
+  v.health = 1000
+  v._fuel.insert({ name = "wood", count = 50 })
+  v._fuel.insert({ name = "solid-fuel", count = 50 })
+  local task = { fuel = { coal = 5 }, repair = true, target = { x = 90, y = 90 } }
+  service.start(task)
+  local r
+  for _ = 1, 50 do
+    r = service.tick(task)
+    if r then break end
+  end
+  check(r and r.status == "failed" and has(r.detail, "fuel 0 coal") and has(r.detail, "NOT repaired"),
+    "service_vehicle: nothing loaded and repair incomplete -> failed (" .. tostring(r and r.detail) .. ")")
+  main.remove({ name = "coal", count = 5 })
+  v.valid = false
+end
+
 -- ------------------------------------------------------------------ armor grid
 do
   local grid_items = {}

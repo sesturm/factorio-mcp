@@ -219,10 +219,13 @@ end
 
 function M.tick(task)
   local c = companion.get()
-  if not c then
-    return { status = "failed", detail = "the companion character is gone" }
-  end
   local rp = task._rp
+  if not c then
+    -- keep what was done: failed, with the summary once something was scanned
+    local detail = "the companion character is gone"
+    if rp and rp.entries then detail = detail .. "; " .. finish(rp, nil, "the companion character is gone").detail end
+    return { status = "failed", detail = detail }
+  end
 
   if not rp.entries then
     local scope = rp.radius > 0 and scope_area(c, rp) or scope_point(task, c, rp)
@@ -273,6 +276,14 @@ function M.tick(task)
   -- moved to another surface (a teleported car): the coordinates mean nothing
   if not repair.same_surface(c, en.e) then
     en.state, en.why = "skipped", "it is on another surface"
+    rp.cur = nil
+    task._approach = nil
+    return nil
+  end
+  -- repaired meanwhile (another player, a robot): settled, no walk needed
+  local now_hp, now_max = repair.health_of(en.e)
+  if now_hp and repair.is_full(now_hp, now_max) then
+    en.state = "done"
     rp.cur = nil
     task._approach = nil
     return nil

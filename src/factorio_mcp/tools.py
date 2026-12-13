@@ -2195,8 +2195,10 @@ def register(app: MCPServer, game: Game) -> None:
     @tool("Service a vehicle (car, tank, locomotive...): fuel and ammo from your inventory into it, and repair it "
           "with repair packs. Without x, y: the vehicle you sit in, else ours within 10 tiles. Walks within reach; "
           "fuel and ammo also go in from the driver's seat; repairing is done on foot — a driver gets out, repairs "
-          "to full (or until the packs run out) and gets back in. With repair only, a vehicle left below full health "
-          "(no packs, packs ran out) fails the job; with fuel or ammo it is done and says NOT at full health.")
+          "to full (or until the packs run out) and gets back in. A vehicle left below full health (no packs, packs "
+          "ran out) fails the job unless fuel or ammo actually went in (more than 0 items): then it is done and says "
+          "NOT at full health. A refusal after earlier steps (vehicle gone or moved, can't reach it) still says "
+          "what was already loaded and repaired.")
     async def service_vehicle(
         x: float | None = None, y: float | None = None,
         fuel: Annotated[dict[str, int] | None, Field(description='e.g. {"coal": 50}')] = None,

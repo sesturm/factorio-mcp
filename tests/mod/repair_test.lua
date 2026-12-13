@@ -106,6 +106,7 @@ end
 
 local approached = {}
 local unreachable = {}
+local delayed = {} -- "x,y" -> approach ticks still pending (the walk takes time)
 package.loaded["scripts.companion"] = {
   require_companion = function() return c end,
   get = function() return c end,
@@ -124,6 +125,8 @@ package.loaded["scripts.actions.approach"] = {
   -- refuses to report "ok" while out of reach
   ensure = function(_, ch, pos, reach)
     approached[#approached + 1] = { x = pos.x, y = pos.y }
+    local key = pos.x .. "," .. pos.y
+    if (delayed[key] or 0) > 0 then delayed[key] = delayed[key] - 1; return nil end
     for _, u in ipairs(unreachable) do
       if u.x == pos.x and u.y == pos.y then return { status = "failed", detail = "couldn't get in range: no path" } end
     end
@@ -396,7 +399,7 @@ end
 do
   package.loaded["scripts.equipment"] = { current_gun = function() return "pistol" end }
   package.loaded["scripts.actions.walk"] = { begin = function() end, step = function() return "arrived" end }
-  package.loaded["scripts.chat"] = { say = function() end }
+  package.loaded["scripts.chat"] = { say = function(m) _G.said = (_G.said or "") .. m.text .. "\n" end }
   package.loaded["scripts.events"] = { push = function() end }
   package.loaded["scripts.actions.vehicle_fight"] = { in_vehicle = function() return nil end }
   local defend = require("scripts.actions.defend")
@@ -415,6 +418,56 @@ do
   check(main.count_of("repair-pack") == 2 and math.abs(main[1].durability - 250) < 1e-6,
     "defend_area: 100 HP drained 50 durability from the pack (prototype numbers)")
 end
+do -- defend_area names a damaged structure it can't judge (once), and doesn't heal it
+  local defend = require("scripts.actions.defend")
+  _G.said = nil
+  local main = packs(2)
+  character(main, 0, 0)
+  c.get_inventory = function() return nil end
+  local odd = entity({ name = "odd-chest", type = "container", x = 2, y = 0, health = 100, max = 200, no_modifier = true })
+  local task = { radius = 10, center = { x = 0, y = 0 } }
+  defend.start(task)
+  for _ = 1, 400 do
+    game.tick = game.tick + 1
+    defend.tick(task)
+  end
+  local _, n = string.gsub(_G.said or "", "repair speed can't be read", "")
+  check(odd.health == 100 and n == 1 and has(_G.said, "odd-chest"),
+    "defend_area: an unjudgeable damaged structure is named once with the reason, not healed (" .. tostring(_G.said) .. ")")
+  local _, r, why, unknown = rep.heal_tick(c, odd, pf)
+  local zero = entity({ name = "zero-wall", type = "wall", x = 3, y = 0, health = 10, max = 350, modifier = 0 })
+  local _, r0, _, unknown0 = rep.heal_tick(c, zero, pf)
+  check(r == "cant" and has(why, "repair speed") and unknown == true and r0 == "cant" and not unknown0,
+    "heal_tick: passes on whether a refusal is unknown data")
+end
+
+do -- the character is lost after some heals: failed, but the report keeps what was done
+  character(packs(5), 0, 0)
+  local a = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 100, max = 200 })
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 }, 100, function(i) if i == 6 then c = nil end end)
+  check(r and r.status == "failed" and has(r.detail, "the companion character is gone")
+    and has(r.detail, "restored 10 HP") and has(r.detail, "iron-chest@(2.0, 0.0) 100→110/200"),
+    "repair: character gone mid-job -> failed with the summary (" .. tostring(r and r.detail) .. ")")
+  character(packs(5), 0, 0)
+  local t = { target = { x = 0, y = 0 }, radius = 5 }
+  job.start(t)
+  c = nil
+  local ok, r2 = pcall(job.tick, t)
+  check(ok and r2 and r2.status == "failed" and r2.detail == "the companion character is gone",
+    "repair: character gone before the scan -> failed, no Lua error")
+end
+
+do -- the current target got repaired by someone else during the walk: done, not skipped
+  character(packs(5), 0, 0)
+  local a = entity({ name = "iron-chest", type = "container", x = 4, y = 0, health = 100, max = 200 })
+  unreachable = { { x = 4, y = 0 } }
+  delayed = { ["4,0"] = 3 }
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 }, 100, function(i) if i == 2 then a.health = 200 end end)
+  unreachable, delayed = {}, {}
+  check(r and r.status == "done" and not has(r.detail, "skipped"),
+    "repair: target full before the approach ends -> settled as done (" .. tostring(r and r.detail) .. ")")
+end
+
 
 -- -------------------------------------- review round (PR #85)
 do -- repair_speed_modifier 0 or unreadable refuses (fail safe), positive ones (walls 2) work

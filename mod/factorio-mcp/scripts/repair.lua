@@ -127,10 +127,10 @@ end
 -- Repair numbers for target e: hp_per_durability, heal_per_tick,
 -- pack_durability (for "packs used" reports) and source ("prototype" or
 -- "fallback"); nil and the reason when e's repair speed modifier is 0 or
--- can't be read (fail safe: no guessed speed).
+-- can't be read (fail safe: no guessed speed), plus true when unreadable.
 function M.numbers(e)
-  local modifier, why = speed_modifier(e)
-  if not modifier then return nil, why end
+  local modifier, why, unknown = speed_modifier(e)
+  if not modifier then return nil, why, unknown end
   local durability, speed = pack_proto_numbers()
   local pack_durability = durability or M.FALLBACK_HP_PER_PACK
   if speed then
@@ -173,11 +173,12 @@ end
 -- Returns healed HP and durability used, or nil and a reason:
 --   "full"       e is at full health
 --   "no_packs"   no repair pack in the main inventory
---   "cant"       e can't be repaired (third value: why)
+--   "cant"       e can't be repaired (third value: why; fourth: true when
+--                the reason is unknown data, see can_repair)
 --   "unreadable" the pack's durability can't be read or drained
 function M.heal_tick(c, e, force, numbers)
-  local ok, why = M.can_repair(e, force)
-  if not ok then return nil, "cant", why end
+  local ok, why, unknown = M.can_repair(e, force)
+  if not ok then return nil, "cant", why, unknown end
   if not M.same_surface(c, e) then return nil, "cant", "it is on another surface" end
   local hp, max = M.health_of(e)
   if M.is_full(hp, max) then return nil, "full" end
@@ -186,9 +187,9 @@ function M.heal_tick(c, e, force, numbers)
   local left = nil
   pcall(function() left = st.durability end)
   if type(left) ~= "number" or left <= 0 then return nil, "unreadable" end
-  local n, nwhy = numbers, nil
-  if not n then n, nwhy = M.numbers(e) end
-  if not n then return nil, "cant", nwhy end
+  local n, nwhy, nunknown = numbers, nil, nil
+  if not n then n, nwhy, nunknown = M.numbers(e) end
+  if not n then return nil, "cant", nwhy, nunknown end
   local heal = math.min(n.heal_per_tick, max - hp, left * n.hp_per_durability)
   local used = heal / n.hp_per_durability
   -- drain first: a pack that can't be drained heals nothing
