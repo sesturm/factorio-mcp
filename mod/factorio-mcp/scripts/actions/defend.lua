@@ -1,6 +1,7 @@
 -- defend_area: persistent garrison duty around an anchor. Priorities:
 -- 1) shoot enemies that enter the area, 2) refill ammo turrets, 3) repair
--- damaged structures (consumes repair packs). Runs until cancelled/replaced.
+-- damaged structures (repair packs, scripts/repair.lua). Runs until
+-- cancelled/replaced.
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local equipment = require("scripts.equipment")
@@ -9,6 +10,7 @@ local walk = require("scripts.actions.walk")
 local chat = require("scripts.chat")
 local events = require("scripts.events")
 local vehicle_fight = require("scripts.actions.vehicle_fight")
+local repair = require("scripts.repair")
 
 local M = {}
 
@@ -18,8 +20,6 @@ local SCAN_INTERVAL_TICKS = 120
 local ENEMY_TYPES = { "unit", "unit-spawner", "turret" }
 local TURRET_LOW_AMMO = 5
 local TURRET_TOP_UP = 10
-local HEAL_PER_TICK = 3
-local HP_PER_REPAIR_PACK = 150
 
 local function dist_sq(a, b)
   local dx, dy = a.x - b.x, a.y - b.y
@@ -74,6 +74,15 @@ local function say_once(def, key, text)
     pcall(chat.say, { text = text })
     pcall(events.push, "supply_warning", text)
   end
+end
+
+-- A structure the repair helper can't judge (unknown data): named once per duty.
+local function say_unjudgeable(def, e, why)
+  local where = ""
+  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
+  local name = "structure"
+  pcall(function() name = e.name end)
+  say_once(def, "warned_repair_unknown", string.format("I can't repair the %s%s: %s", name, where, why))
 end
 
 function M.start(task)
@@ -162,26 +171,26 @@ local function service(task, c, def)
     return false
   end
 
-  -- repair
-  if c.get_item_count("repair-pack") == 0 then
+  -- repair (shared mechanics, scripts/repair.lua: one tick, pack drained
+  -- from the inventory, target rechecked right now)
+  local heal, res, why, unknown = repair.heal_tick(c, target, c.force)
+  if res == "no_packs" then
     say_once(def, "warned_repair", "structures are damaged but I have no repair packs left")
     def.service = nil
     return false
   end
-  def.warned_repair = nil
-  local max_health = nil
-  pcall(function() max_health = target.max_health end)
-  if not max_health or (target.health or 0) >= max_health then
+  if not heal then
+    if res == "unreadable" then
+      say_once(def, "warned_repair_unreadable", "I can't read my repair packs' durability, so I can't repair")
+    elseif res == "cant" and unknown then
+      say_unjudgeable(def, target, why)
+    end
     def.service = nil
     return false
   end
-  target.health = math.min(max_health, target.health + HEAL_PER_TICK)
-  def.heal_debt = (def.heal_debt or 0) + HEAL_PER_TICK
-  if def.heal_debt >= HP_PER_REPAIR_PACK then
-    def.heal_debt = def.heal_debt - HP_PER_REPAIR_PACK
-    c.remove_item({ name = "repair-pack", count = 1 })
-  end
-  if target.health >= max_health then
+  def.warned_repair = nil
+  local hp, max = repair.health_of(target)
+  if not hp or repair.is_full(hp, max) then
     def.repairs = (def.repairs or 0) + 1
     def.service = nil
   end
@@ -289,18 +298,16 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if e.valid and e.type ~= "character" then
-      local hp, max = nil, nil
-      pcall(function()
-        hp = e.health
-        max = e.max_health
-      end)
-      if hp and max and hp < max then
+    if e.valid then
+      local damaged, why = repair.is_damaged(e, c.force)
+      if damaged then
         def.service = e
         def.service_kind = "repair"
         task._approach = nil
         return nil
       end
+      -- damage or repairability can't be judged: not healed, said once
+      if why then say_unjudgeable(def, e, why) end
     end
   end
 

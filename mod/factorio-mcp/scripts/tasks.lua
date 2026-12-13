@@ -51,6 +51,7 @@ local runners = {
   say = require("scripts.actions.say"),
   measure_belt = require("scripts.belts").measure,
   pick_up = require("scripts.actions.pickup"),
+  repair = require("scripts.actions.repair"),
   service_vehicle = require("scripts.actions.vehicle_service"),
   set_chest_limit = configure.set_chest_limit,
   set_logistic_request = configure.set_logistic_request,
