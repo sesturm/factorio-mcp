@@ -2,6 +2,12 @@
 
 Written by the release workflow for every release after 0.3.8; see "Releases" in [README.md](README.md#releases). Each entry is also the note of its GitHub release.
 
+## [v0.4.1](https://github.com/sesturm/factorio-mcp/compare/v0.4.0...v0.4.1) (2026-12-13)
+
+### Bug Fixes
+
+- run vision update again (one on_nth_tick handler per interval) (#[79](https://github.com/sesturm/factorio-mcp/issues/79)) ([fb4bef1](https://github.com/sesturm/factorio-mcp/commit/fb4bef179fa8be5ee8993bae3134444ca8f79e67)) (#78)
+
 ## [v0.4.0](https://github.com/sesturm/factorio-mcp/compare/v0.3.8...v0.4.0) (2026-12-07)
 
 ### Features
