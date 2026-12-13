@@ -12,8 +12,9 @@ function M.inside(pos, area)
 end
 
 -- The nearest free spot right beside one of the area's four sides (the side
--- `near` is closest to first), or nil when every side is blocked.
-function M.outside(surface, area, near)
+-- `near` is closest to first), or nil when every side is blocked. `accept`
+-- (optional) can turn a found spot down.
+function M.outside(surface, area, near, accept)
   local cx, cy = (area[1][1] + area[2][1]) / 2, (area[1][2] + area[2][2]) / 2
   local candidates = {
     { cx, area[2][2] + 0.7 }, { cx, area[1][2] - 0.7 }, { area[2][1] + 0.7, cy }, { area[1][1] - 0.7, cy },
@@ -23,7 +24,7 @@ function M.outside(surface, area, near)
   end)
   for _, cand in ipairs(candidates) do
     local free = surface.find_non_colliding_position("character", { x = cand[1], y = cand[2] }, 2, 0.25)
-    if free and not M.inside(free, area) then return free end
+    if free and not M.inside(free, area) and (not accept or accept(free)) then return free end
   end
   return nil
 end

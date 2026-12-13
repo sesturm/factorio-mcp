@@ -36,6 +36,11 @@ _G.prototypes = {
     ["stone-furnace"] = { name = "stone-furnace", type = "furnace", collision_mask = BUILDING_MASK,
       tile_width = 2, tile_height = 2,
       collision_box = { left_top = { x = -0.9, y = -0.9 }, right_bottom = { x = 0.9, y = 0.9 } } },
+    ["stone-wall"] = { name = "stone-wall", type = "wall", collision_mask = BUILDING_MASK,
+      tile_width = 1, tile_height = 1,
+      collision_box = { left_top = { x = -0.49, y = -0.49 }, right_bottom = { x = 0.49, y = 0.49 } } },
+    ["small-biter"] = { name = "small-biter", type = "unit", collision_mask = CHAR_MASK,
+      collision_box = { left_top = { x = -0.2, y = -0.2 }, right_bottom = { x = 0.2, y = 0.2 } } },
     ["transport-belt"] = { name = "transport-belt", type = "transport-belt", collision_mask = BELT_MASK,
       tile_width = 1, tile_height = 1,
       collision_box = { left_top = { x = -0.4, y = -0.4 }, right_bottom = { x = 0.4, y = 0.4 } } },
@@ -360,6 +365,171 @@ do
   check(st and st.x - 3.7 > 0.3, string.format("flush walker: the path starts clear of the furnace's edge (x %.2f)",
     st and st.x or 0))
   check(#teleports == 0, "flush walker: it walked clear (no move needed)")
+end
+
+-- a step that stops at whatever it walks into (flush against it, like the engine)
+local function step_solid(c)
+  local ws = c.walking_state
+  if not ws.walking then return end
+  local u = UNIT[ws.direction]
+  local from = c.position
+  local function at(t) return { x = from.x + u[1] * 0.15 * t, y = from.y + u[2] * 0.15 * t } end
+  if char_fits(at(1)) then c.position = at(1) return end
+  local lo, hi = 0, 1
+  for _ = 1, 30 do
+    local m = (lo + hi) / 2
+    if char_fits(at(m)) then lo = m else hi = m end
+  end
+  c.position = at(lo)
+end
+
+local function furnace_gap(p) -- distance from the character's box to the test furnace at (3, 4)
+  local dx = math.max(2.1 - (p.x + 0.2), (p.x - 0.2) - 3.9, 0)
+  local dy = math.max(3.1 - (p.y + 0.2), (p.y - 0.2) - 4.9, 0)
+  return math.max(dx, dy)
+end
+
+-- 3a. flush mid-walk (a straight hop into a furnace): the stuck re-path steps clear first
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 0.5, 4)
+  builder = c
+  local task = { target = { x = 8.5, y = 4 } }
+  walk.start(task)
+  game.tick = game.tick + 1
+  walk.tick(task)
+  walk.on_path_finished({ id = 1001, path = nil }) -- no path: a short hop is walked straight
+  for _ = 1, 30 * 60 do
+    game.tick = game.tick + 1
+    walk.tick(task)
+    step_solid(c)
+    if #requests >= 2 then break end
+  end
+  local st = requests[2] and requests[2].start
+  check(st and furnace_gap(st) > 0.2, string.format(
+    "stuck mid-walk: the re-path starts clear of the furnace, not flush against it (gap %.3f)", st and furnace_gap(st) or -1))
+end
+
+-- 3b. a biter touching the character is no reason to step aside (it moves; combat walks stay put)
+do
+  reset()
+  requests = {}
+  local c = character("Builder", 30.5, 30.5)
+  builder = c
+  surface.create_entity({ name = "small-biter", position = { x = 30.9, y = 30.5 } })
+  local task = { target = { x = 40.5, y = 30.5 } }
+  walk.start(task)
+  game.tick = game.tick + 1
+  walk.tick(task)
+  check(#requests == 1 and requests[1].start.x == 30.5 and #teleports == 0,
+    "a biter touching the character: no escape step, no teleport, the path is asked for at once")
+end
+
+-- 3c. flush (not overlapping) and unable to walk away: never moved, the job fails naming the entity
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  local r
+  for _ = 1, 10 * 60 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c, true)
+    if r or #requests > 0 then break end
+  end
+  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #teleports == 0,
+    "flush and held: not teleported, fails naming the furnace ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 3d. inside, held, and the spot got built on meanwhile: no teleport into it
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 3.2, 4.1)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  local r
+  for i = 1, 10 * 60 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c, true)
+    if i == 5 and task._walk.escape then
+      surface.create_entity({ name = "stone-wall", position = { x = task._walk.escape.spot.x, y = task._walk.escape.spot.y } })
+    end
+    if r or #requests > 0 then break end
+  end
+  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #teleports == 0,
+    "inside and held, spot built on meanwhile: no teleport, fails naming the furnace ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 3e. inside, held, and a wall between the character and the spot: no teleport through it
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  surface.create_entity({ name = "stone-wall", position = { x = 4.6, y = 4 } })
+  local c = character("Builder", 3.2, 4.1)
+  builder = c
+  local real = surface.find_non_colliding_position
+  surface.find_non_colliding_position = function() return { x = 5.6, y = 4 } end -- beyond the wall
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  local r
+  for _ = 1, 10 * 60 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c, true)
+    if r or #requests > 0 then break end
+  end
+  surface.find_non_colliding_position = real
+  check(r and r.status == "failed" and #teleports == 0,
+    "inside and held, a wall between it and the spot: no teleport through the wall ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 3f. the only "free" spot is the flush position itself: no claim of having stepped clear
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local real = surface.find_non_colliding_position
+  surface.find_non_colliding_position = function() return { x = c.position.x, y = c.position.y } end
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  local r
+  for _ = 1, 600 do
+    game.tick = game.tick + 1
+    r = walk.tick(task)
+    step_char(c)
+    if r or #requests > 0 then break end
+  end
+  surface.find_non_colliding_position = real
+  check(r and r.status == "failed" and r.detail:find("stone-furnace", 1, true) ~= nil and #requests == 0,
+    "no spot with a gap: fails naming the furnace instead of 'stepped clear' ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 3g. escapes are bounded per walk: after 3 the request goes out from where it stands
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  task._walk.escapes = 3
+  game.tick = game.tick + 1
+  walk.tick(task)
+  check(#requests == 1 and requests[1].start.x == 4.1, "after 3 escapes in one walk no further escape is started")
 end
 
 -- 2c. a free start position walks as before (no extra step)
