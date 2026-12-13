@@ -83,6 +83,16 @@ local function ammo_for(c, t)
   return nil, unknown
 end
 
+-- Repairs held because the packs couldn't be read: until the pack count
+-- changes or the retry time is up.
+local function repairs_held(def, c)
+  local hold = def.repair_hold
+  if not hold then return false end
+  if game.tick < hold.until_tick and repair.pack_count(c) == hold.packs then return true end
+  def.repair_hold = nil
+  return false
+end
+
 local function where_of(e)
   local name, where = "structure", ""
   pcall(function() name = e.name end)
@@ -98,15 +108,17 @@ local function skip_key(e)
   return key or "?"
 end
 
--- Leave e out of the service scan for SERVICE_RETRY_TICKS.
-local function skip_for_now(def, e)
+-- Leave e out of the service scan for SERVICE_RETRY_TICKS, for one kind
+-- of service ("turret" refill or "repair") only: a turret whose refill took
+-- nothing is still repaired, one whose repair was refused still refilled.
+local function skip_for_now(def, kind, e)
   def.skip = def.skip or {}
-  def.skip[skip_key(e)] = game.tick + SERVICE_RETRY_TICKS
+  def.skip[kind .. ":" .. tostring(skip_key(e))] = game.tick + SERVICE_RETRY_TICKS
 end
 
-local function skipped(def, e)
+local function skipped(def, kind, e)
   if not def.skip then return false end
-  local key = skip_key(e)
+  local key = kind .. ":" .. tostring(skip_key(e))
   local until_tick = def.skip[key]
   if not until_tick then return false end
   if game.tick >= until_tick then
@@ -200,7 +212,7 @@ local function service(task, c, def)
       pcall(chat.say, { text = text })
       pcall(events.push, "supply_warning", text)
     end
-    skip_for_now(def, target)
+    skip_for_now(def, def.service_kind, target)
     def.service = nil
     task._approach = nil
     return false
@@ -223,7 +235,7 @@ local function service(task, c, def)
       end
     end
     -- nothing went in: the next scan decides again (no ammo -> not picked)
-    if inserted == 0 then skip_for_now(def, target) end
+    if inserted == 0 then skip_for_now(def, "turret", target) end
     def.service = nil
     return false
   end
@@ -237,16 +249,23 @@ local function service(task, c, def)
     return false
   end
   if not heal then
-    if res ~= "full" then skip_for_now(def, target) end
     if res == "unreadable" then
+      -- the packs' fault, not the target's: hold all repairs until the
+      -- packs change or the retry time is up (no wandering from target to
+      -- target healing nothing)
+      def.repair_hold = { until_tick = game.tick + SERVICE_RETRY_TICKS, packs = repair.pack_count(c) }
       say_once(def, "warned_repair_unreadable", "I can't read my repair packs' durability, so I can't repair")
-    elseif res == "cant" and unknown then
+    elseif res == "cant" then
+      skip_for_now(def, "repair", target) -- this target only
+    end
+    if res == "cant" and unknown then
       say_unjudgeable(def, target, why)
     end
     def.service = nil
     return false
   end
   def.warned_repair = nil
+  def.warned_repair_unreadable = nil
   local hp, max = repair.health_of(target)
   if not hp or repair.is_full(hp, max) then
     def.repairs = (def.repairs or 0) + 1
@@ -335,7 +354,7 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if t.valid and not skipped(def, t) then
+    if t.valid and not skipped(def, "turret", t) then
       local count = 0
       pcall(function()
         local inv = t.get_inventory(defines.inventory.turret_ammo)
@@ -367,13 +386,14 @@ function M.tick(task)
     position = def.anchor,
     radius = task.radius,
   }), c.surface, c.force)) do
-    if e.valid and not skipped(def, e) then
+    if e.valid and not skipped(def, "repair", e) then
       local damaged, why = repair.is_damaged(e, c.force)
       if damaged and repair.pack_count(c) == 0 then
         -- nothing to repair with: said once, no walking to it
         say_once(def, "warned_repair", "structures are damaged but I have no repair packs left")
         break
       end
+      if damaged and repairs_held(def, c) then break end -- packs unreadable, said once
       if damaged then
         def.service = e
         def.service_kind = "repair"

@@ -300,6 +300,61 @@ do -- no repair packs: damage is reported once, no walking to every damaged wall
   check(wall.health == 350, "packs added later: the wall is repaired")
 end
 
+do -- unreadable repair packs: a pack problem, not the wall's; no wandering from wall to wall
+  _G.said, approached, unreachable = nil, {}, {}
+  character({ packs(5) })
+  main[1].durability = nil -- the game wouldn't tell us
+  local w1 = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local w2 = entity({ name = "stone-wall", type = "wall", x = 4, y = 0, health = 50, max = 350, modifier = 2 })
+  local task = guard(600)
+  check(approaches_to(-3, 0) + approaches_to(4, 0) == 1,
+    "unreadable packs: one wall tried, then repairs held (" .. approaches_to(-3, 0) + approaches_to(4, 0) .. " walks)")
+  check(count_of(_G.said, "can't read my repair packs") == 1, "unreadable packs: said once (" .. tostring(_G.said) .. ")")
+  -- the packs change (readable again, one more): repairs resume at once
+  main[1].durability = PACK_DURABILITY
+  main[1].count = 6
+  guard(600, task)
+  check(w1.health == 350 and w2.health == 350, "pack state changed: both walls repaired")
+end
+
+do -- unreadable packs that don't change: tried again after the skip time, not before
+  _G.said, approached, unreachable = nil, {}, {}
+  character({ packs(5) })
+  main[1].durability = nil
+  entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local task = guard(1700)
+  local before = approaches_to(-3, 0)
+  guard(400, task)
+  local after = approaches_to(-3, 0)
+  guard(1300, task)
+  check(before == 1 and after == 2 and approaches_to(-3, 0) == 2,
+    "unchanged unreadable packs: retried once after 30 s, then held again (" .. before .. "/" .. after .. ")")
+end
+
+do -- a turret whose repair is refused still gets refilled
+  _G.said, approached, unreachable = nil, {}, {}
+  character({ packs(5) })
+  local t = turret(3, 0)
+  t.health = 100
+  t.surface = { index = 2, name = "elsewhere" } -- heal_tick refuses it ("another surface")
+  local task = guard(300)
+  check(t.health == 100 and approaches_to(3, 0) == 1, "refused repair: tried once, not healed")
+  main.add("firearm-magazine", 20)
+  guard(300, task)
+  check(t.ammo == 10, "refused repair: the turret is still refilled within the skip time (" .. t.ammo .. ")")
+end
+
+do -- a turret whose refill took nothing is still repaired
+  _G.said, approached, unreachable = nil, {}, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  local t = turret(3, 0)
+  t.health = 100
+  t.insert = function() return 0 end -- can_insert says yes, the insert takes nothing
+  guard(600)
+  check(t.health == 400 and t.ammo == 0 and main.get_item_count("firearm-magazine") == 20,
+    "refill took nothing: the turret is still repaired, no ammo lost (" .. t.health .. ")")
+end
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)
