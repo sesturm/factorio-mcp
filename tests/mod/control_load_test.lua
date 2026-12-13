@@ -30,7 +30,7 @@ _G.defines = {
 _G.remote = { add_interface = function() end }
 _G.commands = { add_command = function() end }
 
-local registered = { events = {}, nth = {}, init = 0, load = 0 }
+local registered = { events = {}, nth = {}, nth_count = {}, init = 0, load = 0 }
 _G.script = {
   on_init = function() registered.init = registered.init + 1 end,
   on_configuration_changed = function() registered.init = registered.init + 1 end,
@@ -44,7 +44,13 @@ _G.script = {
     end
     registered.events[#registered.events + 1] = { names = names, filters = filters }
   end,
-  on_nth_tick = function(n) registered.nth[n] = true end,
+  -- the engine keeps ONE handler per interval: a second on_nth_tick(n, f)
+  -- replaces the first (#78: the combat flush silently replaced the vision
+  -- update), so the stub keeps the last one and counts the calls
+  on_nth_tick = function(n, fn)
+    registered.nth[n] = fn
+    registered.nth_count[n] = (registered.nth_count[n] or 0) + 1
+  end,
   active_mods = { ["factorio-mcp"] = "test", base = "2.0" },
 }
 
@@ -64,7 +70,62 @@ if ok then
   check(damaged, "control.lua registers on_entity_damaged")
   check(died, "control.lua registers on_entity_died")
   check(both_unfiltered, "no handler is registered with an event filter table (the 0.2.16 crash class)")
-  check(registered.nth[30] == true, "the 30-tick combat flush is registered")
+  check(registered.nth[30] ~= nil, "a 30-tick handler is registered")
+
+  -- #78: one registration per interval and per event, or the later one wins
+  for n, count in pairs(registered.nth_count) do
+    check(count == 1, "on_nth_tick(" .. tostring(n) .. ") is registered once (got " .. count .. ")")
+  end
+  local seen_events = {}
+  for _, r in ipairs(registered.events) do
+    for _, n in ipairs(r.names) do seen_events[n] = (seen_events[n] or 0) + 1 end
+  end
+  for n, count in pairs(seen_events) do
+    check(count == 1, "on_event(" .. n .. ") is registered once (got " .. count .. ")")
+  end
+
+  -- #78: the 30-tick handler runs the vision update, the status labels and
+  -- the combat flush, and one failing part does not stop the others
+  local vision = require("scripts.vision")
+  local status = require("scripts.status")
+  local events = require("scripts.events")
+  local companion = require("scripts.companion")
+  local orig = { vu = vision.update, ul = status.update_labels, fc = events.flush_combat, ce = companion.entities }
+  local ran = {}
+  vision.update = function() ran.vision = true; error("vision boom") end
+  status.update_labels = function() ran.labels = true; error("labels boom") end
+  events.flush_combat = function() ran.combat = true; error("combat boom") end
+  local tick_ok, tick_err = pcall(registered.nth[30], { tick = 30, nth_tick = 30 })
+  check(tick_ok, "the 30-tick handler never raises" .. (tick_ok and "" or (": " .. tostring(tick_err))))
+  check(ran.vision and ran.labels and ran.combat,
+    "the 30-tick handler runs vision update, status labels and combat flush, each guarded")
+  vision.update, status.update_labels, events.flush_combat = orig.vu, orig.ul, orig.fc
+
+  -- #78: a character that walks into a new chunk gets it, and the chart
+  -- radius around it, marked known on the next vision tick
+  _G.settings = { global = { ["factorio-mcp-chart-radius"] = { value = 2 } } }
+  local force = { index = 1, name = "player" }
+  function force.is_chunk_charted() return false end
+  local surface = { index = 1, name = "nauvis" }
+  function surface.request_to_generate_chunks() end
+  local walker = { valid = true, position = { x = 10, y = 10 }, force = force, surface = surface }
+  companion.entities = function() return { walker } end
+  registered.nth[30]({ tick = 60, nth_tick = 30 })
+  local far = { x = 32 * 12 + 5, y = -32 * 7 + 5 } -- chunk (12,-7), outside the first chart radius
+  check(not vision.is_known(surface, force, far), "vision tick: chunk (12,-7) is unknown before the walk")
+  walker.position = far
+  registered.nth[30]({ tick = 90, nth_tick = 30 })
+  check(vision.is_known(surface, force, far), "vision tick: the chunk the character walked into is known")
+  local all = true
+  for dx = -2, 2 do
+    for dy = -2, 2 do
+      if not vision.is_known(surface, force, { x = far.x + 32 * dx, y = far.y + 32 * dy }) then all = false end
+    end
+  end
+  check(all, "vision tick: the chart radius (2 chunks) around the new chunk is known")
+  check(not vision.is_known(surface, force, { x = far.x + 32 * 3, y = far.y }),
+    "vision tick: a chunk beyond the chart radius stays unknown")
+  companion.entities = orig.ce
 
   local rpc = require("scripts.rpc")
   check(rpc.handlers["ping"] ~= nil, "ping is registered")
