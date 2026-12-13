@@ -106,9 +106,12 @@ function M.place.tick(task)
   if type(aside) == "table" then return aside end
   if aside ~= "ok" then return nil end
 
-  -- Another character in the footprint refuses before any tree is felled
-  -- (no partial work on a refusal); checked again right before placing.
-  -- Not for a refresh (same building, same footprint).
+  -- Another character in the footprint: checked before each clearing step
+  -- (every tick, ahead of clear_natural) and again right before placing.
+  -- One already there stops the job before anything is felled; one that
+  -- walks in while trees are felled stops it at the next check, and what
+  -- was felled stays felled. Not for a refresh (same building, same
+  -- footprint).
   if not refresh_of(c, task, placement.occupant(c, task._entity_name, task.position, task.direction)) then
     local in_way = placement.character_in_way(c, task._entity_name, task.position, task.direction)
     if in_way then

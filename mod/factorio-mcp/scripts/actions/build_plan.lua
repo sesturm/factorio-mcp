@@ -329,6 +329,7 @@ end
 -- result when the plan is over (or stop_on_error tripped), else nil.
 local function advance(task, ok, why)
   local i = task._index
+  task._clear = nil -- a step's pending felling never carries over to the next step
   if not ok then
     task._failures[#task._failures + 1] = { index = i, why = why }
   end
@@ -401,8 +402,11 @@ function M.tick(task)
   if aside ~= "ok" then return nil end
 
   -- fell trees/rocks in the footprint first (vanilla hand-mining time each)
-  -- Another character in the footprint refuses before any tree is felled
-  -- (no partial work on a refusal); checked again right before placing.
+  -- Another character in the footprint: checked before each clearing step
+  -- (every tick, ahead of clear_natural) and again right before placing.
+  -- One already there fails the step before anything is felled; one that
+  -- walks in while trees are felled fails it at the next check, and what
+  -- was felled stays felled.
   local early = placement.character_in_way(c, entity_name, step.position, step.direction)
   if early then
     return advance(task, false, string.format("can't place %s at (%.1f, %.1f) — %s",

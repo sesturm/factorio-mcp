@@ -230,7 +230,8 @@ end
 -- Returns the entity, nil when nothing is there, or UNKNOWN when the scan
 -- itself can't run (then the spot is neither free nor known to be blocked).
 local UNKNOWN = "unknown"
-local function solid_at(c, pos, ignore)
+local function solid_at(c, pos, ignore, half)
+  half = half or CHAR_HALF
   local found
   local ok = pcall(function()
     local mine = prototypes.entity["character"].collision_mask.layers
@@ -247,7 +248,7 @@ local function solid_at(c, pos, ignore)
             if mine[layer] then solid = true break end
           end
         end
-        if solid and (not bb or box_meets(bb, pos, CHAR_HALF)) then found = e return end
+        if solid and (not bb or box_meets(bb, pos, half)) then found = e return end
       end
     end
   end)
@@ -300,6 +301,8 @@ local give_up
 local MAX_ESCAPES = 3 -- per walk; after that the pathfinder's answer stands
 
 local MAX_UNREAD_TICKS = 3 -- an unreadable start check is tried this often, then the walk goes on
+local UNREAD_NOTE = "the check whether I stood against something couldn't be read"
+local OVERLAP_HALF = 0.2 - 0.01 -- really inside a box, not merely against it
 
 escape_needed = function(state, c)
   if (state.escapes or 0) >= MAX_ESCAPES then return false end
@@ -318,12 +321,6 @@ local function describe(c, e)
   return "something solid"
 end
 
--- Is the character really inside e's box (not merely against it)?
-local function inside(e, pos)
-  local bb
-  pcall(function() bb = e.bounding_box end)
-  return bb ~= nil and box_meets(bb, pos, 0.2 - 0.01)
-end
 
 -- An escape that didn't work: the request goes out from where the character
 -- stands (as after MAX_ESCAPES), and the walk goes on with the usual no-path
@@ -361,7 +358,7 @@ local function escape(state, c)
         c.walking_state = { walking = false }
         return "walking" -- stand and look again next tick
       end
-      state.unread_note = "the check whether I stood against something couldn't be read"
+      state.unread_note = UNREAD_NOTE
       e = nil
     end
     if not e then
@@ -405,10 +402,22 @@ function M.step(state, c, task_id)
 
   if dist_sq(pos, state.target) <= state.arrive_within * state.arrive_within then
     -- a start inside a building steps clear first, even with the goal this close
-    if not state.inside_checked then
+    if not state.inside_checked and state.phase ~= "escape" then
+      -- every non-moving solid entity is checked for a real overlap (not
+      -- just the first one touching), whatever order the scan returns
+      local e = solid_at(c, pos, nil, OVERLAP_HALF)
+      if e == UNKNOWN and (state.unread or 0) + 1 < MAX_UNREAD_TICKS then
+        state.unread = (state.unread or 0) + 1
+        c.walking_state = { walking = false }
+        return nil -- look again next tick
+      end
       state.inside_checked = true
-      local e = blocker_at(c, pos)
-      if e and inside(e, pos) and (state.escapes or 0) < MAX_ESCAPES then state.phase = "escape" end
+      if e == UNKNOWN then
+        state.unread = (state.unread or 0) + 1
+        state.unread_note = UNREAD_NOTE
+      elseif e and (state.escapes or 0) < MAX_ESCAPES then
+        state.phase = "escape"
+      end
     end
     if state.phase ~= "escape" then
       c.walking_state = { walking = false }

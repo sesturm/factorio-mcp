@@ -837,6 +837,68 @@ do
   end
 end
 
+-- 6a. goal within tolerance, start check unreadable: the same bounded retry and note, then arrive
+do
+  reset()
+  requests = {}
+  local c = character("Builder", 30.5, 30.5)
+  builder = c
+  local real = surface.find_entities_filtered
+  surface.find_entities_filtered = function(f)
+    if f.area then
+      local cx, cy = (f.area[1][1] + f.area[2][1]) / 2, (f.area[1][2] + f.area[2][2]) / 2
+      if (cx - 30.5) ^ 2 + (cy - 30.5) ^ 2 < 0.01 then error("unreadable") end
+    end
+    return real(f)
+  end
+  local task = { target = { x = 30.8, y = 30.5 }, arrive_within = 1 }
+  walk.start(task)
+  local r, ticks = nil, 0
+  for _ = 1, 30 do
+    game.tick = game.tick + 1
+    ticks = ticks + 1
+    r = walk.tick(task)
+    if r then break end
+  end
+  surface.find_entities_filtered = real
+  check(r and r.status == "done" and ticks > 1 and r.detail:find("couldn't be read", 1, true) ~= nil,
+    "near goal, unreadable start: retried, then arrives with the note ('" .. tostring(r and r.detail) .. "')")
+end
+
+-- 6b. near goal: an overlapping furnace is found even behind a merely touching wall listed first
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-wall", position = { x = 3.2, y = 3.39 } }) -- touches, listed first
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })   -- overlaps
+  local c = character("Builder", 3.2, 4.1)
+  builder = c
+  local task = { target = { x = 3.5, y = 4.1 }, arrive_within = 1 }
+  walk.start(task)
+  game.tick = game.tick + 1
+  local r = walk.tick(task)
+  check(r == nil and task._walk.escape ~= nil, "near goal: the overlapping furnace behind a touching wall starts the escape")
+end
+
+-- 6c. build_plan: a step refused while clearing leaves no pending clearance for the next step
+do
+  reset()
+  local tree = surface.create_entity({ name = "tree", position = { x = 2.6, y = 3.6 } })
+  tree.minable = true
+  local task = { steps = { { item = "stone-furnace", position = { x = 3, y = 4 } },
+    { item = "stone-furnace", position = { x = 3, y = 4 }, direction = 4 } },
+    _index = 1, _placed = 0, _failures = {}, _auto_crafted = 0, _waiting_for_crafts = false }
+  build_plan.tick(task) -- step 1 picks the tree to fell
+  local picked = task._clear and task._clear.target
+  agents.Bob = character("Bob", 3.3, 4.2) -- walks in: step 1 is refused at the next check
+  build_plan.tick(task)
+  check(picked ~= nil and task._index == 2 and task._clear == nil,
+    "a refused step drops its pending clearance (no target carried into the next step)")
+  check(placement.clear_natural({ _clear = { key = "stone-furnace@3.0,4.0", target = tree, until_tick = 0 } },
+    builder, "stone-furnace", { x = 3, y = 4 }, 4) == nil and tree.valid,
+    "the clearance key includes the rotation: another rotation starts over instead of mining the old target")
+end
+
 -- 2c. a free start position walks as before (no extra step)
 do
   reset()

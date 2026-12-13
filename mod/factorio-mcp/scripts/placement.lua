@@ -55,7 +55,7 @@ function M.clear_natural(task, c, entity_name, pos, direction)
   local proto = prototypes.entity[entity_name]
   if not proto then return "ok" end
   local area = M.footprint(proto, pos, direction)
-  local key = string.format("%s@%.1f,%.1f", entity_name, pos.x, pos.y)
+  local key = string.format("%s@%.1f,%.1f/%d", entity_name, pos.x, pos.y, math.floor(tonumber(direction) or 0) % 16)
   local st = task._clear
   if not st or st.key ~= key then
     st = { key = key }
