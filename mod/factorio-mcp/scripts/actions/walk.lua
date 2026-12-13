@@ -254,10 +254,12 @@ local function solid_at(c, pos, ignore)
   return found
 end
 
--- the entity a character at pos stands in or against (nil when none or unknown)
+-- the entity a character at pos stands in or against (nil when none or
+-- unknown); entities are userdata in the game, so no type() test here
 local function blocker_at(c, pos)
   local e = solid_at(c, pos)
-  return type(e) == "table" and e or nil
+  if e == nil or e == UNKNOWN then return nil end
+  return e
 end
 
 local ESCAPE_SEARCH_TILES = 8

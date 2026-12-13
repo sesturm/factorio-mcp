@@ -160,7 +160,7 @@ package.loaded["scripts.companion"] = {
     return nil
   end,
 }
-package.loaded["scripts.vision"] = { check_walk_goal = function() end }
+package.loaded["scripts.vision"] = { check_walk_goal = function() end, require_known = function() end }
 package.loaded["scripts.items"] = {
   parse = function(s) return s, "normal" end,
   count = function() return 5 end,
@@ -631,6 +631,64 @@ do
   end
   check(#requests == 1 and requests[1].start.x == 30.5 and requests[1].start.y == 30.5,
     "the new body asks for its path from where it stands, not steered to the old spot")
+end
+
+-- 3m. real entities are userdata, not tables: a blocker that isn't a Lua table still starts the
+-- escape (the double below is a function value carrying the entity's fields, so any type() check
+-- on entities fails here as it does in the game)
+local props = setmetatable({}, { __mode = "k" })
+debug.setmetatable(function() end, {
+  __index = function(f, k) local t = props[f] return t and t[k] end,
+  __newindex = function(f, k, v) props[f][k] = v end,
+})
+local function not_a_table(t)
+  local f = function() end
+  props[f] = t
+  return f
+end
+do
+  reset()
+  requests = {}
+  local furnace = surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  world[#world] = not_a_table(furnace)
+  check(type(world[#world]) ~= "table" and world[#world].name == "stone-furnace", "the double is no table but reads like an entity")
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  run_walk(task, c, 1)
+  local st = requests[1] and requests[1].start
+  check(st and (st.x - 0.2) - 3.9 > 0.2, string.format(
+    "a non-table (userdata-like) furnace flush against the character still makes it step clear (x %.2f)", st and st.x or 0))
+end
+
+-- 4a. can_place says what place does: a character within the 0.05 contact margin refuses both
+local spatial = require("scripts.spatial")
+do
+  reset()
+  agents.Bob = character("Bob", 3.9 + 0.2 + 0.03, 4) -- 0.03 gap: the engine alone would allow it
+  local cp = spatial.can_place({ item = "stone-furnace", position = { x = 3, y = 4 } })
+  local r = place("stone-furnace", { x = 3, y = 4 })
+  check(r.status == "failed" and cp.can_place == false and tostring(cp.reason):find("agent Bob", 1, true) ~= nil,
+    "can_place refuses (naming the agent) where place refuses ('" .. tostring(cp.reason) .. "')")
+end
+
+-- 4b. the same-item refresh (fast_replace over the same building) keeps its footprint: a character
+-- standing against it doesn't veto it
+do
+  reset()
+  local old = surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  old.mine = function()
+    for k, e in ipairs(world) do if e == old then table.remove(world, k) break end end
+    old.valid = false
+    return true
+  end
+  agents.Bob = character("Bob", 3.9 + 0.2, 4)
+  local task = { item = "stone-furnace", position = { x = 3, y = 4 }, fast_replace = true }
+  build.place.start(task)
+  local r = build.place.tick(task)
+  check(r.status == "done" and r.detail:find("replaced the old one", 1, true) ~= nil,
+    "a same-item refresh beside a standing agent goes ahead ('" .. tostring(r.detail) .. "')")
 end
 
 -- 2c. a free start position walks as before (no extra step)

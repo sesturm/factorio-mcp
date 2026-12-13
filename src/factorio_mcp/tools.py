@@ -1476,7 +1476,8 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Walk to a map position with the game pathfinder at normal walking speed. The goal must be on explored "
           "ground or within the exploration radius (default 64 tiles) of you. Standing in or flush against a building, "
-          "you first step clear of it (mod 0.4.2+; older mods may find no path).")
+          "you first try to step clear of it; if that fails, the walk goes on with the normal no-path handling "
+          "(mod 0.4.2+; older mods may find no path).")
     async def walk_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=0.5, le=10)] = 1.0,
                       wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "walk_to", "target": {"x": x, "y": y}, "arrive_within": arrive_within}, wait_s, replace)
