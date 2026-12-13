@@ -228,9 +228,14 @@ TOOL_MIN_MOD: dict[str, tuple[int, ...]] = {
     "set_train_stop": (0, 3, 7),  # #9, introduced in mod 0.3.7
     "place_rail_signal": (0, 3, 7),
     "distribute_items": (0, 4, 0),  # #58, introduced in mod 0.4.0
+    "repair": (0, 5, 0),  # #81, introduced in mod 0.5.0
 }
 # run_plan step types that are gated like their tool (a plan must not bypass the gate)
 STEP_TOOL = {"pick_up": "pick_up", "distribute": "distribute_items"}
+
+# repair limit; the mod refuses above the same one (scripts/actions/repair.lua MAX_RADIUS)
+REPAIR_MAX_RADIUS = 32
+REPAIR_MAX_TARGETS = 200  # MAX_TARGETS there
 
 # distribute_items limits; the mod refuses above the same ones (scripts/actions/distribute.lua)
 DISTRIBUTE_MAX_RADIUS = 100
@@ -1636,6 +1641,26 @@ def register(app: MCPServer, game: Game) -> None:
         if v is not None and v < need:
             raise ToolError(f"{tool_name} needs factorio-mcp mod {fmt_version(need)} on the game server (it runs "
                             f"{fmt_version(v)}) — ask the coordinator to update the server mod")
+
+    @tool("Repair with repair packs from your inventory, like a player: radius 0 (default) repairs our building at "
+          f"x, y; a radius up to {REPAIR_MAX_RADIUS} repairs every damaged entity of ours on explored ground within "
+          "it, worst health first (ghosts, remnants and characters are skipped). Walks within reach of each, heals "
+          "one at a time, rechecking it right before every repair step. Numbers from the repair pack's prototype: "
+          "durability 300 at speed 2 = 600 HP per pack, used up at 1 durability per tick = 120 HP/s (walls have "
+          "repair modifier 2: 1200 HP per pack, 240 HP/s); a started pack stays in your inventory with what it has "
+          "left. Ends when everything in scope is at full health, the packs run out or the rest can't be reached: "
+          "the report names each entity with HP before→after, the HP restored and packs used, and (marked PARTIAL) "
+          "what is still damaged and why (an entity healed for 3x its max health without staying repaired is "
+          f"given up; at most {REPAIR_MAX_TARGETS} entities per job, the rest are counted). On foot only. Nothing "
+          "damaged = done; no repair packs at the start = failed; nothing repaired at all = failed. "
+          f"Needs mod {fmt_version(TOOL_MIN_MOD['repair'])}; older mods don't offer it.")
+    async def repair(x: Coord, y: Coord,
+                     radius: Annotated[float, Field(ge=0, le=REPAIR_MAX_RADIUS, description=(
+                         "0 = only the building at x, y; otherwise every damaged own entity within this many tiles"))] = 0,
+                     wait_s: WaitS = None, replace: Replace = False) -> str:
+        await game.bridge()  # the bind learns the live mod version
+        mod_gate("repair")
+        return await run_job({"type": "repair", "target": {"x": x, "y": y}, "radius": radius}, wait_s, replace)
 
     @tool("Put ONE item type into many of your own buildings in an area with one job (needs mod 0.4.0; older "
           "mods don't have it: the tool is hidden there and a call is refused with the version). Targets: your "

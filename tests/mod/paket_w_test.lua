@@ -34,6 +34,16 @@ local function inventory(size, accepts)
   for i = 1, size do
     local s = { valid_for_read = false }
     s.clear = function() s.valid_for_read, s.name, s.count = false, nil, nil end
+    -- tools (repair packs) carry durability like the engine's stacks: the
+    -- top item's remaining durability; draining past it uses up whole items
+    s.drain_durability = function(a)
+      while a > 0 and s.valid_for_read do
+        if a < s.durability then s.durability = s.durability - a; return end
+        a = a - s.durability
+        s.count = s.count - 1
+        if s.count == 0 then s.clear() else s.durability = prototypes.item[s.name].get_durability() end
+      end
+    end
     slots[i] = s
   end
   setmetatable(inv, { __index = function(_, k) if type(k) == "number" then return slots[k] end end, __len = function() return size end })
@@ -47,6 +57,8 @@ local function inventory(size, accepts)
           s.count = s.count + left; left = 0
         elseif not s.valid_for_read then
           s.valid_for_read, s.name, s.count = true, st.name, left; left = 0
+          local p = prototypes.item[st.name]
+          s.durability = p and p.get_durability and p.get_durability() or nil
         end
       end
     end
@@ -87,7 +99,7 @@ _G.prototypes = {
     ["cannon-shell"] = { name = "cannon-shell", type = "ammo", stack_size = 200 },
     ["piercing-rounds-magazine"] = { name = "piercing-rounds-magazine", type = "ammo", stack_size = 200 },
     coal = { name = "coal", type = "item", fuel_value = 4e6 },
-    ["repair-pack"] = { name = "repair-pack", type = "repair-tool", get_durability = function() return 300 end },
+    ["repair-pack"] = { name = "repair-pack", type = "repair-tool", speed = 2, get_durability = function() return 300 end },
     ["iron-plate"] = { name = "iron-plate", type = "item" },
     ["energy-shield-equipment"] = { name = "energy-shield-equipment", type = "item",
       place_as_equipment_result = { name = "energy-shield-equipment" } },
@@ -183,7 +195,8 @@ local function make_tank(x, y)
     -- a real tank has a collision mask and box; the drive guard refuses one it can't read (#74)
     prototype = { indexed_guns = { gun("tank-cannon", 30), gun("tank-machine-gun", 20) },
       collision_mask = { layers = { object = true, player = true, train = true } },
-      collision_box = { left_top = { x = -0.9, y = -1.3 }, right_bottom = { x = 0.9, y = 1.3 } } },
+      collision_box = { left_top = { x = -0.9, y = -1.3 }, right_bottom = { x = 0.9, y = 1.3 } },
+      has_flag = function() return false end },
     selected_gun_index = 2 }
   t.get_inventory = function(k) if k == defines.inventory.car_ammo then return ammo end end
   t.get_fuel_inventory = function() return fuel end
@@ -372,7 +385,7 @@ do
   local task = { fuel = { coal = 50 }, ammo = { ["cannon-shell"] = 30 } }
   service.start(task)
   local r
-  for _ = 1, 400 do
+  for _ = 1, 1000 do
     r = service.tick(task)
     if r then break end
     if c.driving == false and c.vehicle == tank then c.vehicle = nil end
@@ -381,7 +394,13 @@ do
   check(tank._fuel.get_item_count("coal") == 50 and main.get_item_count("coal") == 0, "service_vehicle: 50 coal fuelled")
   check(tank._ammo.get_item_count("cannon-shell") == 20 + 30, "service_vehicle: cannon shells loaded into the cannon slot")
   check(tank.health == 2000, "service_vehicle: repaired to full")
-  check(main.get_item_count("repair-pack") == 7, "service_vehicle: 900 HP = 3 packs at 300 each")
+  -- base 2.x numbers via scripts/repair.lua: 300 durability x speed 2 = 600 HP per pack
+  local top
+  for i = 1, #main do if main[i].valid_for_read and main[i].name == "repair-pack" then top = main[i] end end
+  check(main.get_item_count("repair-pack") == 9 and top and top.durability == 150,
+    "service_vehicle: 900 HP = 1.5 packs at 600 each, the started pack stays with half its durability")
+  check(has(r.detail, "repaired 900 HP with 1.5 repair packs"), "service_vehicle: report names HP and packs ("
+    .. tostring(r.detail) .. ")")
   check(c.vehicle == tank and has(r.detail, "back at the wheel"), "service_vehicle: back in the driver's seat")
   local e = err_of(function() service.start({ fuel = { coal = 5 } }) end)
   check(has(e, "I carry 0 coal"), "service_vehicle: missing items refused up front")

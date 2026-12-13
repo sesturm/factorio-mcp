@@ -7,30 +7,14 @@ local companion = require("scripts.companion")
 local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
 local vision = require("scripts.vision")
+local repair = require("scripts.repair")
 
 local M = {}
 
-local HEAL_PER_TICK = 3      -- as defend_area's repairs
 local VEHICLE_TYPES = { "car", "spider-vehicle", "locomotive", "artillery-wagon" }
 local SEARCH_RADIUS = 3
 
 local function gone() return { status = "failed", detail = "the companion character is gone" } end
-
-local function pack_hp()
-  local hp = 150
-  -- 2.x: get_durability(quality?); 1.x/older: the durability field
-  local ok = pcall(function()
-    local d = prototypes.item["repair-pack"].get_durability()
-    if d and d > 0 then hp = d end
-  end)
-  if not ok then
-    pcall(function()
-      local d = prototypes.item["repair-pack"].durability
-      if d and d > 0 then hp = d end
-    end)
-  end
-  return hp
-end
 
 local function checked_map(map, what, kind)
   if map == nil then return nil end
@@ -155,9 +139,9 @@ function M.tick(task)
   -- repair on foot
   if task.repair then
     local hp, max = health(car)
-    if hp and max and hp < max then
-      if items.count(c, "repair-pack") == 0 and (sv.heal_debt or 0) == 0 then
-        sv.no_packs = true
+    if hp and max and not repair.is_full(hp, max) then
+      if repair.pack_count(c) == 0 then
+        if not sv.start_hp then sv.no_packs = true else sv.ran_out = true end
       else
         if c.vehicle == car then
           c.driving = false
@@ -167,24 +151,23 @@ function M.tick(task)
         if type(reached) == "table" then return reached end
         if reached ~= "ok" then return nil end
         sv.start_hp = sv.start_hp or hp
-        local heal = math.min(HEAL_PER_TICK, max - hp)
-        car.health = hp + heal
-        sv.heal_debt = (sv.heal_debt or 0) + heal
-        local per = pack_hp()
-        while sv.heal_debt >= per do
-          sv.heal_debt = sv.heal_debt - per
-          c.remove_item({ name = "repair-pack", count = 1 })
-          sv.packs = (sv.packs or 0) + 1
+        -- shared mechanics (scripts/repair.lua): rechecks the vehicle now,
+        -- drains the pack's durability; a started pack stays in the inventory
+        local heal, res = repair.heal_tick(c, car, c.force)
+        if heal then
+          sv.used = (sv.used or 0) + res
+          sv.pack_durability = sv.pack_durability or repair.numbers(car).pack_durability
+          local now = health(car)
+          if now and not repair.is_full(now, max) then return nil end
+        elseif res == "unreadable" then
+          sv.unreadable = true
+        elseif res == "cant" then
+          sv.cant = true
         end
-        if car.health < max then return nil end
+        -- no_packs: ran out mid-repair, reported below
+        if res == "no_packs" then sv.ran_out = true end
       end
     end
-  end
-  -- a started pack is used up
-  if (sv.heal_debt or 0) > 0 and items.count(c, "repair-pack") > 0 then
-    c.remove_item({ name = "repair-pack", count = 1 })
-    sv.packs = (sv.packs or 0) + 1
-    sv.heal_debt = 0
   end
   if sv.left_seat and sv.was_driver then
     pcall(function() car.set_driver(c) end)
@@ -194,7 +177,12 @@ function M.tick(task)
   local parts = {}
   if sv.loaded and sv.loaded ~= "" then parts[#parts + 1] = sv.loaded end
   if sv.start_hp then
-    parts[#parts + 1] = string.format("repaired %d HP with %d repair pack(s)", math.floor(hp - sv.start_hp + 0.5), sv.packs or 0)
+    parts[#parts + 1] = string.format("repaired %d HP with %s", math.floor(hp - sv.start_hp + 0.5),
+      repair.packs_text(sv.used or 0, sv.pack_durability))
+    if hp and max and not repair.is_full(hp, max) then
+      parts[#parts + 1] = "NOT at full health: " .. (sv.unreadable and "the repair pack's durability can't be read"
+        or sv.cant and "it can't be repaired" or sv.ran_out and "out of repair packs" or "repair stopped")
+    end
   elseif task.repair and not sv.no_packs then
     parts[#parts + 1] = "no repair needed"
   end

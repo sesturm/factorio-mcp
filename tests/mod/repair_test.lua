@@ -1,0 +1,387 @@
+-- Offline tests for repair (issue #81): the shared repair mechanics
+-- (scripts/repair.lua: numbers from the repair pack's prototype, one target
+-- healed per tick, durability drained from the pack stack) and the one-shot
+-- repair job (actions/repair.lua: the building at a point or every damaged
+-- own entity within a radius, worst first, within reach, truthful report),
+-- plus defend_area repairing through the same helper.
+local here = (arg and arg[0] or "."):match("^(.*)/[^/]+$") or "."
+package.path = here .. "/../../mod/factorio-mcp/?.lua;" .. package.path
+
+local failures = 0
+local function check(cond, what)
+  if cond then print("ok   " .. what) else failures = failures + 1 print("FAIL " .. what) end
+end
+local function has(s, sub) return type(s) == "string" and string.find(s, sub, 1, true) ~= nil end
+local function err_of(fn)
+  local ok, e = pcall(fn)
+  if ok then return nil end
+  return tostring(e)
+end
+
+local pf, ef = { name = "player" }, { name = "enemy" }
+_G.game = { tick = 0, forces = { player = pf, enemy = ef } }
+_G.defines = { shooting = { not_shooting = 0, shooting_enemies = 1 }, inventory = { character_ammo = 1 } }
+
+local PACK_DURABILITY = 300
+_G.prototypes = { item = {
+  ["repair-pack"] = { name = "repair-pack", type = "repair-tool", speed = 2,
+    get_durability = function() return PACK_DURABILITY end },
+} }
+
+-- ---------------------------------------------------------------- stubs
+-- An inventory of slots; repair packs carry durability like engine stacks
+-- (the top item's remaining durability; draining past it uses up items).
+local function inventory(contents)
+  local inv = {}
+  for _, it in ipairs(contents or {}) do
+    local s = { valid_for_read = true, name = it.name, count = it.count, durability = it.durability }
+    s.drain_durability = function(a)
+      while a > 1e-9 and s.valid_for_read do
+        if a < s.durability then s.durability = s.durability - a; return end
+        a = a - s.durability
+        s.count = s.count - 1
+        if s.count == 0 then s.valid_for_read, s.name = false, nil else s.durability = PACK_DURABILITY end
+      end
+    end
+    inv[#inv + 1] = s
+  end
+  inv.count_of = function(name)
+    local n = 0
+    for i = 1, #inv do if inv[i].valid_for_read and inv[i].name == name then n = n + inv[i].count end end
+    return n
+  end
+  inv.get_contents = function() return {} end
+  return inv
+end
+
+local function packs(n, durability)
+  return inventory({ { name = "repair-pack", count = n, durability = durability or PACK_DURABILITY } })
+end
+
+local world = {}
+local function entity(o)
+  local flags = o.flags or {}
+  local e = {
+    name = o.name, type = o.type or o.name, force = o.force or pf, valid = true,
+    position = { x = o.x, y = o.y }, health = o.health, max_health = o.max,
+    unknown = o.unknown,
+    prototype = {
+      repair_speed_modifier = o.modifier or 1,
+      has_flag = function(f) return flags[f] == true end,
+    },
+  }
+  if o.no_proto then e.prototype = nil end
+  world[#world + 1] = e
+  return e
+end
+
+local c
+local function character(main, x, y)
+  world = {}
+  c = { valid = true, name = "character", type = "character", force = pf, position = { x = x or 0, y = y or 0 },
+    reach_distance = 10, vehicle = nil }
+  c.get_main_inventory = function() return main end
+  c.get_item_count = function(n) return main.count_of(n) end
+  c.surface = {
+    find_entities_filtered = function(f)
+      local out = {}
+      for _, e in ipairs(world) do
+        local p = f.position
+        local ok = e.valid and (e.position.x - p.x) ^ 2 + (e.position.y - p.y) ^ 2 <= f.radius * f.radius
+        if ok and f.force and e.force ~= f.force then ok = false end
+        if ok and f.type then
+          local ts = type(f.type) == "table" and f.type or { f.type }
+          local hit = false
+          for _, t in ipairs(ts) do if t == e.type then hit = true end end
+          ok = hit
+        end
+        if ok then out[#out + 1] = e end
+      end
+      return out
+    end,
+  }
+  return c
+end
+
+local approached = {}
+local unreachable = {}
+package.loaded["scripts.companion"] = {
+  require_companion = function() return c end,
+  get = function() return c end,
+}
+package.loaded["scripts.vision"] = {
+  -- known ground only: entities flagged unknown stand in fog
+  filter_known = function(list)
+    local out = {}
+    for _, e in ipairs(list) do if not e.unknown then out[#out + 1] = e end end
+    return out
+  end,
+  filter_visible = function() return {} end,
+}
+package.loaded["scripts.actions.approach"] = {
+  -- walks within reach: arrives at once unless the target is unreachable;
+  -- refuses to report "ok" while out of reach
+  ensure = function(_, ch, pos, reach)
+    approached[#approached + 1] = { x = pos.x, y = pos.y }
+    for _, u in ipairs(unreachable) do
+      if u.x == pos.x and u.y == pos.y then return { status = "failed", detail = "couldn't get in range: no path" } end
+    end
+    if (ch.position.x - pos.x) ^ 2 + (ch.position.y - pos.y) ^ 2 > reach * reach then
+      ch.position = { x = pos.x + reach - 1, y = pos.y }
+    end
+    return "ok"
+  end,
+  -- the entity whose footprint (1x1 here) covers the point, else the nearest
+  pick_on_rails = function(cands, pos, accept)
+    local best, bd
+    for _, e in ipairs(cands) do
+      if e.valid and (not accept or accept(e)) then
+        local d = (e.position.x - pos.x) ^ 2 + (e.position.y - pos.y) ^ 2
+        if not best or d < bd then best, bd = e, d end
+      end
+    end
+    return best, nil, best ~= nil
+  end,
+}
+
+local rep = require("scripts.repair")
+local job = require("scripts.actions.repair")
+
+local function run(task, max_ticks, each)
+  job.start(task)
+  for i = 1, max_ticks or 5000 do
+    game.tick = game.tick + 1
+    if each then each(i) end
+    local r = job.tick(task)
+    if r then return r end
+  end
+  return nil
+end
+
+-- ------------------------------------------------------- shared helper
+do
+  local main = packs(5)
+  character(main)
+  local chest = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 10, max = 200 })
+  local wall = entity({ name = "stone-wall", type = "wall", x = 3, y = 0, health = 10, max = 350, modifier = 2 })
+  local n = rep.numbers(chest)
+  check(n.source == "prototype" and n.hp_per_durability == 2 and n.heal_per_tick == 2 and n.pack_durability == 300,
+    "numbers: base pack (durability 300, speed 2) = 2 HP per durability, 2 HP per tick, 600 HP per pack")
+  local nw = rep.numbers(wall)
+  check(nw.heal_per_tick == 4 and nw.hp_per_durability == 4, "numbers: a wall's repair_speed_modifier 2 doubles it")
+
+  local heal, used = rep.heal_tick(c, chest, pf, n)
+  check(heal == 2 and used == 1 and chest.health == 12 and main[1].durability == 299,
+    "heal_tick: one tick heals 2 HP and drains 1 durability from the pack stack")
+
+  prototypes.item["repair-pack"].speed = nil
+  local nf = rep.numbers(chest)
+  check(nf.source == "fallback" and nf.heal_per_tick == rep.FALLBACK_HEAL_PER_TICK
+    and nf.hp_per_durability * nf.pack_durability == rep.FALLBACK_HP_PER_PACK,
+    "numbers: speed unreadable -> the old fixed numbers (3 HP per tick, 150 HP per pack)")
+  prototypes.item["repair-pack"].speed = 2
+
+  local enemy_wall = entity({ name = "stone-wall", type = "wall", force = ef, x = 4, y = 0, health = 10, max = 350 })
+  local ghost = entity({ name = "entity-ghost", x = 5, y = 0, health = 0, max = 1 })
+  local flagged = entity({ name = "thing", type = "simple-entity-with-owner", x = 6, y = 0, health = 1, max = 10,
+    flags = { ["not-repairable"] = true } })
+  local blind = entity({ name = "odd", type = "container", x = 7, y = 0, health = 1, max = 10, no_proto = true })
+  check(not rep.can_repair(enemy_wall, pf), "can_repair: not ours -> no")
+  check(not rep.can_repair(ghost, pf), "can_repair: a ghost -> no")
+  check(not rep.can_repair(flagged, pf), "can_repair: not-repairable flag -> no")
+  local ok, why = rep.can_repair(blind, pf)
+  check(not ok and has(why, "can't be read"), "can_repair: unreadable prototype refuses with a reason")
+  local h, r = rep.heal_tick(c, enemy_wall, pf)
+  check(h == nil and r == "cant" and enemy_wall.health == 10, "heal_tick: never heals an entity of another force")
+
+  local empty = inventory({})
+  character(empty)
+  local chest2 = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 10, max = 200 })
+  local h2, r2 = rep.heal_tick(c, chest2, pf)
+  check(h2 == nil and r2 == "no_packs" and chest2.health == 10, "heal_tick: no pack -> no_packs, nothing healed")
+
+  -- a stack whose durability can't be read refuses (fail safe on unknown data)
+  local odd = inventory({ { name = "repair-pack", count = 1 } })
+  odd[1].durability = nil
+  character(odd)
+  local chest3 = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 10, max = 200 })
+  local h3, r3 = rep.heal_tick(c, chest3, pf)
+  check(h3 == nil and r3 == "unreadable" and chest3.health == 10, "heal_tick: unreadable pack durability heals nothing")
+  check(rep.packs_text(450, 300) == "1.5 repair packs" and rep.packs_text(300, 300) == "1 repair pack",
+    "packs_text: pack equivalents")
+end
+
+-- ------------------------------------------------- repair job: one target
+do -- acceptance: damaged turret at x,y + packs -> full health, packs consumed
+  local main = packs(10)
+  character(main, 40, 0)
+  approached = {}
+  local turret = entity({ name = "gun-turret", type = "ammo-turret", x = 0.5, y = 0.5, health = 100, max = 400 })
+  local r = run({ target = { x = 0.5, y = 0.5 } })
+  check(r and r.status == "done", "repair x,y: done (" .. tostring(r and r.detail) .. ")")
+  check(turret.health == 400, "repair x,y: the turret is at full health")
+  check(main.count_of("repair-pack") == 10 and math.abs(main[1].durability - 150) < 1e-6,
+    "repair x,y: 300 HP took 150 durability (half a pack; the started pack stays)")
+  check(#approached > 0 and (c.position.x - 0.5) ^ 2 + (c.position.y - 0.5) ^ 2 <= 100,
+    "repair x,y: walked within reach before repairing")
+  check(has(r.detail, "gun-turret@(0.5, 0.5) 100→400") and has(r.detail, "restored 300 HP with 0.5 repair packs"),
+    "repair x,y: report names entity, HP before→after and packs used")
+  check(not has(r.detail, "PARTIAL"), "repair x,y: complete repair is not marked partial")
+end
+
+do -- acceptance: no packs -> failed with a clear message
+  character(inventory({}), 0, 0)
+  local turret = entity({ name = "gun-turret", type = "ammo-turret", x = 0.5, y = 0.5, health = 100, max = 400 })
+  local r = run({ target = { x = 0.5, y = 0.5 } })
+  check(r and r.status == "failed" and has(r.detail, "I carry no repair packs")
+    and has(r.detail, "gun-turret@(0.5, 0.5) 100/400"), "repair: no packs -> failed, names the damaged turret")
+  check(turret.health == 100, "repair: no packs -> nothing healed")
+end
+
+do -- nothing damaged: done, even without packs
+  character(inventory({}), 0, 0)
+  entity({ name = "gun-turret", type = "ammo-turret", x = 0.5, y = 0.5, health = 400, max = 400 })
+  local r = run({ target = { x = 0.5, y = 0.5 } })
+  check(r and r.status == "done" and has(r.detail, "full health"), "repair x,y: at full health -> done")
+  local r2 = run({ target = { x = 0.5, y = 0.5 }, radius = 10 })
+  check(r2 and r2.status == "done" and has(r2.detail, "nothing damaged"), "repair radius: nothing damaged -> done")
+  local r3 = run({ target = { x = 20, y = 20 } })
+  check(r3 and r3.status == "failed" and has(r3.detail, "nothing of ours"), "repair x,y: nothing there -> failed")
+end
+
+do -- an enemy building at the point is not ours
+  character(packs(5), 0, 0)
+  local nest = entity({ name = "gun-turret", type = "ammo-turret", force = ef, x = 0.5, y = 0.5, health = 1, max = 400 })
+  local r = run({ target = { x = 0.5, y = 0.5 } })
+  check(r and r.status == "failed" and nest.health == 1, "repair x,y: no own entity -> failed, enemy untouched")
+end
+
+do -- bad parameters refuse at start
+  character(packs(5), 0, 0)
+  check(has(err_of(function() job.start({ target = { x = 0, y = 0 }, radius = 33 }) end), "between 0 and 32"),
+    "repair: radius above 32 refused")
+  check(has(err_of(function() job.start({ radius = 3 }) end), "target"), "repair: target required")
+  c.vehicle = { name = "car" }
+  check(has(err_of(function() job.start({ target = { x = 0, y = 0 } }) end), "on foot"),
+    "repair: in a vehicle -> refused (repairing is done on foot)")
+end
+
+-- ------------------------------------------------- repair job: radius
+do -- worst first, own known entities only
+  local main = packs(10)
+  character(main, 0, 0)
+  approached = {}
+  local a = entity({ name = "stone-furnace", type = "furnace", x = 3, y = 0, health = 100, max = 200 })   -- 50 %
+  local b = entity({ name = "gun-turret", type = "ammo-turret", x = -3, y = 0, health = 40, max = 400 })  -- 10 %
+  local d = entity({ name = "iron-chest", type = "container", x = 0, y = 3, health = 180, max = 200 })     -- 90 %
+  local foe = entity({ name = "stone-wall", type = "wall", force = ef, x = 1, y = 1, health = 1, max = 350 })
+  local fog = entity({ name = "iron-chest", type = "container", x = 5, y = 5, health = 1, max = 200, unknown = true })
+  local far = entity({ name = "iron-chest", type = "container", x = 30, y = 0, health = 1, max = 200 })
+  local r = run({ target = { x = 0, y = 0 }, radius = 10 })
+  check(r and r.status == "done" and a.health == 200 and b.health == 400 and d.health == 200,
+    "repair radius: every damaged own entity repaired (" .. tostring(r and r.detail) .. ")")
+  check(approached[1].x == -3 and has(r.detail, "repaired 3: gun-turret@(-3.0, 0.0) 40→400, stone-furnace"),
+    "repair radius: worst first (10 % turret, then 50 % furnace, then 90 % chest)")
+  check(foe.health == 1 and fog.health == 1 and far.health == 1,
+    "repair radius: enemy, fogged and out-of-radius entities untouched")
+end
+
+do -- packs run out mid-way: PARTIAL, names what is still damaged
+  local main = packs(1) -- 600 HP
+  character(main, 0, 0)
+  local a = entity({ name = "gun-turret", type = "ammo-turret", x = 2, y = 0, health = 0.5 * 400, max = 400 })
+  local b = entity({ name = "stone-furnace", type = "furnace", x = -2, y = 0, health = 100, max = 1000 })
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 })
+  check(r and r.status == "done" and has(r.detail, "PARTIAL"), "repair: packs ran out -> done, marked PARTIAL")
+  check(b.health == 700 and a.health == 200, "repair: the worst (10 % furnace) got the pack's 600 HP, the turret none")
+  check(has(r.detail, "still damaged 2 (out of repair packs): stone-furnace@(-2.0, 0.0) 100→700/1000, "
+    .. "gun-turret@(2.0, 0.0) 200/400") and has(r.detail, "restored 600 HP with 1 repair pack")
+    and not has(r.detail, "repaired "),
+    "repair: report says what is still damaged and why, with the HP really restored (" .. tostring(r.detail) .. ")")
+  check(main.count_of("repair-pack") == 0, "repair: the one pack is used up")
+end
+
+do -- health is a float32 in the game: a hair below max counts as full (live: 200→400/400 "still damaged")
+  local main = packs(1, 100) -- 200 HP left
+  character(main, 0, 0)
+  local a = entity({ name = "gun-turret", type = "ammo-turret", x = 0, y = 0, health = 200, max = 400 })
+  local b = entity({ name = "iron-chest", type = "container", x = 3, y = 0, health = 100, max = 200 })
+  local real_heal = rep.heal_tick
+  -- the engine stores health as float32: an exact 400 may read back as 399.99997
+  rep.heal_tick = function(...)
+    local h, u, w = real_heal(...)
+    if h and a.health == 400 then a.health = 399.99997 end
+    return h, u, w
+  end
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 })
+  rep.heal_tick = real_heal
+  check(r and has(r.detail, "repaired 1: gun-turret@(0.0, 0.0) 200→400") and has(r.detail, "still damaged 1")
+    and not has(r.detail, "gun-turret@(0.0, 0.0) 200→400/400"),
+    "repair: a target a hair below max after the last pack counts as repaired (" .. tostring(r and r.detail) .. ")")
+  local hair = entity({ name = "iron-chest", type = "container", x = 9, y = 9, health = 199.99998, max = 200 })
+  check(not rep.is_damaged(hair, pf), "is_damaged: a hair below max is not damaged")
+  check(b.health == 100, "repair: the chest got nothing after the pack ran out")
+end
+
+do -- an unreachable target is skipped and named; all unreachable -> failed
+  character(packs(5), 0, 0)
+  local a = entity({ name = "iron-chest", type = "container", x = 4, y = 0, health = 100, max = 200 })
+  local b = entity({ name = "iron-chest", type = "container", x = -4, y = 0, health = 150, max = 200 })
+  unreachable = { { x = 4, y = 0 } }
+  local r = run({ target = { x = 0, y = 0 }, radius = 6 })
+  check(r and r.status == "done" and b.health == 200 and a.health == 100 and has(r.detail, "PARTIAL")
+    and has(r.detail, "skipped 1: iron-chest@(4.0, 0.0) (couldn't get in range: no path)"),
+    "repair: unreachable one skipped and named, the other repaired")
+  unreachable = { { x = 4, y = 0 }, { x = -4, y = 0 } }
+  b.health = 150
+  local r2 = run({ target = { x = 0, y = 0 }, radius = 6 })
+  check(r2 and r2.status == "failed", "repair: nothing reachable -> failed")
+  unreachable = {}
+end
+
+do -- checked at the moment of action: a target that changes hands after the scan is not healed
+  character(packs(5), 0, 0)
+  local a = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 100, max = 200 })
+  local task = { target = { x = 0, y = 0 }, radius = 5 }
+  local r = run(task, 100, function(i) if i == 2 then a.force = ef end end)
+  check(r and a.health < 200 and has(r.detail, "skipped 1") and has(r.detail, "isn't ours"),
+    "repair: entity of another force at heal time -> skipped with the reason, healing stopped")
+end
+
+do -- every job ends: an entity under constant fire is given up after a bound
+  character(packs(100), 0, 0)
+  local a = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 100, max = 200 })
+  local r = run({ target = { x = 0, y = 0 }, radius = 5 }, 5000, function() a.health = math.max(1, a.health - 3) end)
+  check(r ~= nil and has(r.detail, "keeps taking damage"), "repair: taking damage faster than repaired -> ends, says so")
+end
+
+-- ------------------------------------------- defend_area uses the helper
+do
+  package.loaded["scripts.equipment"] = { current_gun = function() return "pistol" end }
+  package.loaded["scripts.actions.walk"] = { begin = function() end, step = function() return "arrived" end }
+  package.loaded["scripts.chat"] = { say = function() end }
+  package.loaded["scripts.events"] = { push = function() end }
+  package.loaded["scripts.actions.vehicle_fight"] = { in_vehicle = function() return nil end }
+  local defend = require("scripts.actions.defend")
+  local main = packs(2)
+  character(main, 0, 0)
+  c.get_inventory = function() return nil end
+  c.get_main_inventory = function() return main end
+  local chest = entity({ name = "iron-chest", type = "container", x = 2, y = 0, health = 100, max = 200 })
+  local task = { radius = 10, center = { x = 0, y = 0 } }
+  defend.start(task)
+  for _ = 1, 200 do
+    game.tick = game.tick + 1
+    defend.tick(task)
+  end
+  check(chest.health == 200, "defend_area: repairs through the shared helper")
+  check(main.count_of("repair-pack") == 2 and math.abs(main[1].durability - 250) < 1e-6,
+    "defend_area: 100 HP drained 50 durability from the pack (prototype numbers)")
+end
+
+if failures > 0 then
+  print(failures .. " check(s) failed")
+  os.exit(1)
+end
+print("repair: all ok")
+os.exit(0)
