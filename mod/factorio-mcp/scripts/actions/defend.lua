@@ -252,12 +252,15 @@ local function service(task, c, def)
     def.warned_unreachable = def.warned_unreachable or {}
     if not def.warned_unreachable[key] then
       def.warned_unreachable[key] = true
-      local text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
-        where_of(target), tostring(reached.detail or "no path"), math.floor(SERVICE_RETRY_TICKS / 60))
-      pcall(chat.say, { text = text })
-      -- the event goes out with flush_unreachable (rate-limited, combined)
+      local why = tostring(reached.detail or "no path")
+      pcall(chat.say, { text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
+        where_of(target), why, math.floor(SERVICE_RETRY_TICKS / 60)) })
+      -- the event goes out with flush_unreachable (rate-limited, combined),
+      -- maybe later or after the duty ended: only what happened, no retry
+      -- promise
       def.unreachable_pending = def.unreachable_pending or {}
-      table.insert(def.unreachable_pending, { key = key, entity = target, text = text })
+      table.insert(def.unreachable_pending, { key = key, entity = target,
+        text = string.format("I couldn't reach the %s (%s)", where_of(target), why) })
       flush_unreachable(def)
     end
     -- unreachable is the target's state, not the service's: both kinds wait

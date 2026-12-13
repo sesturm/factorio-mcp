@@ -400,12 +400,12 @@ do -- unreachable warnings don't flood the shared event ring: one event per 30 s
   turret(0, 14)
   local task = guard(1700)
   local n = 0
-  for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
+  for _, ev in ipairs(pushed) do if has(ev.text, "couldn't reach") then n = n + 1 end end
   check(count_of(_G.said, "can't reach the gun-turret") == 3, "three unreachable turrets: each named in chat once")
   check(n == 1, "three unreachable turrets within 30 s: one supply_warning event (" .. n .. ")")
   guard(1900, task)
   n = 0
-  for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
+  for _, ev in ipairs(pushed) do if has(ev.text, "couldn't reach") then n = n + 1 end end
   check(n <= 2, "unreachable events stay at one per 30 s (" .. n .. " after 60 s)")
   local all = ""
   for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
@@ -413,7 +413,7 @@ do -- unreachable warnings don't flood the shared event ring: one event per 30 s
     "every unreachable turret appears in an event within 60 s (" .. all .. ")")
   guard(3600, task)
   n = 0
-  for _, ev in ipairs(pushed) do if has(ev.text, "can't reach") then n = n + 1 end end
+  for _, ev in ipairs(pushed) do if has(ev.text, "couldn't reach") then n = n + 1 end end
   check(n <= 2, "nothing new to report: no further unreachable events (" .. n .. " after 2 min)")
 end
 
@@ -428,15 +428,15 @@ do -- a combined unreachable event names at most 5 targets and counts the rest
   end
   local task = guard(3600)
   local second = pushed[2] and pushed[2].text or ""
-  check(#pushed == 2 and has(second, "+2 more") and count_of(second, "can't reach") == 5,
+  check(#pushed == 2 and has(second, "+2 more") and count_of(second, "couldn't reach") == 5,
     "eight unreachable turrets: the combined event names 5 and counts 2 more (" .. second .. ")")
   guard(1900, task)
   local third = pushed[3] and pushed[3].text or ""
-  check(#pushed == 3 and count_of(third, "can't reach") == 2 and not has(third, "more"),
+  check(#pushed == 3 and count_of(third, "couldn't reach") == 2 and not has(third, "more"),
     "eight unreachable turrets: the 2 counted ones are named in the next window (" .. third .. ")")
   local all = ""
   for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
-  check(count_of(all, "can't reach") == 8, "eight unreachable turrets: each named in exactly one event")
+  check(count_of(all, "couldn't reach") == 8, "eight unreachable turrets: each named in exactly one event")
 end
 
 do -- a target destroyed while its report waits is not reported as unreachable
@@ -466,6 +466,10 @@ do -- cancelling or replacing the duty reports what still waits, at once
   local last = pushed[#pushed] and pushed[#pushed].text or ""
   check(#pushed == 2 and has(last, "(-14.0, 0.0)") and has(last, "(0.0, 14.0)"),
     "duty stopped: the waiting targets go out in one event right away (" .. last .. ")")
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  check(not has(all, "try again") and count_of(all, "I couldn't reach the gun-turret") == 3,
+    "events carry no retry promise, only what happened (" .. all .. ")")
   defend.stop(task)
   check(#pushed == 2, "duty stopped again with nothing waiting: no event")
 end
