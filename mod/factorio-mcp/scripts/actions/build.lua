@@ -68,6 +68,27 @@ function M.place.start(task)
   end
 end
 
+-- The occupant `occ` when this placement is a same-item REFRESH (see below):
+-- fast_replace, same name and quality, and the very same footprint. A
+-- same-item request at a shifted position is no refresh: it takes the
+-- normal path (character check, the engine's can_place).
+local function refresh_of(c, task, occ)
+  if not (occ and task.fast_replace == true) then return nil end
+  local q = (occ.quality and occ.quality.name) or "normal"
+  if occ.name ~= task._entity_name or q ~= (task._quality or "normal") then return nil end
+  local proto = prototypes.entity[task._entity_name]
+  local a = placement.footprint(proto, task.position, task.direction)
+  local ok, b = pcall(placement.footprint, proto, occ.position, occ.direction)
+  if not ok or not b then return nil end
+  local eps = 0.01
+  for i = 1, 2 do
+    for j = 1, 2 do
+      if math.abs(a[i][j] - b[i][j]) > eps then return nil end
+    end
+  end
+  return occ
+end
+
 function M.place.tick(task)
   local c = companion.get()
   if not c then return gone() end
@@ -84,6 +105,20 @@ function M.place.tick(task)
     placement.footprint(prototypes.entity[task._entity_name], task.position, task.direction))
   if type(aside) == "table" then return aside end
   if aside ~= "ok" then return nil end
+
+  -- Another character in the footprint: checked before each clearing step
+  -- (every tick, ahead of clear_natural) and again right before placing.
+  -- One already there stops the job before anything is felled; one that
+  -- walks in while trees are felled stops it at the next check, and what
+  -- was felled stays felled. Not for a refresh (same building, same
+  -- footprint).
+  if not refresh_of(c, task, placement.occupant(c, task._entity_name, task.position, task.direction)) then
+    local in_way = placement.character_in_way(c, task._entity_name, task.position, task.direction)
+    if in_way then
+      return { status = "failed", detail = string.format("can't place %s at (%.1f, %.1f) — %s",
+        task.item, task.position.x, task.position.y, in_way) }
+    end
+  end
 
   local clear = placement.clear_natural(task, c, task._entity_name, task.position, task.direction)
   if type(clear) == "table" then return clear end
@@ -106,11 +141,7 @@ function M.place.tick(task)
   -- create_entity. Same item + fast_replace is a REFRESH: hand the old one
   -- back (like deconstruct) and place the new one fresh — damaged-wall
   -- maintenance is the standing use.
-  local refresh, refresh_note = nil, ""
-  if occ and task.fast_replace == true then
-    local q = (occ.quality and occ.quality.name) or "normal"
-    if occ.name == task._entity_name and q == (task._quality or "normal") then refresh = occ end
-  end
+  local refresh, refresh_note = refresh_of(c, task, occ), ""
   local swap = false
   if refresh then
     local inv = c.get_main_inventory()
@@ -125,6 +156,14 @@ function M.place.tick(task)
     end
     refresh_note = " — replaced the old one (returned to my inventory)"
   else
+    -- Another character in the footprint: the game won't build on it; name
+    -- who it is (#82). Same tick as create_entity below. Not for a refresh:
+    -- the same building in the same footprint traps nobody new.
+    local in_way = placement.character_in_way(c, task._entity_name, task.position, task.direction)
+    if in_way then
+      return { status = "failed", detail = string.format("can't place %s at (%.1f, %.1f) — %s",
+        task.item, task.position.x, task.position.y, in_way) }
+    end
     local can_place = c.surface.can_place_entity({
       name = task._entity_name,
       position = task.position,

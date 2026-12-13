@@ -329,6 +329,7 @@ end
 -- result when the plan is over (or stop_on_error tripped), else nil.
 local function advance(task, ok, why)
   local i = task._index
+  task._clear = nil -- a step's pending felling never carries over to the next step
   if not ok then
     task._failures[#task._failures + 1] = { index = i, why = why }
   end
@@ -401,6 +402,17 @@ function M.tick(task)
   if aside ~= "ok" then return nil end
 
   -- fell trees/rocks in the footprint first (vanilla hand-mining time each)
+  -- Another character in the footprint: checked before each clearing step
+  -- (every tick, ahead of clear_natural) and again right before placing.
+  -- One already there fails the step before anything is felled; one that
+  -- walks in while trees are felled fails it at the next check, and what
+  -- was felled stays felled.
+  local early = placement.character_in_way(c, entity_name, step.position, step.direction)
+  if early then
+    return advance(task, false, string.format("can't place %s at (%.1f, %.1f) — %s",
+      step.item, step.position.x, step.position.y, early))
+  end
+
   local clear = placement.clear_natural(task, c, entity_name, step.position, step.direction)
   if type(clear) == "table" then return advance(task, false, clear.detail) end
   if clear ~= "ok" then return nil end
@@ -411,6 +423,14 @@ function M.tick(task)
     return advance(task, false, string.format("the %s at (%.1f, %.1f)%s is in the way — deconstruct it first, or "
       .. "set fast_replace on the step", occ.name, occ.position.x, occ.position.y,
       occ_items > 0 and string.format(" holding %d items", occ_items) or ""))
+  end
+
+  -- Another character in the footprint: the game won't build on it; name
+  -- who it is (#82). Same tick as create_entity below.
+  local in_way = placement.character_in_way(c, entity_name, step.position, step.direction)
+  if in_way then
+    return advance(task, false, string.format("can't place %s at (%.1f, %.1f) — %s",
+      step.item, step.position.x, step.position.y, in_way))
   end
 
   local can_place = c.surface.can_place_entity({

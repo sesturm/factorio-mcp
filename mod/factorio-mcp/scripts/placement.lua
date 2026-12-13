@@ -1,6 +1,9 @@
 -- Why can_place_entity said no, as specifically as we can tell. Shared by
 -- can_place (spatial.lua), place (actions/build.lua) and build_plan.
 local rail_geometry = require("scripts.rail_geometry")
+local free_spot = require("scripts.free_spot")
+local companion = require("scripts.companion")
+local vision = require("scripts.vision")
 
 local M = {}
 
@@ -52,7 +55,7 @@ function M.clear_natural(task, c, entity_name, pos, direction)
   local proto = prototypes.entity[entity_name]
   if not proto then return "ok" end
   local area = M.footprint(proto, pos, direction)
-  local key = string.format("%s@%.1f,%.1f", entity_name, pos.x, pos.y)
+  local key = string.format("%s@%.1f,%.1f/%d", entity_name, pos.x, pos.y, math.floor(tonumber(direction) or 0) % 16)
   local st = task._clear
   if not st or st.key ~= key then
     st = { key = key }
@@ -97,8 +100,75 @@ end
 -- Does the character stand inside this footprint? (Its own collision box is
 -- about 0.4 x 0.4 tiles.)
 function M.character_inside(c, area)
-  local p, r = c.position, 0.25
-  return p.x + r > area[1][1] and p.x - r < area[2][1] and p.y + r > area[1][2] and p.y - r < area[2][2]
+  return free_spot.inside(c.position, area)
+end
+
+-- Does an entity of this prototype collide with a character? Belts, rails
+-- and the like don't (a character walks over them); buildings do. Unreadable
+-- masks count as colliding (fail safe: the caller then refuses).
+function M.collides_with_character(proto)
+  local mine, theirs
+  pcall(function() mine = prototypes.entity["character"].collision_mask.layers end)
+  pcall(function() theirs = proto.collision_mask.layers end)
+  if type(mine) ~= "table" or type(theirs) ~= "table" then return true end
+  for layer in pairs(theirs) do
+    if mine[layer] then return true end
+  end
+  return false
+end
+
+local function player_name(e)
+  local name
+  pcall(function() name = e.player and e.player.name end)
+  if not name then pcall(function() name = e.associated_player and e.associated_player.name end) end
+  return name
+end
+
+-- May the acting character's force perceive e (the same rule as every scan:
+-- own and neutral entities on known ground, others only in sight)? A check
+-- that can't run counts as no.
+function M.perceivable(c, e)
+  local ok, list = pcall(vision.filter_perceivable, { e }, c.surface, c.force)
+  return ok and type(list) == "table" and list[1] ~= nil
+end
+
+-- Who a character is, for messages: another agent by name, a player by
+-- name, else "a character that isn't one of the agents".
+function M.describe_character(e)
+  local agent
+  pcall(function() agent = companion.name_of(e) end)
+  if agent then return "the agent " .. agent end
+  local player = player_name(e)
+  if player then return "the player " .. player end
+  return "a character that isn't one of the agents"
+end
+
+-- Another character standing in (or touching) a footprint about to be built
+-- on (#82). The game's manual build check refuses to build on any character,
+-- even one only touching the box, and nothing pushes it aside; this names
+-- who is in the way before the engine's check would only say "character".
+-- Agents, players and unknown characters alike are never moved. The acting
+-- character steps aside on its own (approach.step_aside). Call right before
+-- placing; returns the refusal text, or nil when no other character is there.
+function M.character_in_way(c, entity_name, pos, direction)
+  local proto = prototypes.entity[entity_name]
+  if not proto then return string.format("no entity called '%s'", tostring(entity_name)) end
+  if not M.collides_with_character(proto) then return nil end
+  local area = M.footprint(proto, pos, direction)
+  local grown = { { area[1][1] - 0.3, area[1][2] - 0.3 }, { area[2][1] + 0.3, area[2][2] + 0.3 } }
+  for _, e in ipairs(c.surface.find_entities_filtered({ area = grown, type = "character" })) do
+    if e.valid and e ~= c and M.character_inside(e, area) then
+      if not M.perceivable(c, e) then
+        -- the refusal stands, but nothing the force can't perceive is named
+        return "something is standing in the footprint — the game doesn't build on a character; "
+          .. "wait for it to move, or build somewhere else"
+      end
+      return string.format("%s is standing in the footprint at (%.1f, %.1f) — the game doesn't build on a "
+        .. "character; ask them to step aside, or build somewhere else", M.describe_character(e),
+        e.position.x, e.position.y)
+    end
+  end
+  return nil
 end
 
 -- Our own building standing in the footprint (placing there would
@@ -222,8 +292,13 @@ function M.explain(c, entity_name, pos, direction)
     end
   end
   if blocker then
-    return string.format("blocked by %s at (%.1f, %.1f)", blocker.name, blocker.position.x, blocker.position.y)
-      .. (me and "; your character is standing in the footprint too" or "")
+    local too = me and "; your character is standing in the footprint too" or ""
+    if blocker.type == "character" and not M.perceivable(c, blocker) then
+      return "blocked by something standing in the footprint" .. too
+    end
+    local what = blocker.name
+    if blocker.type == "character" then what = M.describe_character(blocker) .. " (a character)" end
+    return string.format("blocked by %s at (%.1f, %.1f)", what, blocker.position.x, blocker.position.y) .. too
   end
   if proto.type == "offshore-pump" then
     -- Its footprint is meant to reach over water, so the generic water

@@ -404,6 +404,10 @@ local function can_place_one(c, surface, item, position, direction)
       occ.name, occ.position.x, occ.position.y, occ_items > 0 and string.format(" holding %d items", occ_items) or "") }
   end
 
+  -- another character in or against the footprint: place refuses it too (#82)
+  local in_way = placement.character_in_way(c, entity_proto.name, pos, direction)
+  if in_way then return { can_place = false, position = pos, reason = in_way } end
+
   local ok = surface.can_place_entity({
     name = entity_proto.name,
     position = pos,

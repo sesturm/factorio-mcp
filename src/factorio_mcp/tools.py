@@ -1475,7 +1475,9 @@ def register(app: MCPServer, game: Game) -> None:
     # --------------------------------------------------------------- jobs
 
     @tool("Walk to a map position with the game pathfinder at normal walking speed. The goal must be on explored "
-          "ground or within the exploration radius (default 64 tiles) of you.")
+          "ground or within the exploration radius (default 64 tiles) of you. Standing in or flush against a building, "
+          "you first try to step clear of it; if that fails, the walk goes on with the normal no-path handling "
+          "(mod 0.4.2+; older mods may find no path).")
     async def walk_to(x: Coord, y: Coord, arrive_within: Annotated[float, Field(ge=0.5, le=10)] = 1.0,
                       wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "walk_to", "target": {"x": x, "y": y}, "arrive_within": arrive_within}, wait_s, replace)
@@ -1537,7 +1539,9 @@ def register(app: MCPServer, game: Game) -> None:
         return await run_job(task, wait_s, replace)
 
     @tool("Place a building from your inventory (walks within build range, steps out of the footprint; normal "
-          "placement rules). Inserters: their direction is the side they pick up from (facing north = picks from the "
+          "placement rules; a building that collides with characters is refused while another character stands in "
+          "its footprint, naming who it is — belts, rails and the like are placed under a character as usual). "
+          "Inserters: their direction is the side they pick up from (facing north = picks from the "
           "north tile, drops south); or pass drop_to / pickup_from and the direction is worked out.")
     async def place_entity(item: str, x: Coord, y: Coord, direction: Direction | None = None,
                            underground_type: Annotated[Literal["input", "output"] | None, Field(description="underground belts: input = entrance, output = exit")] = None,
@@ -1893,7 +1897,9 @@ def register(app: MCPServer, game: Game) -> None:
         return "\n".join(lines)
 
     @tool("Build many entities as ONE job: steps are placed in order (walking within build range, items from your "
-          "inventory, normal placement rules), each optionally setting a recipe and inserting items. Failed steps are "
+          "inventory, normal placement rules; a step with a building that collides with characters fails while another "
+          "character stands in its footprint — belts, rails and the like are placed as usual), each "
+          "optionally setting a recipe and inserting items. Failed steps are "
           "reported and skipped unless stop_on_error. auto_craft hand-crafts missing placeable items first. "
           "Inserter steps can give drop_to / pickup_from instead of a direction — preferred, because an inserter's "
           "direction integer is the side it PICKS UP FROM (facing north it picks from the north tile and drops "

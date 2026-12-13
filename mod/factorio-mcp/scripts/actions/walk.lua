@@ -4,6 +4,7 @@
 -- control.lua); storage.path_requests maps request id → task id.
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
+local free_spot = require("scripts.free_spot")
 
 local M = {}
 
@@ -61,7 +62,19 @@ local function results()
   return storage.path_results
 end
 
+-- set below: does the character stand in or against something it must step
+-- clear of before a path request can succeed? (#82)
+local escape_needed
+
 local function request_path(state, c, task_id)
+  -- Every request, also a re-path after getting stuck mid-walk: a start
+  -- flush against a building gets "no path", so step clear first.
+  if escape_needed and escape_needed(state, c) then
+    if state.request_id then storage.path_requests[state.request_id] = nil end
+    state.request_id = nil
+    state.phase = "escape"
+    return
+  end
   -- a newer request replaces this walker's pending one: nobody wants that answer
   if state.request_id then storage.path_requests[state.request_id] = nil end
   local id = c.surface.request_path({
@@ -151,6 +164,8 @@ end
 local function fail(state, c, reason)
   if state.request_id then storage.path_requests[state.request_id] = nil end
   c.walking_state = { walking = false }
+  if state.escape_failed then reason = reason .. " (before that: " .. state.escape_failed .. ")" end
+  if state.unread_note then reason = reason .. " (" .. state.unread_note .. ")" end
   return { failed = reason }
 end
 
@@ -182,13 +197,232 @@ local function no_path(state, c, why, task_id, try_coarse)
     .. "every way (an island?). Try a goal on this side, or walk in shorter legs", why, state.target.x, state.target.y, d))
 end
 
+-- The solid, static entity a character at `pos` stands in or against, if any
+-- (#82). The engine pathfinder finds no path at all from a start that
+-- touches a collision box — even flush against a wall, as a straight walk
+-- into an obstacle leaves a character (measured on 2.1: one 0.6 tiles from
+-- the furnace's edge walked away fine, one flush against it got "no path" for
+-- every goal). The same holds inside a box. Only entities whose collision
+-- mask meets the character's count; an unreadable mask counts as solid (fail
+-- safe: the walker then just steps away first). Things that move (units,
+-- vehicles, trains, characters) never count: they walk off by themselves, and
+-- a fight must not make the character step aside. nil when the check can't
+-- run at all (the walk then goes on as before, with the pathfinder's answer).
+local CHAR_HALF = 0.2 + 0.05 -- the character's box plus a margin: contact counts
+-- things that move by themselves never count
+local MOVES = { character = true, unit = true, ["spider-leg"] = true,
+  ["combat-robot"] = true, ["construction-robot"] = true, ["logistic-robot"] = true }
+-- vehicles and trains count while they stand (agents end up flush against
+-- parked wagons at stations); an unreadable speed counts as standing
+local VEHICLES = { car = true, ["spider-vehicle"] = true, locomotive = true, ["cargo-wagon"] = true,
+  ["fluid-wagon"] = true, ["artillery-wagon"] = true }
+local function moving(e)
+  if not VEHICLES[e.type] then return false end
+  local ok, v = pcall(function() return e.speed end)
+  return ok and type(v) == "number" and v ~= 0
+end
+
+local function box_meets(bb, pos, half)
+  return bb.left_top.x < pos.x + half and bb.right_bottom.x > pos.x - half
+    and bb.left_top.y < pos.y + half and bb.right_bottom.y > pos.y - half
+end
+
+-- Returns the entity, nil when nothing is there, or UNKNOWN when the scan
+-- itself can't run (then the spot is neither free nor known to be blocked).
+local UNKNOWN = "unknown"
+local function solid_at(c, pos, ignore, half)
+  half = half or CHAR_HALF
+  local found
+  local ok = pcall(function()
+    local mine = prototypes.entity["character"].collision_mask.layers
+    local r = CHAR_HALF + 0.05
+    local list = c.surface.find_entities_filtered({ area = { { pos.x - r, pos.y - r }, { pos.x + r, pos.y + r } } })
+    for _, e in ipairs(list) do
+      if e.valid and e ~= c and e ~= ignore and not MOVES[e.type] and not moving(e) then
+        local layers, bb
+        pcall(function() layers = e.prototype.collision_mask.layers end)
+        pcall(function() bb = e.bounding_box end)
+        local solid = type(layers) ~= "table"
+        if not solid then
+          for layer in pairs(layers) do
+            if mine[layer] then solid = true break end
+          end
+        end
+        if solid and (not bb or box_meets(bb, pos, half)) then found = e return end
+      end
+    end
+  end)
+  if not ok then return UNKNOWN end
+  return found
+end
+
+-- the entity a character at pos stands in or against (nil when none or
+-- unknown); entities are userdata in the game, so no type() test here
+local function blocker_at(c, pos)
+  local e = solid_at(c, pos)
+  if e == nil or e == UNKNOWN then return nil end
+  return e
+end
+
+local ESCAPE_SEARCH_TILES = 8
+
+-- A spot to step to: free, and with a gap to every solid thing (the
+-- character's own flush position "fits", but is no way out). Beside the
+-- trapping entity's box first, else the nearest such spot around.
+local function escape_spot(c, e)
+  local function clear(p) return solid_at(c, p) == nil end -- UNKNOWN is not clear
+  local spot
+  pcall(function()
+    local bb = e.bounding_box
+    spot = free_spot.outside(c.surface, { { bb.left_top.x, bb.left_top.y }, { bb.right_bottom.x, bb.right_bottom.y } },
+      c.position, clear)
+  end)
+  if not spot then
+    -- farther out, ring by ring: the nearest free position is often the
+    -- flush one itself, which clear() turns down (at most 8 x 12 probes)
+    local p = c.position
+    for r = 1, ESCAPE_SEARCH_TILES do
+      for k = 0, 11 do
+        local a = k * math.pi / 6
+        local free
+        pcall(function()
+          free = c.surface.find_non_colliding_position("character",
+            { x = p.x + r * math.cos(a), y = p.y + r * math.sin(a) }, 0.5, 0.25)
+        end)
+        if free and clear(free) then return free end
+      end
+    end
+  end
+  return spot
+end
+
+local ESCAPE_ARRIVE_SQ = 0.25 * 0.25
+local give_up
+local MAX_ESCAPES = 3 -- per walk; after that the pathfinder's answer stands
+
+local MAX_UNREAD_TICKS = 3 -- an unreadable start check is tried this often, then the walk goes on
+local UNREAD_NOTE = "the check whether I stood against something couldn't be read"
+local OVERLAP_HALF = 0.2 - 0.01 -- really inside a box, not merely against it
+
+escape_needed = function(state, c)
+  if (state.escapes or 0) >= MAX_ESCAPES then return false end
+  local e = solid_at(c, c.position)
+  if e == UNKNOWN then return (state.unread or 0) < MAX_UNREAD_TICKS end
+  return e ~= nil
+end
+
+-- What to call a blocker in a detail: by name and position only when the
+-- force may perceive it (the same rule as every scan).
+local function describe(c, e)
+  local ok, list = pcall(vision.filter_perceivable, { e }, c.surface, c.force)
+  if ok and type(list) == "table" and list[1] ~= nil then
+    return string.format("the %s at (%.1f, %.1f)", tostring(e.name), e.position.x, e.position.y)
+  end
+  return "something solid"
+end
+
+
+-- An escape that didn't work: the request goes out from where the character
+-- stands (as after MAX_ESCAPES), and the walk goes on with the usual no-path
+-- handling (coarse search, short straight hop). It only fails where it
+-- would have failed anyway; that failure then names the escape.
+give_up = function(state, c, why)
+  state.escape = nil
+  state.escapes = MAX_ESCAPES
+  state.escape_failed = why
+  c.walking_state = { walking = false }
+  state.phase = "request"
+  return nil
+end
+
+local function body_id(c)
+  local id
+  pcall(function() id = c.unit_number end)
+  return id
+end
+
+-- Before a path request: a character in or against a building walks
+-- straight to the nearest spot beside it with a gap. Walking only: held
+-- (the engine doesn't let a character walk out of an overlap) or without a
+-- spot, it gives up the escape and the request goes out from where it
+-- stands. Returns nil to go on with the path request, or "walking" while
+-- stepping clear.
+local function escape(state, c)
+  -- a new body (death and respawn) never follows the old body's escape
+  if state.escape and state.escape.body ~= body_id(c) then state.escape = nil end
+  if not state.escape then
+    local e = solid_at(c, c.position)
+    if e == UNKNOWN then
+      state.unread = (state.unread or 0) + 1
+      if state.unread < MAX_UNREAD_TICKS then
+        c.walking_state = { walking = false }
+        return "walking" -- stand and look again next tick
+      end
+      state.unread_note = UNREAD_NOTE
+      e = nil
+    end
+    if not e then
+      state.phase = "request"
+      return nil
+    end
+    state.escapes = (state.escapes or 0) + 1
+    local what = describe(c, e)
+    local spot = escape_spot(c, e)
+    if not spot then
+      return give_up(state, c, string.format("I was stuck against %s and found no free spot near it to step to", what))
+    end
+    local d = math.sqrt(dist_sq(c.position, spot))
+    state.escape = { spot = { x = spot.x, y = spot.y }, what = what, blocker = e, body = body_id(c),
+      until_tick = game.tick + math.ceil(2 * d / SPEED_TILES_PER_TICK) + 60 }
+  end
+  local s = state.escape
+  local gone = not (s.blocker and s.blocker.valid) -- taken down meanwhile
+  if gone and solid_at(c, c.position) == nil then
+    state.escaped = string.format("%s I was stuck against was taken down meanwhile", s.what)
+  elseif dist_sq(c.position, s.spot) <= ESCAPE_ARRIVE_SQ then
+    -- there, give or take the last step: anything still touching is for the
+    -- next check before the request (bounded by MAX_ESCAPES)
+    state.escaped = string.format("first stepped away from %s I was stuck against", s.what)
+  elseif game.tick < s.until_tick then
+    c.walking_state = { walking = true, direction = direction_toward(c.position, s.spot) }
+    return "walking"
+  else
+    return give_up(state, c, string.format("I was stuck against %s and couldn't walk clear of it to (%.1f, %.1f)",
+      s.what, s.spot.x, s.spot.y))
+  end
+  state.escape = nil
+  c.walking_state = { walking = false }
+  state.phase = "request"
+  return nil
+end
+
 function M.step(state, c, task_id)
   local pos = c.position
   if game.tick % 3600 == 0 then prune_results() end
 
   if dist_sq(pos, state.target) <= state.arrive_within * state.arrive_within then
-    c.walking_state = { walking = false }
-    return "arrived"
+    -- a start inside a building steps clear first, even with the goal this close
+    if not state.inside_checked and state.phase ~= "escape" then
+      -- every non-moving solid entity is checked for a real overlap (not
+      -- just the first one touching), whatever order the scan returns
+      local e = solid_at(c, pos, nil, OVERLAP_HALF)
+      if e == UNKNOWN and (state.unread or 0) + 1 < MAX_UNREAD_TICKS then
+        state.unread = (state.unread or 0) + 1
+        c.walking_state = { walking = false }
+        return nil -- look again next tick
+      end
+      state.inside_checked = true
+      if e == UNKNOWN then
+        state.unread = (state.unread or 0) + 1
+        state.unread_note = UNREAD_NOTE
+      elseif e and (state.escapes or 0) < MAX_ESCAPES then
+        state.phase = "escape"
+      end
+    end
+    if state.phase ~= "escape" then
+      c.walking_state = { walking = false }
+      return "arrived"
+    end
   end
   if state.deadline and game.tick > state.deadline then
     local remaining = math.sqrt(dist_sq(pos, state.target))
@@ -204,7 +438,21 @@ function M.step(state, c, task_id)
   end
 
   if state.phase == "request" then
+    request_path(state, c, task_id) -- or turns to "escape" first
+  end
+  if state.phase == "escape" then
+    local r = escape(state, c)
+    if r == "walking" then return nil end
+    if r then return r end
+    if dist_sq(c.position, state.target) <= state.arrive_within * state.arrive_within then
+      c.walking_state = { walking = false }
+      return "arrived"
+    end
     request_path(state, c, task_id)
+    if state.phase == "escape" then -- still against something: next tick
+      c.walking_state = { walking = false }
+      return nil
+    end
   end
 
   if state.phase == "waiting" then
@@ -260,6 +508,12 @@ function M.step(state, c, task_id)
       c.walking_state = { walking = false }
       return nil
     end
+  end
+
+  -- a re-request (bad path, coarse retry) that turned into an escape first
+  if state.phase == "escape" then
+    c.walking_state = { walking = false }
+    return nil
   end
 
   if state.phase == "retry_wait" then
@@ -393,12 +647,14 @@ function M.tick(task)
   end
   local r = M.step(task._walk, c, task.id)
   if r == "arrived" then
+    local w = task._walk
+    local note = (w.escaped and (" — " .. w.escaped) or "") .. (w.unread_note and (" — note: " .. w.unread_note) or "")
     if task._walk.blocked_goal then
       return { status = "done", detail = string.format(
-        "arrived at (%.1f, %.1f), next to the goal — (%.1f, %.1f) itself is blocked (a rock, building or water)",
-        c.position.x, c.position.y, task.target.x, task.target.y) }
+        "arrived at (%.1f, %.1f), next to the goal — (%.1f, %.1f) itself is blocked (a rock, building or water)%s",
+        c.position.x, c.position.y, task.target.x, task.target.y, note) }
     end
-    return { status = "done", detail = string.format("arrived at (%.1f, %.1f)", c.position.x, c.position.y) }
+    return { status = "done", detail = string.format("arrived at (%.1f, %.1f)%s", c.position.x, c.position.y, note) }
   elseif type(r) == "table" then
     return { status = "failed", detail = r.failed }
   end
