@@ -355,6 +355,20 @@ do -- a turret whose refill took nothing is still repaired
     "refill took nothing: the turret is still repaired, no ammo lost (" .. t.health .. ")")
 end
 
+do -- unreachable is the target's state: a turret needing ammo and repair is approached once per 30 s
+  _G.said, approached, unreachable = nil, {}, { { x = 3, y = 0 } }
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  local t = turret(3, 0)
+  t.health = 100
+  local task = guard(1700)
+  check(approaches_to(3, 0) == 1,
+    "unreachable turret needing ammo and repair: one approach in 30 s (" .. approaches_to(3, 0) .. ")")
+  check(count_of(_G.said, "can't reach the gun-turret") == 1, "unreachable turret needing both: said once")
+  unreachable = {}
+  guard(600, task)
+  check(t.ammo == 10 and t.health == 400, "reachable again after 30 s: refilled and repaired")
+end
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)

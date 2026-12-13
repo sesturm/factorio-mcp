@@ -212,7 +212,9 @@ local function service(task, c, def)
       pcall(chat.say, { text = text })
       pcall(events.push, "supply_warning", text)
     end
-    skip_for_now(def, def.service_kind, target)
+    -- unreachable is the target's state, not the service's: both kinds wait
+    skip_for_now(def, "turret", target)
+    skip_for_now(def, "repair", target)
     def.service = nil
     task._approach = nil
     return false
