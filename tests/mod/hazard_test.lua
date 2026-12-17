@@ -974,27 +974,22 @@ do -- (2) follow_player standing by the player is guarded; the follow goes on af
   check(#event_texts("stepped_out") == 0 and status_of(id) == "done", "follow: its own walk isn't interrupted")
 end
 
-do -- (3) fresh puddles landing on a companion that stands still never count: the wait job finishes
+do -- (3) a fresh puddle every 3 s for 60 s on a companion that stands still: its job finishes
   reset(0.5, 0.5)
-  acid(0.5, 0.5)
-  local id = enqueue({ type = "wait_until", need = 20 * 60 })
-  local seen, spat, next_spit = 0, 1, nil
-  for _ = 1, 20 * 60 + 200 do
+  local id = enqueue({ type = "wait_until", need = 60 * 60 })
+  local spat, next_spit = 0, game.tick + 1
+  for _ = 1, 90 * 60 do
+    if game.tick >= next_spit and spat < 20 then
+      acid(c.position.x, c.position.y) -- the spitter's puddle lands right where it stands
+      spat, next_spit = spat + 1, next_spit + 180
+    end
     run(1)
-    local n = #event_texts("stepped_out")
-    if n > seen then
-      seen = n
-      next_spit = game.tick + 120 -- the spitter's next puddle lands right where it stands
-    end
-    if next_spit and game.tick >= next_spit and spat < 8 then
-      acid(c.position.x, c.position.y)
-      spat, next_spit = spat + 1, nil
-    end
     if status_of(id) ~= "pending" then break end
   end
   local st, detail = status_of(id)
-  check(spat == 8 and seen == 8, "fresh puddles: 8 puddles, 8 step-outs (" .. spat .. ", " .. seen .. ")")
-  check(st == "done", "fresh puddles: the wait job finishes, no cap (" .. tostring(detail) .. ")")
+  local seen = #event_texts("stepped_out")
+  check(spat == 20 and seen == 20, "fresh puddles: 20 puddles in 60 s, 20 step-outs (" .. spat .. ", " .. seen .. ")")
+  check(st == "done", "fresh puddles: the job finishes, no cap (" .. tostring(detail) .. ")")
 end
 
 -- a runner that puts the character back into the same puddle after every
@@ -1018,30 +1013,30 @@ local function walk_back(id, n, max_ticks)
   return seen
 end
 
-do -- (3) a runner that keeps walking back into the same puddle: fails after the 13th detection, outside the fire
+do -- (3) a runner that keeps walking back into the same puddle: fails at the 41st detection, outside the fire
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   local id = enqueue({ type = "wait_until", need = 100000 })
-  local seen = walk_back(id, 100)
+  local seen = walk_back(id, 100, 20000)
   local st, detail = status_of(id)
-  check(st == "failed" and has(detail, "standing in spitter acid again and again: stepped out 12 times in")
-    and has(detail, "; stopped (out at"), "again and again: fails after 12 step-outs (" .. tostring(detail) .. ")")
-  check(seen == 13, "again and again: the 13th step-out still happens (" .. seen .. ")")
+  check(st == "failed" and has(detail, "standing in spitter acid again and again: stepped out 40 times in")
+    and has(detail, "; stopped (out at"), "again and again: fails after 40 step-outs (" .. tostring(detail) .. ")")
+  check(seen == 41, "again and again: the 41st step-out still happens (" .. seen .. ")")
   check(out_of_acid(c.position) and hazards.standing_in(c) == nil, "again and again: outside the fire when it fails")
   local last = event_texts("stepped_out")[seen]
   check(has(last, "stops"), "again and again: the last stepped_out event says the job stops")
 end
 
-do -- (3) the window slides: 12 step-outs, a pause of 61 s, then more: no failure
+do -- (3) the window slides: 40 step-outs, a pause of 61 s, then more: no failure
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   local id = enqueue({ type = "wait_until", need = 100000 })
-  local seen = walk_back(id, 11) -- the first step plus 11 walk-backs: 12
-  check(seen == 12 and status_of(id) == "pending", "window: 12 step-outs, the job goes on (" .. seen .. ")")
+  local seen = walk_back(id, 39, 20000) -- the first step plus 39 walk-backs: 40
+  check(seen == 40 and status_of(id) == "pending", "window: 40 step-outs, the job goes on (" .. seen .. ")")
   run(61 * 60)
   c.position = { x = 0.5, y = 0.5 }
   seen = walk_back(id, 5)
-  check(seen == 18 and status_of(id) == "pending", "window: 6 more after the pause, still no failure ("
+  check(seen == 46 and status_of(id) == "pending", "window: 6 more after the pause, still no failure ("
     .. seen .. ", " .. tostring(select(2, status_of(id))) .. ")")
   tasks.cancel({ task_id = id })
   run(2)

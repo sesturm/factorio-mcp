@@ -50,7 +50,10 @@
 -- detection that would be its (MAX_STEPS + 1)-th step-out within the sliding
 -- STEPS_WINDOW_TICKS still steps out by the rules above, and once the
 -- character is out the job fails. One rule, no guessing whether the runner
--- or a spitter put it there; it never ends standing in fire. A body, ground, enemies or fire that can't be read
+-- or a spitter put it there: a passive wait under one spitter steps out
+-- about 20 times a minute; the cap of 40 is about twice that and only ends
+-- a job that keeps going back in, or that's under fire heavier than one
+-- companion should stand in. It never ends standing in fire. A body, ground, enemies or fire that can't be read
 -- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason;
 -- with no body at all (dead) the guard stands back. The runner resumes
 -- where it left off once the character is out; however the job ends,
@@ -76,7 +79,7 @@ local ENEMY_TYPES = { "unit", "unit-spawner", "turret", "spider-unit", "segmente
 -- enemies that don't move: known (charted) ones count even in fog
 local STATIC_TYPES = { "turret", "ammo-turret", "fluid-turret", "electric-turret" }
 -- a job steps out at most this many times in this sliding window (then once more, and it fails)
-M.MAX_STEPS, M.STEPS_WINDOW_TICKS = 12, 60 * 60
+M.MAX_STEPS, M.STEPS_WINDOW_TICKS = 40, 60 * 60
 -- jobs that move the character themselves (follow_player only while its own walk is under way)
 M.EXEMPT = { walk_to = true, drive_to = true }
 -- our things that are no footprint to keep off (they move, or are no building)
