@@ -974,7 +974,54 @@ do -- (2) follow_player standing by the player is guarded; the follow goes on af
   check(#event_texts("stepped_out") == 0 and status_of(id) == "done", "follow: its own walk isn't interrupted")
 end
 
-do -- (3) a job that keeps ending up in fire again: bounded
+do -- (3) fresh puddles landing on a companion that stands still never count: the wait job finishes
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "wait_until", need = 20 * 60 })
+  local seen, spat, next_spit = 0, 1, nil
+  for _ = 1, 20 * 60 + 200 do
+    run(1)
+    local n = #event_texts("stepped_out")
+    if n > seen then
+      seen = n
+      next_spit = game.tick + 120 -- the spitter's next puddle lands right where it stands
+    end
+    if next_spit and game.tick >= next_spit and spat < 8 then
+      acid(c.position.x, c.position.y)
+      spat, next_spit = spat + 1, nil
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(spat == 8 and seen == 8, "fresh puddles: 8 puddles, 8 step-outs (" .. spat .. ", " .. seen .. ")")
+  check(st == "done", "fresh puddles: the wait job finishes, no cap (" .. tostring(detail) .. ")")
+end
+
+do -- (3) the runner moved on, then a fresh puddle lands there: no re-entry either
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "wait_until", need = 20 * 60 })
+  local seen, spat, next_spit = 0, 1, nil
+  for _ = 1, 20 * 60 + 200 do
+    run(1)
+    local n = #event_texts("stepped_out")
+    if n > seen then
+      seen = n
+      next_spit = game.tick + 120
+    end
+    if next_spit and game.tick >= next_spit and spat < 8 then
+      c.position = { x = c.position.x + 1, y = c.position.y } -- moved a tile, onto clean ground
+      acid(c.position.x, c.position.y)
+      spat, next_spit = spat + 1, nil
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(spat == 8 and seen == 8, "moved, then fresh puddles: 8 step-outs (" .. spat .. ", " .. seen .. ")")
+  check(st == "done", "moved, then fresh puddles: no cap (" .. tostring(detail) .. ")")
+end
+
+do -- (3) a runner that walks back into the same puddle: stops after 5 re-entries, outside the fire
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   local id = enqueue({ type = "wait_until", need = 100000 })
@@ -984,14 +1031,18 @@ do -- (3) a job that keeps ending up in fire again: bounded
     local n = #event_texts("stepped_out")
     if n > seen then
       seen = n
-      c.position = { x = 0.5, y = 0.5 } -- back into the same puddle
+      if status_of(id) == "pending" then
+        game.tick = game.tick + 30
+        c.position = { x = 0.5, y = 0.5 } -- the runner walks it back into the same puddle
+      end
     end
     if status_of(id) ~= "pending" then break end
   end
   local st, detail = status_of(id)
-  check(st == "failed" and has(detail, "kept walking back into fire (5 step-outs in"),
-    "again and again: fails after 5 step-outs (" .. tostring(detail) .. ")")
-  check(seen == 5, "again and again: exactly 5 step-outs (" .. seen .. ")")
+  check(st == "failed" and has(detail, "stopped after 5 re-entries"),
+    "again and again: fails after 5 re-entries (" .. tostring(detail) .. ")")
+  check(seen == 6, "again and again: the first step plus 5 re-entries, the last one walked out too (" .. seen .. ")")
+  check(out_of_acid(c.position) and hazards.standing_in(c) == nil, "again and again: outside the fire when it fails")
 end
 
 do -- (5) standing on a rail (no collision with a character): a belt inside its box is not crossed

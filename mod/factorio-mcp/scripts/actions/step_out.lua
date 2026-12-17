@@ -42,8 +42,15 @@
 --
 -- Bounded: no candidate, too many picks or not out within STEP_TICKS of the
 -- first sight of the fire fails the job with the acid reason and the
--- refusals per kind; so does a job that needs more than MAX_STEPS step-outs
--- within STEPS_WINDOW_TICKS (it keeps ending up in fire). A body, ground, enemies or fire that can't be read
+-- refusals per kind. A job whose runner keeps taking the character back
+-- into fire ends too: a step-out counts as a re-entry when the fire it now
+-- stands in is one it already stepped out of in this job, or when it moved
+-- more than REENTRY_MOVE since the last step-out ended into a fire that was
+-- already there then (KNOWN_RADIUS around the end; unreadable counts as
+-- there). A fresh puddle landing on a character that stands still never
+-- counts. At the MAX_REENTRIES-th re-entry within REENTRY_WINDOW_TICKS the
+-- character still steps out by the rules above, and only then the job
+-- fails; it never ends standing in fire. A body, ground, enemies or fire that can't be read
 -- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason;
 -- with no body at all (dead) the guard stands back. The runner resumes
 -- where it left off once the character is out; however the job ends,
@@ -68,8 +75,11 @@ local CHAR_HALF = 0.2           -- half the character's collision box
 local ENEMY_TYPES = { "unit", "unit-spawner", "turret", "spider-unit", "segmented-unit" }
 -- enemies that don't move: known (charted) ones count even in fog
 local STATIC_TYPES = { "turret", "ammo-turret", "fluid-turret", "electric-turret" }
--- a character walking back into fire within one job: at most this many steps in this window
-M.MAX_STEPS, M.STEPS_WINDOW_TICKS = 5, 60 * 60
+-- a runner taking the character back into fire: at most this many re-entries in this window
+M.MAX_REENTRIES, M.REENTRY_WINDOW_TICKS = 5, 60 * 60
+local REENTRY_MOVE = 0.5        -- moved farther than this since the last step-out: it walked in
+local KNOWN_RADIUS = 32         -- fires around the end of a step-out that count as known there
+local SAME_FIRE = 0.05          -- fires don't move: one at the same place is the same fire
 -- jobs that move the character themselves (follow_player only while its own walk is under way)
 M.EXEMPT = { walk_to = true, drive_to = true }
 -- our things that are no footprint to keep off (they move, or are no building)
@@ -390,12 +400,40 @@ local function unread_scan(task, c, text)
   return hold_unread(task, c, "_hazard_unread_scan", text)
 end
 
+-- The places of the fires within `radius` of pos, or nil when they can't be
+-- read (then every fire counts as known, A.2).
+local function fire_places(c, pos, radius, only_covering)
+  local fires = hazards.fires(c, pos, radius)
+  if not fires then return nil end
+  local list = {}
+  for _, f in ipairs(fires) do
+    local p = fire_pos(f)
+    if not p then return nil end
+    if not only_covering or hazards.covers(f, pos) then list[#list + 1] = { x = p.x, y = p.y } end
+  end
+  return list
+end
+
+local function near_any(list, p, r)
+  for _, q in ipairs(list) do
+    if (q.x - p.x) ^ 2 + (q.y - p.y) ^ 2 <= r * r then return true end
+  end
+  return false
+end
+
 local function done(task, c, s)
   task._hazard = nil
   stand(c)
-  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) goes on",
-    companion.context(), s.label, c.position.x, c.position.y, tostring(task.id), tostring(task.type)),
+  local pos = { x = c.position.x, y = c.position.y }
+  -- what the next detection is judged against (see is_reentry)
+  task._hazard_last = { x = pos.x, y = pos.y, known = fire_places(c, pos, KNOWN_RADIUS) }
+  local stop = s.cap and string.format("kept walking back into %s; out at (%.1f, %.1f); stopped after %d re-entries in %d s",
+    s.label, pos.x, pos.y, s.cap.count, s.cap.seconds)
+  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) %s",
+    companion.context(), s.label, pos.x, pos.y, tostring(task.id), tostring(task.type),
+    stop and "stops: it kept walking back into fire" or "goes on"),
     { companion = companion.context(), job_id = task.id, ticks = game.tick - s.started })
+  if stop then return failed(stop) end
   return nil
 end
 
@@ -492,6 +530,52 @@ function M.stop(task)
   task._hazard_unread_scan, task._hazard_unread_route = nil, nil
 end
 
+-- Is the fire just found under the character a re-entry? The same fire it
+-- already stepped out of in this job (a felt hit within HIT_NEAR of one's
+-- reach), or it moved more than REENTRY_MOVE since the last step-out ended
+-- and the fire was there then. A place that can't be read counts as known.
+local function is_felt(fire) return type(fire) == "table" and rawget(fire, "felt") == true end
+
+local function is_reentry(task, fire, origin)
+  local last = task._hazard_last
+  if not last then return false end
+  local p = fire_pos(fire)
+  local left = task._hazard_left or {}
+  local r = is_felt(fire) and (hazards.IN_RADIUS + hazards.HIT_NEAR) or SAME_FIRE
+  if p then
+    if near_any(left, p, r) then return true end
+  end
+  local moved = (origin.x - last.x) ^ 2 + (origin.y - last.y) ^ 2 > REENTRY_MOVE * REENTRY_MOVE
+  if not moved then return false end
+  if not p or not last.known then return true end
+  return near_any(last.known, p, r)
+end
+
+-- Counts a re-entry; returns {count, seconds} once MAX_REENTRIES are reached
+-- within the window, else nil.
+local function count_reentry(task, c, fire, origin)
+  if not is_reentry(task, fire, origin) then return nil end
+  local recent = {}
+  for _, t in ipairs(task._hazard_reentries or {}) do
+    if game.tick - t < M.REENTRY_WINDOW_TICKS then recent[#recent + 1] = t end
+  end
+  recent[#recent + 1] = game.tick
+  task._hazard_reentries = recent
+  if #recent < M.MAX_REENTRIES then return nil end
+  return { count = #recent, seconds = math.ceil((game.tick - recent[1]) / 60) }
+end
+
+-- The fires this step leaves (those reaching the origin, and the one found).
+local function remember_left(task, c, fire, origin)
+  local left = task._hazard_left or {}
+  local p = fire_pos(fire)
+  if p and not is_felt(fire) then left[#left + 1] = { x = p.x, y = p.y } end
+  for _, q in ipairs(fire_places(c, origin, hazards.IN_RADIUS + 1, true) or {}) do left[#left + 1] = q end
+  -- bounded: only the latest ones matter
+  while #left > 64 do table.remove(left, 1) end
+  task._hazard_left = left
+end
+
 -- Returns nil (run the job's tick), "hold" (the character is stepping out;
 -- skip the runner this tick) or {status = "failed", detail = ...}.
 function M.guard(task, c)
@@ -525,21 +609,13 @@ function M.guard(task, c)
   if not s then
     task._hazard = nil
     if not fire then return nil end
-    -- walking back into fire again and again: the job ends with the reason (A.3)
-    local recent = {}
-    for _, t in ipairs(task._hazard_steps or {}) do
-      if game.tick - t < M.STEPS_WINDOW_TICKS then recent[#recent + 1] = t end
-    end
-    task._hazard_steps = recent
-    if #recent >= M.MAX_STEPS then
-      stand(c)
-      return failed(string.format("standing in %s at (%.1f, %.1f); kept walking back into fire (%d step-outs in %d s)",
-        hazards.label(fire.name), c.position.x, c.position.y, #recent, math.ceil((game.tick - recent[1]) / 60)))
-    end
-    recent[#recent + 1] = game.tick
     local origin = { x = c.position.x, y = c.position.y }
     s = { label = hazards.label(fire.name), origin = origin, started = game.tick,
       deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
+    -- the runner taking it back into fire again and again: this step-out
+    -- still happens, then the job ends with the reason (A.3)
+    s.cap = count_reentry(task, c, fire, origin)
+    remember_left(task, c, fire, origin)
     task._hazard = s
   end
   return step(task, c, s, fire)
