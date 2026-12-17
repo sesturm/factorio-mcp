@@ -124,6 +124,8 @@ local function reset(x, y)
   enemy_scan_breaks = false
   perceive_breaks = false
   walk_via = nil
+  walk_defer = false
+  walk_delivered = nil
   storage.events = { list = {}, next_id = 1 }
   storage.hazard_hits = nil
   c = { valid = true, name = "character", type = "character", force = pf, surface = surface,
@@ -177,6 +179,13 @@ local walk_blocked = false
 walk_via = nil
 local function dist2(a, b) return (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 end
 local walk_targets = {}
+-- Like the game: step() only sets walking_state; the engine moves the body
+-- after the script's tick (see run), so a later walking_state = {walking =
+-- false} in the same tick stops it. With `walk_defer`, the path of a
+-- `walk_via` route arrives inside a later step() (waiting -> following), and
+-- that same call already sets the movement, as walk.lua does.
+walk_defer = false
+walk_delivered = nil
 local walk_stub = {
   begin = function(state, _, target, arrive)
     for k in pairs(state) do state[k] = nil end
@@ -185,16 +194,25 @@ local walk_stub = {
     walk_targets[#walk_targets + 1] = state.target
     -- a route like the pathfinder's: `walk_via` waypoints (used once), then the target
     if walk_via then
-      state.path = {}
-      for _, w in ipairs(walk_via) do state.path[#state.path + 1] = { x = w.x, y = w.y } end
-      state.path[#state.path + 1] = { x = target.x, y = target.y }
-      state.waypoint, state.phase = 1, "following"
+      local path = {}
+      for _, w in ipairs(walk_via) do path[#path + 1] = { x = w.x, y = w.y } end
+      path[#path + 1] = { x = target.x, y = target.y }
+      if walk_defer then
+        state.pending, state.phase = path, "waiting"
+      else
+        state.path, state.waypoint, state.phase = path, 1, "following"
+      end
       walk_via = nil
     else
       state.phase = "straight"
     end
   end,
   step = function(state, ch)
+    if state.phase == "waiting" then
+      -- the pathfinder's answer arrives now
+      state.path, state.waypoint, state.phase, state.pending = state.pending, 1, "following", nil
+      walk_delivered = { tick = game.tick, from = { x = ch.position.x, y = ch.position.y } }
+    end
     local goal = state.target
     if state.phase == "following" then
       while state.path[state.waypoint] and dist2(ch.position, state.path[state.waypoint]) <= 0.04 do
@@ -202,15 +220,31 @@ local walk_stub = {
       end
       if state.path[state.waypoint] then goal = state.path[state.waypoint] else state.phase = "straight" end
     end
-    local dx, dy = goal.x - ch.position.x, goal.y - ch.position.y
-    local d = math.sqrt(dx * dx + dy * dy)
-    if dist2(ch.position, state.target) <= state.arrive * state.arrive then return "arrived" end
-    if walk_blocked or d == 0 then return nil end
-    local s = math.min(0.15, d)
-    ch.position = { x = ch.position.x + dx / d * s, y = ch.position.y + dy / d * s }
+    if dist2(ch.position, state.target) <= state.arrive * state.arrive then
+      ch.walking_state = { walking = false }
+      return "arrived"
+    end
+    if walk_blocked or dist2(ch.position, goal) == 0 then
+      ch.walking_state = { walking = false }
+      return nil
+    end
+    ch.walking_state = { walking = true, toward = { x = goal.x, y = goal.y } }
     return nil
   end,
 }
+-- the engine's part of a tick: a walking character moves 0.15 tiles
+local function engine_tick()
+  local ws = c.walking_state
+  if ws and ws.walking and ws.toward then
+    local dx, dy = ws.toward.x - c.position.x, ws.toward.y - c.position.y
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d > 0 then
+      local st = math.min(0.15, d)
+      c.position = { x = c.position.x + dx / d * st, y = c.position.y + dy / d * st }
+    end
+  end
+  c.walking_state = { walking = false } -- lasts one tick
+end
 -- every runner counts its ticks; the job is done after `need` ticks
 local ticked = {}
 local function runner_tick(t)
@@ -241,6 +275,7 @@ local function run(n)
   for _ = 1, n do
     game.tick = game.tick + 1
     tasks.on_tick()
+    engine_tick()
   end
 end
 local function status_of(id)
@@ -707,40 +742,67 @@ do -- leaving the fire with the enemy scan unreadable: hold, then fail with the 
   check(ticked[id] == nil, "unreadable enemies: the job never resumed on unknown data")
 end
 
-do -- the route's next waypoint runs past another puddle: rejected, another way out
-  reset(0.5, 0.5)
-  acid(0.5, 0.5)
-  local other = acid(4.5, 4.5)
-  walk_targets = {}
-  walk_via = { { x = 4.5, y = 3.0 } } -- 1.5 tiles from the other puddle
-  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
-  local closest = math.huge
-  for _ = 1, 150 do
-    run(1)
-    closest = math.min(closest, dist(c.position, other.position))
-    if status_of(id) ~= "pending" then break end
+-- Both route tests run with the path at once and with the path arriving
+-- inside walk.step (the walker then sets the movement in the same call):
+-- the first waypoint must be checked on that very tick.
+local function delivery_moved()
+  if walk_delivered and walk_delivered.tick == game.tick then
+    return dist(c.position, walk_delivered.from)
   end
-  check(#walk_targets >= 2, "route: a way past another puddle is dropped")
-  check(closest > 2, "route: the character never came within 2 tiles of the other puddle (" .. closest .. ")")
-  check(status_of(id) == "done", "route: the job finished after stepping out another way")
+  return nil
 end
 
-do -- the route's next waypoint heads toward the enemy: rejected
-  reset(0.5, 0.5)
-  acid(0.5, 0.5)
-  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 } })
-  walk_targets = {}
-  walk_via = { { x = 3.5, y = 0.5 } } -- 3 tiles toward the spitter
-  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
-  local nearest_d = math.huge
-  for _ = 1, 150 do
-    run(1)
-    nearest_d = math.min(nearest_d, dist(c.position, spitter.position))
-    if status_of(id) ~= "pending" then break end
+for _, defer in ipairs({ false, true }) do
+  local how = defer and " (path arrives later)" or ""
+  do -- the route's next waypoint runs past another puddle: rejected, another way out
+    reset(0.5, 0.5)
+    walk_defer = defer
+    acid(0.5, 0.5)
+    local other = acid(4.5, 4.5)
+    walk_targets = {}
+    walk_via = { { x = 4.5, y = 3.0 } } -- 1.5 tiles from the other puddle
+    local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+    local closest, moved_on_delivery = math.huge, nil
+    for _ = 1, 150 do
+      run(1)
+      moved_on_delivery = moved_on_delivery or delivery_moved()
+      closest = math.min(closest, dist(c.position, other.position))
+      if status_of(id) ~= "pending" then break end
+    end
+    check(#walk_targets >= 2, "route: a way past another puddle is dropped" .. how)
+    check(closest > 2, "route: the character never came within 2 tiles of the other puddle (" .. closest .. ")" .. how)
+    if defer then
+      check(moved_on_delivery == 0, "route: no step on the tick the bad path arrives ("
+        .. tostring(moved_on_delivery) .. ")")
+    end
+    check(status_of(id) == "done", "route: the job finished after stepping out another way" .. how)
   end
-  check(#walk_targets >= 2, "route: a way toward the enemy is dropped")
-  check(nearest_d >= 12 - 0.4, "route: the character never got notably closer to the enemy (" .. nearest_d .. ")")
-  check(status_of(id) == "done", "route: the job finished after stepping out another way")
+
+  do -- the route's next waypoint heads toward the enemy: rejected
+    reset(0.5, 0.5)
+    walk_defer = defer
+    acid(0.5, 0.5)
+    local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 } })
+    walk_targets = {}
+    walk_via = { { x = 3.5, y = 0.5 } } -- 3 tiles toward the spitter
+    local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+    local nearest_d, moved_on_delivery = math.huge, nil
+    for _ = 1, 150 do
+      run(1)
+      moved_on_delivery = moved_on_delivery or delivery_moved()
+      nearest_d = math.min(nearest_d, dist(c.position, spitter.position))
+      if status_of(id) ~= "pending" then break end
+    end
+    check(#walk_targets >= 2, "route: a way toward the enemy is dropped" .. how)
+    check(nearest_d >= 12 - 0.4, "route: the character never got notably closer to the enemy (" .. nearest_d .. ")"
+      .. how)
+    if defer then
+      check(moved_on_delivery == 0, "route: no step toward the enemy on the tick the path arrives ("
+        .. tostring(moved_on_delivery) .. ")")
+      check(nearest_d >= 12, "route: not even a fraction closer to the enemy" .. how .. " (" .. nearest_d .. ")")
+    end
+    check(status_of(id) == "done", "route: the job finished after stepping out another way" .. how)
+  end
 end
 
 do -- an unreadable ground scan holds the runner and then fails with the reason

@@ -17,7 +17,9 @@
 -- waypoint the walker heads to are re-checked every tick against that same
 -- point (a waypoint also must not run within CLEAR_RADIUS of any fire but
 -- the ones the character started in); a tile or route that fails is dropped
--- and another tile chosen. The step is bounded (STEP_TICKS from the first
+-- and another tile chosen. A new path or waypoint the walker takes up inside
+-- walk.step is checked right after it, before the engine moves the body. The
+-- step is bounded (STEP_TICKS from the first
 -- sight of the fire); without a tile, or when the step doesn't finish in
 -- time, the job fails with the reason. Enemies or fire that can't be read
 -- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason.
@@ -400,7 +402,24 @@ function M.guard(task, c)
   end
   task._hazard_unread_way = nil
 
+  local before_phase, before_wp = s.walk.phase, s.walk.waypoint
   local r = walk.step(s.walk, c, task.id)
+  if r == nil and (s.walk.phase ~= before_phase or s.walk.waypoint ~= before_wp) then
+    -- a path arrived, or the walker moved on to a new waypoint, inside this
+    -- step, and it has already set the movement toward it: check that
+    -- waypoint before the engine moves the body (walking_state applies
+    -- after the script's tick, so stopping it here means no step at all)
+    local ok3, uwhy3 = still_ok(c, s)
+    if uwhy3 then
+      c.walking_state = { walking = false }
+      return unread(task, c, uwhy3)
+    end
+    if not ok3 then
+      c.walking_state = { walking = false }
+      if s.route_bad then s.excluded[s.spot.x .. "," .. s.spot.y] = true end
+      return "hold" -- the next tick picks another tile (bounded by the deadline)
+    end
+  end
   if r == "arrived" then
     local again, awhy = hazards.standing_in(c)
     if awhy then return "hold" end -- unknown: the next tick's check counts it (bounded)
