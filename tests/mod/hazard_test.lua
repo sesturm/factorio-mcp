@@ -207,8 +207,8 @@ local walk_stub = {
     state.arrive = arrive
     walk_targets[#walk_targets + 1] = state.target
     if walk_escape then
+      -- like walk.lua, the escape spot depends on the building, not on the target
       state.escape_spot = { x = walk_escape.x, y = walk_escape.y }
-      walk_escape = nil
       state.phase = "request"
       return
     end
@@ -886,7 +886,9 @@ for _, defer in ipairs({ false, true }) do
   end
 end
 
-do -- (A) flush against a building: the walker's escape spot is a waypoint, checked like any other
+do -- (A) flush against a building: the walker's escape spot is a waypoint, checked like any other;
+  -- when it leads toward the enemy, the character walks straight at its tile if that line is clear
+  -- (measured live: refusing the escape alone dropped one tile a tick until none was left)
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 },
@@ -902,7 +904,29 @@ do -- (A) flush against a building: the walker's escape spot is a waypoint, chec
   end
   check(nearest_d >= 12 - 0.25, "escape: the character never stepped toward the enemy to clear a building ("
     .. nearest_d .. ")")
-  check(#walk_targets >= 2 and status_of(id) == "done", "escape: another tile, then the job finished")
+  check(#walk_targets == 1, "escape: the tile is kept, the straight way taken (" .. #walk_targets .. " tiles)")
+  check(status_of(id) == "done", "escape: out of the fire, the job finished (" .. tostring(status_of(id)) .. ")")
+end
+
+do -- (A) neither the escape nor the straight line is clear: the failure says so (not just "no safe tile")
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  local other = acid(-2.5, 0.5)
+  water = function(p) return not (p.y == 0.5 and p.x < 0.5) end -- only west of the character, past the puddle
+  walk_escape = { x = 3.5, y = 0.5 }
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local closest = math.huge
+  for _ = 1, 400 do
+    run(1)
+    closest = math.min(closest, dist(c.position, other.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(closest >= 3 - 1e-6, "escape blocked: no step past the other puddle (" .. closest .. ")")
+  check(st == "failed" and has(detail, "whose way out was unsafe"), "escape blocked: the failure counts the "
+    .. "dropped ways (" .. tostring(detail) .. ")")
 end
 
 do -- (B) a straight leg crossing another puddle: the whole stretch is checked, not only its end
@@ -999,6 +1023,22 @@ do -- (E) the pathfinder is slow: walk straight at the tile when that line is cl
   end
   check(out_at and out_at <= 60, "slow path: out of the fire within 1 s (" .. tostring(out_at) .. " ticks)")
   check(status_of(id) == "done", "slow path: the job finished")
+end
+
+do -- (E) ... nor through a building (measured live: it pushed against a turret until the path came)
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "stone-wall", type = "wall", force = pf, position = { x = 2.5, y = 0.5 }, half = 0.5, solid = true })
+  water = function(p) return not (p.y == 0.5 and p.x > 0.5) end
+  walk_delay = 60
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local east = -math.huge
+  for _ = 1, 50 do
+    run(1)
+    east = math.max(east, c.position.x)
+  end
+  check(east <= 0.5 + 1e-6, "slow path: no straight walk into a building (" .. east .. ")")
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
 end
 
 do -- (E) ... but not when the straight line runs past more fire: then it waits for the path

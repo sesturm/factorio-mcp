@@ -31,9 +31,11 @@
 -- a fraction of a tile); the target tile itself never comes closer. A path or
 -- waypoint the walker takes up inside walk.step is checked right after it,
 -- before the engine moves the body. A tile or way that fails is dropped and
--- another tile chosen. While the pathfinder hasn't answered yet, the
--- character walks straight toward the tile when that straight line passes
--- the same checks, and otherwise waits.
+-- another tile chosen. While the pathfinder hasn't answered yet, or when
+-- the walker's escape from a building leads somewhere unsafe, the character
+-- walks straight toward the tile when that straight line passes the same
+-- checks and fits a character all along; otherwise it waits for the path (or, for the escape, drops the
+-- tile).
 --
 -- The step is bounded (STEP_TICKS from the first sight of the fire); without
 -- a tile, or when the step doesn't finish in time, the job fails with the
@@ -91,7 +93,7 @@ end
 local function tile_key(p) return p.x .. "," .. p.y end
 
 -- why tiles were turned down, for the failure text
-local function counters() return { fire = 0, enemy = 0, unknown = 0, blocked = 0, ours = 0 } end
+local function counters() return { fire = 0, enemy = 0, unknown = 0, blocked = 0, ours = 0, dropped = 0 } end
 
 -- The job's map target, if it has one ({x, y} in position, target or center).
 local function job_target(task)
@@ -227,10 +229,11 @@ end
 
 local function no_tile_text(why)
   local parts = {}
-  for _, k in ipairs({ "fire", "enemy", "unknown", "blocked", "ours" }) do
+  for _, k in ipairs({ "fire", "enemy", "unknown", "blocked", "ours", "dropped" }) do
     if why[k] > 0 then
       parts[#parts + 1] = why[k] .. " " .. ({ fire = "near fire", enemy = "toward or among enemies",
-        unknown = "unexplored", blocked = "water or blocked", ours = "our buildings" })[k]
+        unknown = "unexplored", blocked = "water or blocked", ours = "our buildings",
+        dropped = "whose way out was unsafe" })[k]
     end
   end
   return "no safe tile within " .. M.SEARCH_RADIUS .. " tiles" .. (#parts > 0 and (" (" .. table.concat(parts, ", ")
@@ -255,11 +258,14 @@ function M.safe_spot(task, c, origin, excluded)
   local cx, cy = math.floor(pos.x) + 0.5, math.floor(pos.y) + 0.5
   local r = M.SEARCH_RADIUS
   local cands = {}
+  local why = counters()
   for dx = -r, r do
     for dy = -r, r do
       local p = { x = cx + dx, y = cy + dy }
       local d2 = dist_sq(p, pos)
-      if d2 <= r * r and dist_sq(p, origin) <= r * r and not (excluded and excluded[tile_key(p)]) then
+      if d2 <= r * r and dist_sq(p, origin) <= r * r and excluded and excluded[tile_key(p)] then
+        why.dropped = why.dropped + 1
+      elseif d2 <= r * r and dist_sq(p, origin) <= r * r then
         local in_reach = target and type(reach) == "number" and dist_sq(p, target) <= (reach - 0.5) ^ 2 or false
         cands[#cands + 1] = { p = p, d2 = d2, reach = in_reach }
       end
@@ -269,7 +275,6 @@ function M.safe_spot(task, c, origin, excluded)
     if a.reach ~= b.reach then return a.reach end
     return a.d2 < b.d2
   end)
-  local why = counters()
   local hits = hazards.recent_hits(c)
   for _, cand in ipairs(cands) do
     if tile_ok(c, cand.p, fires, hits, enemies, origin, why) then return cand.p end
@@ -288,8 +293,9 @@ end
 -- Returns true, false (bad: the reason in s.route_bad), or false and why
 -- when fire couldn't be read. A fire or a hit is passed when the way comes
 -- no closer to it than the character is now, or when it is one the step
--- began in.
-local function route_ok(c, s, goal, enemies)
+-- began in. A `straight` way (no path behind it) must also fit a character
+-- all along (no water, nothing solid), past the character's own body.
+local function route_ok(c, s, goal, enemies, straight)
   local here = c.position
   local foe = nearest(enemies, s.origin)
   if foe and math.sqrt(dist_sq(goal, foe)) < math.sqrt(dist_sq(s.origin, foe)) - WAYPOINT_SLACK then
@@ -311,6 +317,7 @@ local function route_ok(c, s, goal, enemies)
     local p = { x = here.x + (goal.x - here.x) * t, y = here.y + (goal.y - here.y) * t }
     if into_range(enemies, s.origin, p) then s.route_bad = "into an enemy's range" return false end
     if crowd(enemies, p) > crowd(enemies, s.origin) then s.route_bad = "among more enemies" return false end
+    if straight and not on_tile(c, p) and not standable(c, p) then s.route_bad = "blocked" return false end
     for _, f in ipairs(fires) do
       local started_in = false
       for _, sf in ipairs(s.start_fires or {}) do
@@ -349,8 +356,8 @@ end
 -- (re-checked every tick of the step), against the enemies as they stand
 -- now. Returns ok, or false and why when fire or enemies couldn't be read;
 -- a bad way out is marked in s.route_bad. `goal` overrides the point the
--- way is checked to (the tile itself for a straight walk while the path is
--- pending).
+-- way is checked to: the tile itself for a straight walk, then also checked
+-- to fit a character all along.
 local function still_ok(c, s, goal)
   local fires, fwhy = hazards.fires(c, s.spot, hazards.CLEAR_RADIUS + 2)
   if not fires then return false, fwhy end
@@ -359,7 +366,33 @@ local function still_ok(c, s, goal)
   if not tile_ok(c, s.spot, fires, hazards.recent_hits(c), enemies, s.origin, counters(), true) then return false end
   local wp = goal or heading(s)
   if not wp then return true end -- still waiting for a path: the body doesn't move
-  return route_ok(c, s, wp, enemies)
+  return route_ok(c, s, wp, enemies, goal ~= nil)
+end
+
+-- How the character goes this tick, against the tile and its way right now:
+-- "walker" (the walker's own way is fine), "straight" (straight at the tile:
+-- while the path is pending, or when the walker's escape from a building
+-- leads somewhere unsafe, measured live: refusing that escape alone dropped
+-- one tile a tick until none was left), "wait" (the path is pending and the
+-- straight line isn't clear: stand), or nil (stand; the tile is dropped when
+-- s.route_bad is set), plus why on a read failure.
+local function way(c, s)
+  local ok, uwhy = still_ok(c, s)
+  if uwhy then return nil, uwhy end
+  local ph = s.walk.phase
+  if ok and not PENDING[ph] then return "walker" end
+  if not ok and not (ph == "escape" and s.route_bad) then return nil end
+  local bad = s.route_bad
+  s.route_bad = nil
+  local ok2, uwhy2 = still_ok(c, s, s.spot)
+  if uwhy2 then return nil, uwhy2 end
+  if ok2 then return "straight" end
+  if PENDING[ph] then
+    s.route_bad = nil -- the pathfinder may still find a good way there
+    return "wait"
+  end
+  s.route_bad = bad or s.route_bad
+  return nil
 end
 
 -- a tile whose way out leads toward the enemy or past more fire is not
@@ -480,16 +513,17 @@ local function step(task, c, s, fire)
   -- (same bound). Also when the character is already out of the fire: where
   -- it stands now may be a belt it crossed (measured live: one declared out
   -- on a belt rode it back toward the spitter)
-  local ok, uwhy = still_ok(c, s)
+  local go, uwhy = way(c, s)
   if uwhy then return unread_route(task, c, uwhy) end
-  if not ok then
+  if not go then
     drop_route(s)
     local stop, value = replan(task, c, s.label, s, not fire)
     if stop then return value end
     s = task._hazard
     -- the new tile and its way are checked before the first step too
-    local ok2, uwhy2 = still_ok(c, s)
-    if not ok2 then return refuse(task, c, s, uwhy2) end
+    local uwhy2
+    go, uwhy2 = way(c, s)
+    if not go then return refuse(task, c, s, uwhy2) end
   end
   task._hazard_unread_route = nil
 
@@ -500,23 +534,22 @@ local function step(task, c, s, fire)
     -- escape, inside this step, and it has already set the movement: check
     -- that before the engine moves the body (walking_state applies after the
     -- script's tick, so stopping it here means no step at all)
-    local ok3, uwhy3 = still_ok(c, s)
-    if not ok3 then return refuse(task, c, s, uwhy3) end
+    local uwhy3
+    go, uwhy3 = way(c, s)
+    if not go then return refuse(task, c, s, uwhy3) end
   end
-  if r == nil and PENDING[s.walk.phase] then
-    -- no path yet: walk straight at the tile (at most SEARCH_RADIUS away)
-    -- when that line passes the same checks, else wait in place
-    local ok4, uwhy4 = still_ok(c, s, s.spot)
-    if ok4 then
-      c.walking_state = { walking = true, direction = walk.direction_toward(c.position, s.spot) }
-    elseif uwhy4 then
-      return refuse(task, c, s, uwhy4)
+  if r == nil and go == "straight" then
+    if dist_sq(c.position, s.spot) <= ARRIVE_WITHIN * ARRIVE_WITHIN then
+      r = "arrived" -- there (the walker itself may still be busy with its escape)
     else
-      s.route_bad = nil -- the pathfinder may still find a good way there
-      c.walking_state = { walking = false }
+      -- at most SEARCH_RADIUS away; the line passed the same checks
+      c.walking_state = { walking = true, direction = walk.direction_toward(c.position, s.spot) }
     end
+  elseif r == nil and go == "wait" then
+    c.walking_state = { walking = false }
   end
   if r == "arrived" then
+    c.walking_state = { walking = false }
     local again, awhy = hazards.standing_in(c)
     if awhy then return "hold" end -- unknown: the next tick's check counts it (bounded)
     if not again then return done(task, c, s) end
