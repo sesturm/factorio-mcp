@@ -7,6 +7,7 @@ local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 local chat = require("scripts.chat")
 local events = require("scripts.events")
+local items = require("scripts.items")
 
 local M = {}
 
@@ -107,11 +108,14 @@ function M.tick(task)
       return nil
     end
     rf.warned_empty = false
-    local n = math.min(c.get_item_count(fuel), TOP_UP_COUNT)
+    -- handed out from the main inventory only, never the trash slots (#64)
+    local n = math.min(items.count_main(c, fuel), TOP_UP_COUNT)
     local inserted = 0
-    pcall(function() inserted = target.burner.inventory.insert({ name = fuel, count = n }) end)
+    if n > 0 then
+      pcall(function() inserted = target.burner.inventory.insert({ name = fuel, count = n }) end)
+    end
     if inserted > 0 then
-      c.remove_item({ name = fuel, count = inserted })
+      items.remove_from_main(c, fuel, inserted)
       rf.topped_up = rf.topped_up + 1
     end
     rf.target = nil

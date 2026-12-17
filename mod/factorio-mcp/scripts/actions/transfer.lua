@@ -177,31 +177,39 @@ function M.insert.tick(task)
   task._pick_note = pick_note
   if not e then return no_entity(task, "insert into") end
 
+  -- handed out from the main inventory only: equipped guns, ammo, armor and
+  -- trash stay with the character (#64)
+  local main = items.main_inventory(c)
+  if not main then
+    return { status = "failed",
+      detail = "couldn't insert anything into the " .. e.name .. " — I can't read my main inventory" }
+  end
   local moved, problems, total = {}, {}, 0
   for _, it in ipairs(task._items) do
-    local have = items.count(c, it.name)
+    local have = items.count(main, it.name)
     local n = math.min(it.count, have)
     local inserted = 0
     if n > 0 then
       if BELTS[e.type] then
         inserted = belt_insert(e, items.spec(it.name, n))
         if inserted > 0 then
-          c.remove_item(items.spec(it.name, inserted))
+          main.remove(items.spec(it.name, inserted))
         end
       else
         -- stack by stack, so an armor keeps its grid, a blueprint its contents
-        inserted = items.move_from_character(c, e, it.name, n)
+        inserted = items.move(main, e, it.name, n)
       end
     end
     total = total + inserted
+    local kept = inserted < it.count and n < it.count and items.kept_note(c, it.name) or nil
     if inserted >= it.count then
       moved[#moved + 1] = string.format("%d %s", inserted, it.name)
     elseif inserted > 0 then
       local why = inserted < n and ("the " .. e.name .. " wouldn't take more")
-        or string.format("I only had %d", have)
+        or string.format("I only had %d", have) .. (kept and ("; " .. kept) or "")
       moved[#moved + 1] = string.format("%d of %d %s (%s)", inserted, it.count, it.name, why)
     elseif have == 0 then
-      problems[#problems + 1] = "I have no " .. it.name
+      problems[#problems + 1] = "I have no " .. it.name .. (kept and (" in my main inventory (" .. kept .. ")") or "")
     else
       problems[#problems + 1] = "the " .. e.name .. " wouldn't accept " .. it.name
     end

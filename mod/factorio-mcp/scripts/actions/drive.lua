@@ -771,17 +771,19 @@ local function fuel_car(c, car)
     has = car.burner.currently_burning ~= nil or car.burner.inventory.get_item_count() > 0
   end)
   if has then return true end
-  for _, item in ipairs(c.get_main_inventory().get_contents()) do
+  local main = c.get_main_inventory()
+  for _, item in ipairs(main.get_contents()) do
     local inserted = 0
     pcall(function()
       local proto = prototypes.item[item.name]
       if proto.fuel_value and proto.fuel_value > 0
         and compat.burner_accepts(car.burner.fuel_categories, proto) then
-        inserted = car.burner.inventory.insert({ name = item.name, count = math.min(item.count, 10) })
+        inserted = car.burner.inventory.insert({ name = item.name, count = math.min(item.count, 10), quality = item.quality })
       end
     end)
     if inserted > 0 then
-      c.remove_item({ name = item.name, count = inserted })
+      -- from the main inventory it was counted in, never the trash (#64)
+      main.remove({ name = item.name, count = inserted, quality = item.quality })
       return true
     end
   end

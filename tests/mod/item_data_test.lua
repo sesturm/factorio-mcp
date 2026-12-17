@@ -23,7 +23,7 @@ local MAG = 10
 _G.prototypes = { item = {}, quality = { normal = {}, rare = {} } }
 for name, size in pairs(STACK) do prototypes.item[name] = { name = name, type = TYPE[name], stack_size = size } end
 _G.defines = { inventory = { chest = 1, character_main = 1, character_guns = 2, character_ammo = 3,
-  character_armor = 5, character_corpse = 1 } }
+  character_armor = 5, character_trash = 8, character_corpse = 1, turret_ammo = 1 } }
 package.loaded["scripts.actions.walk"] = {}
 package.loaded["scripts.placement"] = {}
 package.loaded["scripts.vision"] = { require_known = function() end, is_known = function() return true end }
@@ -187,7 +187,7 @@ local function container(name, type_, inv, pos)
 end
 
 -- the character: main inventory plus gun/ammo/armor slots
-local main, guns, ammo, armor
+local main, guns, ammo, armor, trash
 local character
 local entities = {}
 local function reset_character()
@@ -195,7 +195,8 @@ local function reset_character()
   guns = new_inventory(3, function(n) return TYPE[n] == "gun" end)
   ammo = new_inventory(3, function(n) return TYPE[n] == "ammo" end)
   armor = new_inventory(1, function(n) return TYPE[n] == "armor" end)
-  local invs = { [1] = main, [2] = guns, [3] = ammo, [5] = armor }
+  trash = new_inventory(2)
+  local invs = { [1] = main, [2] = guns, [3] = ammo, [5] = armor, [8] = trash }
   character = {
     valid = true, position = { x = 0, y = 0 }, reach_distance = 10, selected_gun_index = 1,
     surface = { find_entities_filtered = function(f)
@@ -205,8 +206,21 @@ local function reset_character()
     get_main_inventory = function() return main end,
     get_inventory = function(i) return invs[i] end,
     insert = function(spec) return main.insert(spec) end,
-    remove_item = function(spec) return main.remove(spec) end,
-    get_item_count = function(x) return main.get_item_count(x) end,
+    -- like LuaControl on a character: count and remove cover every
+    -- inventory (main first, then guns, ammo, armor, trash)
+    remove_item = function(spec)
+      local got = 0
+      for _, inv in ipairs({ main, guns, ammo, armor, trash }) do
+        if got >= (spec.count or 1) then break end
+        got = got + inv.remove({ name = spec.name, quality = spec.quality, count = (spec.count or 1) - got })
+      end
+      return got
+    end,
+    get_item_count = function(x)
+      local n = 0
+      for _, inv in ipairs({ main, guns, ammo, armor, trash }) do n = n + inv.get_item_count(x) end
+      return n
+    end,
   }
 end
 reset_character()
@@ -345,6 +359,50 @@ do
     "ammo equip: 5 magazines, the top one keeps its 3 rounds")
   check(main.get_item_count("firearm-magazine") == 0 and main.get_item_count("pistol") == 0,
     "gun/ammo equip: both left the main inventory")
+end
+
+-- #64: handing items out takes them from the main inventory only. A combat
+-- character with 20 magazines in its pocket and 10 in its gun's ammo slot
+-- that inserts 30 into a turret keeps its own 10 and says so.
+do
+  reset_character()
+  main[1]._fill("firearm-magazine", 20, "normal")
+  ammo[1]._fill("firearm-magazine", 10, "normal")
+  local tinv = new_inventory(1, function(n) return TYPE[n] == "ammo" end)
+  entities = { container("gun-turret", "ammo-turret", tinv, { x = 3.5, y = 0.5 }) }
+  local r = run("insert", { x = 3.5, y = 0.5 }, { items = { ["firearm-magazine"] = 30 } })
+  check(tinv.get_item_count("firearm-magazine") == 20, "equipped ammo: the turret gets the 20 from the main inventory ("
+    .. tinv.get_item_count("firearm-magazine") .. ")")
+  check(ammo.get_item_count("firearm-magazine") == 10, "equipped ammo: the gun's own 10 magazines stay")
+  check(r.status == "done" and r.detail:find("20 of 30 firearm-magazine", 1, true)
+    and r.detail:find("10 more are in my ammo slots and are not handed out", 1, true),
+    "equipped ammo: the shortfall names the ammo slots (" .. tostring(r.detail) .. ")")
+end
+
+-- nothing in the main inventory: the worn armor is not handed out either
+do
+  reset_character()
+  armor[1]._fill("modular-armor", 1, "normal", full_grid())
+  local cinv = new_inventory(4)
+  entities = { container("iron-chest", "container", cinv, { x = 2.5, y = 2.5 }) }
+  local r = run("insert", { x = 2.5, y = 2.5 }, { items = { ["modular-armor"] = 1 } })
+  check(r.status == "failed" and armor[1].valid_for_read and cinv.get_item_count("modular-armor") == 0,
+    "worn armor: not handed out (" .. tostring(r.detail) .. ")")
+  check(r.detail:find("1 more is in my armor slot and is not handed out", 1, true) ~= nil,
+    "worn armor: the failure says where it is")
+end
+
+-- trash slots are not handed out (stash/insert of coal with coal in the trash)
+do
+  reset_character()
+  main[1]._fill("coal", 5, "normal")
+  trash[1]._fill("coal", 7, "normal")
+  local cinv = new_inventory(4)
+  entities = { container("iron-chest", "container", cinv, { x = 2.5, y = 2.5 }) }
+  local r = run("insert", { x = 2.5, y = 2.5 }, { items = { coal = 12 } })
+  check(cinv.get_item_count("coal") == 5 and trash.get_item_count("coal") == 7,
+    "trash: only the main inventory's 5 coal go in (" .. tostring(r.detail) .. ")")
+  check(r.detail:find("I only had 5; 7 more are in my trash slots", 1, true) ~= nil, "trash: the shortfall says why")
 end
 
 -- items.move on its own: stops when the destination is full, takes nothing extra
