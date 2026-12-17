@@ -94,6 +94,36 @@ local function repairs_held(def, c)
   return false
 end
 
+local function where_of(e)
+  local name, where = "structure", ""
+  pcall(function() name = e.name end)
+  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
+  return name .. where
+end
+
+-- Why a walk failed, as a short fixed public reason. The walker's own text
+-- (walk.step's {failed = ...}, or approach.ensure's detail around it) can
+-- name positions taken from an enemy the character no longer sees, so it is
+-- never passed on; a text not matched here is "walk failed", not "no path".
+local WALK_REASONS = {
+  { "the pathfinder stayed busy", "pathfinder busy" },
+  { "the pathfinder didn't answer", "timed out" },
+  { "gave up after walking", "timed out" },
+  { "got stuck at", "blocked" },
+  { "the pathfinder found no path", "no path" },
+  { "the pathfinder's path didn't lead to the goal", "no path" },
+}
+local function walk_reason(text)
+  if type(text) ~= "string" then return "walk failed" end
+  text = text:gsub("^couldn't get in range: ", "")
+  for _, m in ipairs(WALK_REASONS) do
+    if text:sub(1, #m[1]) == m[1] then return m[2] end
+  end
+  -- approach.ensure's exploration rule (vision.check_walk_goal)
+  if text:find(" is unexplored", 1, true) then return "unexplored ground" end
+  return "walk failed"
+end
+
 -- Unreachable targets as supply_warning events. The event ring is shared by
 -- every companion, so a duty pushes at most one such event per retry window
 -- (SERVICE_RETRY_TICKS). Each target that couldn't be reached waits in
@@ -101,10 +131,18 @@ end
 -- every tick, and while the window is open pushes one event naming the first
 -- UNREACHABLE_EVENT_NAMES waiting targets (one target: its own text; more
 -- waiting: "(+N more)"), which stay waiting for the next window. Entries
--- whose target is no longer valid (destroyed, mined) or was reached in the
--- meantime are dropped. When the duty ends (M.stop: cancel, replace,
--- failure) everything still waiting goes out at once in one event.
+-- whose target is no longer valid (destroyed, mined), was reached in the
+-- meantime or, for an enemy, left the area are dropped. When the duty ends
+-- (M.stop: cancel, replace, failure) everything still waiting goes out at
+-- once in one event.
 local UNREACHABLE_EVENT_NAMES = 5
+-- Upkeep targets (turrets, repairs) always wait for their event, as before
+-- #87; they are bounded by the structures in the radius. Enemies are capped:
+-- at most this many wait, more are only counted ("+N more enemies not
+-- listed"), so a swarm that can't be reached keeps the list bounded (#87).
+-- The count goes out with the next event, or on its own when every listed
+-- entry was dropped.
+local MAX_UNREACHABLE_ENEMIES = 50
 
 local function unreachable_text(pending, names)
   local parts = {}
@@ -114,35 +152,106 @@ local function unreachable_text(pending, names)
   return text
 end
 
-local function drop_invalid_unreachable(def)
+local function enemies_word(n) return n == 1 and "enemy" or "enemies" end
+
+-- The counted enemies as text (consumed): appended to an event that lists
+-- targets, or on its own when none is listed.
+local function overflow_text(def, alone)
+  local n = def.unreachable_overflow or 0
+  def.unreachable_overflow = nil
+  if n == 0 then return "" end
+  if alone then return string.format("I couldn't reach %d more %s (not listed)", n, enemies_word(n)) end
+  return string.format(" (+%d more %s not listed)", n, enemies_word(n))
+end
+
+local function has_overflow(def) return (def.unreachable_overflow or 0) > 0 end
+
+-- Drop every waiting entry for target `key`.
+local function unqueue_unreachable(def, key)
   local pending = def.unreachable_pending
   if not pending then return end
   for i = #pending, 1, -1 do
+    if pending[i].key == key then table.remove(pending, i) end
+  end
+end
+
+-- Queue target e, which couldn't be reached for reason `why`, for the event.
+-- An enemy's position is named only while the character sees it (it may
+-- have walked out of sight while we tried to reach it).
+local function queue_unreachable(def, c, key, e, why, is_enemy)
+  def.unreachable_pending = def.unreachable_pending or {}
+  local pending = def.unreachable_pending
+  local enemies = 0
+  for _, p in ipairs(pending) do
+    if p.key == key then return end -- already waiting: no second entry
+    if p.enemy then enemies = enemies + 1 end
+  end
+  local what = where_of(e)
+  if is_enemy then
+    if enemies >= MAX_UNREACHABLE_ENEMIES then
+      def.unreachable_overflow = (def.unreachable_overflow or 0) + 1
+      return
+    end
+    local seen = false
+    pcall(function() seen = #vision.filter_visible({ e }, c.surface, c.force) > 0 end)
+    if not seen then
+      what = "structure"
+      pcall(function() what = e.name end)
+    end
+  end
+  pending[#pending + 1] = { key = key, entity = e, enemy = is_enemy or nil,
+    text = string.format("I couldn't reach the %s (%s)", what, why) }
+end
+
+-- The defended area for enemies: anchor + radius + the scan's margin (the
+-- same one the scan and prune use).
+local ENEMY_MARGIN = 8
+local function enemy_in_area(def, task, e)
+  local inside = false
+  pcall(function()
+    inside = dist_sq(e.position, def.anchor) <= (task.radius + ENEMY_MARGIN) ^ 2
+  end)
+  return inside
+end
+
+-- Drop waiting entries that are stale right now: the target is no longer
+-- valid (destroyed, mined) or, for an enemy, has left the defended area
+-- (its warning marker goes with it, so it is named again if it comes back
+-- unreachable). Runs right before every emit; upkeep targets stay while valid.
+local function drop_stale_unreachable(def, task)
+  local pending = def.unreachable_pending
+  if not pending then return end
+  for i = #pending, 1, -1 do
+    local p = pending[i]
     local ok = false
-    pcall(function() ok = pending[i].entity.valid == true end)
+    pcall(function() ok = p.entity.valid == true end)
+    if ok and p.enemy and not enemy_in_area(def, task, p.entity) then
+      ok = false
+      if def.warned_unreachable then def.warned_unreachable[p.key] = nil end
+    end
     if not ok then table.remove(pending, i) end
   end
 end
 
-local function flush_unreachable(def)
-  if not def.unreachable_pending or #def.unreachable_pending == 0 then return end
-  if game.tick < (def.unreachable_event_until or 0) then return end
-  drop_invalid_unreachable(def)
+local function flush_unreachable(def, task)
   local pending = def.unreachable_pending
-  if #pending == 0 then return end
+  if (not pending or #pending == 0) and not has_overflow(def) then return end
+  if game.tick < (def.unreachable_event_until or 0) then return end
+  drop_stale_unreachable(def, task)
+  pending = def.unreachable_pending or {}
+  if #pending == 0 then
+    -- every listed entry was dropped: the counted enemies still go out
+    if not has_overflow(def) then return end
+    def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
+    pcall(events.push, "supply_warning", overflow_text(def, true))
+    return
+  end
   def.unreachable_event_until = game.tick + SERVICE_RETRY_TICKS
   local text = unreachable_text(pending, UNREACHABLE_EVENT_NAMES)
   local rest = {}
   for i = UNREACHABLE_EVENT_NAMES + 1, #pending do rest[#rest + 1] = pending[i] end
   def.unreachable_pending = rest
-  pcall(events.push, "supply_warning", text)
-end
-
-local function where_of(e)
-  local name, where = "structure", ""
-  pcall(function() name = e.name end)
-  pcall(function() where = string.format(" at (%.1f, %.1f)", e.position.x, e.position.y) end)
-  return name .. where
+  pcall(events.push, "supply_warning", text .. overflow_text(def))
 end
 
 local function skip_key(e)
@@ -159,6 +268,47 @@ end
 local function skip_for_now(def, kind, e)
   def.skip = def.skip or {}
   def.skip[kind .. ":" .. tostring(skip_key(e))] = game.tick + SERVICE_RETRY_TICKS
+end
+
+-- Keep the duty's memory bounded (#87): expired skips go, and so do
+-- unreachable warnings for targets that are gone or, for enemies, have left
+-- the area, together with their waiting event entry (one that comes back
+-- unreachable is named again).
+local function prune(def, task)
+  for key, until_tick in pairs(def.skip or {}) do
+    if game.tick >= until_tick then def.skip[key] = nil end
+  end
+  local area = (task.radius + ENEMY_MARGIN) ^ 2
+  for key, w in pairs(def.warned_unreachable or {}) do
+    if type(w) ~= "table" then
+      -- a marker saved by an older mod (`true`): rebuilt from its waiting
+      -- entry, so a warning still owed is not lost; without one it goes
+      w = nil
+      for _, p in ipairs(def.unreachable_pending or {}) do
+        if p.key == key then w = { entity = p.entity, enemy = p.enemy } end
+      end
+      def.warned_unreachable[key] = w
+    end
+    if w then
+      local keep = false
+      pcall(function()
+        keep = w.entity.valid == true and (not w.enemy or dist_sq(w.entity.position, def.anchor) <= area)
+      end)
+      if not keep then
+        def.warned_unreachable[key] = nil
+        -- an enemy's entry goes with it; an upkeep target's entry stays
+        -- while the target is valid (drop_stale_unreachable drops the rest)
+        if w.enemy then unqueue_unreachable(def, key) end
+      end
+    end
+  end
+end
+
+-- Target e was reached after all: nothing left to report about it.
+local function reached_again(def, e)
+  local key = skip_key(e)
+  if def.warned_unreachable then def.warned_unreachable[key] = nil end
+  unqueue_unreachable(def, key)
 end
 
 local function skipped(def, kind, e)
@@ -216,6 +366,15 @@ local function engage(task, c, def)
   local dist = math.sqrt(dx * dx + dy * dy)
   if dist > def.range - 1 then
     stop_shooting(c)
+    if skipped(def, "enemy", enemy) then
+      -- one we couldn't reach, shot while in range, has stepped out of it:
+      -- let go until its skip is over, never walked at (#87)
+      c.walking_state = { walking = false }
+      def.enemy = nil
+      def.engaged = false -- let go, not killed
+      def.walk = nil
+      return
+    end
     if not def.walk or not def.walk_goal
       or math.abs(def.walk_goal.x - enemy.position.x) + math.abs(def.walk_goal.y - enemy.position.y) > 3 then
       def.walk = {}
@@ -224,7 +383,18 @@ local function engage(task, c, def)
     end
     local r = walk.step(def.walk, c, task.id)
     if type(r) == "table" then
-      def.enemy = nil -- unreachable; next scan picks another
+      -- unreachable (water, cliffs): left out of the scan for a while, so
+      -- turret service and repairs go on (#87); named once in an event
+      local key = skip_key(enemy)
+      def.warned_unreachable = def.warned_unreachable or {}
+      if not def.warned_unreachable[key] then
+        def.warned_unreachable[key] = { entity = enemy, enemy = true }
+        queue_unreachable(def, c, key, enemy, walk_reason(r.failed), true)
+        flush_unreachable(def, task)
+      end
+      skip_for_now(def, "enemy", enemy)
+      def.enemy = nil
+      def.engaged = false -- let go, not killed
       def.walk = nil
     elseif r == "arrived" then
       def.walk = nil
@@ -232,6 +402,7 @@ local function engage(task, c, def)
     return
   end
   c.walking_state = { walking = false }
+  reached_again(def, enemy)
   def.engaged = true
   c.shooting_state = {
     state = defines.shooting.shooting_enemies,
@@ -251,17 +422,15 @@ local function service(task, c, def)
     local key = skip_key(target)
     def.warned_unreachable = def.warned_unreachable or {}
     if not def.warned_unreachable[key] then
-      def.warned_unreachable[key] = true
-      local why = tostring(reached.detail or "no path")
+      def.warned_unreachable[key] = { entity = target }
+      local why = walk_reason(reached.detail)
       pcall(chat.say, { text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
         where_of(target), why, math.floor(SERVICE_RETRY_TICKS / 60)) })
       -- the event goes out with flush_unreachable (rate-limited, combined),
       -- maybe later or after the duty ended: only what happened, no retry
       -- promise
-      def.unreachable_pending = def.unreachable_pending or {}
-      table.insert(def.unreachable_pending, { key = key, entity = target,
-        text = string.format("I couldn't reach the %s (%s)", where_of(target), why) })
-      flush_unreachable(def)
+      queue_unreachable(def, c, key, target, why, false)
+      flush_unreachable(def, task)
     end
     -- unreachable is the target's state, not the service's: both kinds wait
     skip_for_now(def, "turret", target)
@@ -271,14 +440,7 @@ local function service(task, c, def)
     return false
   end
   if reached ~= "ok" then return true end
-  if def.warned_unreachable then
-    local key = skip_key(target)
-    def.warned_unreachable[key] = nil
-    -- reached after all: nothing left to report about it
-    for i = #(def.unreachable_pending or {}), 1, -1 do
-      if def.unreachable_pending[i].key == key then table.remove(def.unreachable_pending, i) end
-    end
-  end
+  reached_again(def, target)
 
   if def.service_kind == "turret" then
     -- checked again right now: the ammo may be gone or not fit any more
@@ -345,7 +507,7 @@ function M.tick(task)
     return { status = "failed", detail = "the companion character is gone" }
   end
   local def = task._def
-  flush_unreachable(def) -- unreachable targets held back by the event rate limit
+  flush_unreachable(def, task) -- unreachable targets held back by the event rate limit
 
   -- From a vehicle: guard from where it stands with its guns (no turret
   -- service or repairs from the driver's seat).
@@ -393,24 +555,54 @@ function M.tick(task)
     return nil
   end
   def.next_scan = game.tick + SCAN_INTERVAL_TICKS
+  prune(def, task)
 
-  -- Enemies first.
+  -- Enemies first. One we couldn't reach is left out for a while unless it
+  -- is in gun range now (no walk needed); without personal ammo none is
+  -- picked. Either way the scan goes on to turrets and repairs (#87).
   local best, best_d
+  local unreachable_n, any_enemy = 0, false
+  local in_range = (def.range - 1) ^ 2
   for _, e in ipairs(vision.filter_visible(c.surface.find_entities_filtered({
     type = ENEMY_TYPES,
     force = game.forces.enemy,
     position = def.anchor,
-    radius = task.radius + 8,
+    radius = task.radius + ENEMY_MARGIN,
   }), c.surface, c.force)) do
     if e.valid then
+      any_enemy = true
       local d = dist_sq(e.position, c.position)
-      if not best or d < best_d then best, best_d = e, d end
+      if d > in_range and skipped(def, "enemy", e) then
+        unreachable_n = unreachable_n + 1
+      elseif not best or d < best_d then
+        best, best_d = e, d
+      end
     end
+  end
+  if best and total_ammo(c) == 0 then
+    say_once(def, "warned_ammo", "I'm out of personal ammo — I'll keep servicing turrets, but bring me magazines!")
+    best = nil
+  elseif any_enemy and total_ammo(c) > 0 then
+    def.warned_ammo = nil
   end
   if best then
     def.enemy = best
     def.walk = nil
     return nil
+  end
+  -- only enemies we can't reach: never "clear". Said when the number
+  -- changes, at most once per SERVICE_RETRY_TICKS (the event ring is shared);
+  -- a change held back by that is said once the window is over.
+  if unreachable_n ~= (def.unreachable_enemies_said or 0)
+    and (unreachable_n == 0 or game.tick >= (def.unreachable_enemies_until or 0)) then
+    def.unreachable_enemies_said = unreachable_n
+    if unreachable_n > 0 then
+      def.unreachable_enemies_until = game.tick + SERVICE_RETRY_TICKS
+      local text = string.format("%d %s in the area can't be reached — I keep servicing and repairing meanwhile",
+        unreachable_n, unreachable_n == 1 and "enemy" or "enemies")
+      pcall(chat.say, { text = text })
+      pcall(events.push, "supply_warning", text)
+    end
   end
 
   -- Turrets low on ammo.
@@ -483,11 +675,14 @@ end
 function M.stop(task)
   local def = task and task._def
   if not def then return end
-  drop_invalid_unreachable(def)
-  local pending = def.unreachable_pending
-  if not pending or #pending == 0 then return end
+  drop_stale_unreachable(def, task)
+  local pending = def.unreachable_pending or {}
+  if #pending == 0 then
+    if has_overflow(def) then pcall(events.push, "supply_warning", overflow_text(def, true)) end
+    return
+  end
   def.unreachable_pending = {}
-  pcall(events.push, "supply_warning", unreachable_text(pending, #pending))
+  pcall(events.push, "supply_warning", unreachable_text(pending, #pending) .. overflow_text(def))
 end
 
 return M

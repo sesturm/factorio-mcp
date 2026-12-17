@@ -155,6 +155,10 @@ local function character(contents)
   return c
 end
 
+local function walker_no_path(goal)
+  return string.format("the pathfinder found no path — (%.1f, %.1f) is 20 tiles away; water, cliffs or buildings "
+    .. "may block every way (an island?). Try a goal on this side, or walk in shorter legs", goal.x, goal.y)
+end
 local approached = {}
 local unreachable = {}
 local function approaches_to(x, y)
@@ -168,7 +172,13 @@ package.loaded["scripts.companion"] = {
 }
 package.loaded["scripts.vision"] = {
   filter_known = function(list) return list end,
-  filter_visible = function() return {} end, -- no enemies in these tests
+  -- enemies are visible only in the #87 tests (enemies_visible = true)
+  filter_visible = function(list)
+    if not _G.enemies_visible then return {} end
+    local out = {}
+    for _, e in ipairs(list) do if e.valid and not e.hidden then out[#out + 1] = e end end
+    return out
+  end,
 }
 package.loaded["scripts.actions.approach"] = {
   -- like approach.ensure: within reach is "ok" before any pathfinding; only
@@ -177,7 +187,9 @@ package.loaded["scripts.actions.approach"] = {
     approached[#approached + 1] = { x = pos.x, y = pos.y }
     if (ch.position.x - pos.x) ^ 2 + (ch.position.y - pos.y) ^ 2 <= reach * reach then return "ok" end
     for _, u in ipairs(unreachable) do
-      if u.x == pos.x and u.y == pos.y then return { status = "failed", detail = "couldn't get in range: no path" } end
+      if u.x == pos.x and u.y == pos.y then
+        return { status = "failed", detail = "couldn't get in range: " .. (u.why or walker_no_path(pos)) }
+      end
     end
     if (ch.position.x - pos.x) ^ 2 + (ch.position.y - pos.y) ^ 2 > reach * reach then
       ch.position = { x = pos.x + reach - 1, y = pos.y }
@@ -186,7 +198,23 @@ package.loaded["scripts.actions.approach"] = {
   end,
 }
 package.loaded["scripts.equipment"] = { current_gun = function() return "pistol" end }
-package.loaded["scripts.actions.walk"] = { begin = function() end, step = function() return "arrived" end }
+-- walk toward an enemy (#87): a goal listed in unreachable_enemies fails the
+-- way walk.step does, {failed = <walker text>}; the text is the walker's
+-- "no path" one (it names the goal's position) unless the entry gives `why`;
+-- every begin is recorded
+local walks = {}
+local unreachable_enemies = {}
+package.loaded["scripts.actions.walk"] = {
+  begin = function(w, _, goal) w.goal = goal; walks[#walks + 1] = { x = goal.x, y = goal.y } end,
+  step = function(w)
+    for _, u in ipairs(unreachable_enemies) do
+      if w.goal and u.x == w.goal.x and u.y == w.goal.y then
+        return { failed = u.why or walker_no_path(w.goal) }
+      end
+    end
+    return "arrived"
+  end,
+}
 package.loaded["scripts.chat"] = { say = function(m) _G.said = (_G.said or "") .. m.text .. "\n" end }
 local pushed = {}
 package.loaded["scripts.events"] = { push = function(kind, text) pushed[#pushed + 1] = { kind = kind, text = text } end }
@@ -492,6 +520,372 @@ do -- #64: the refill comes from the main inventory; the gun's own magazines sta
   check(t.ammo == 5 and main.get_item_count("firearm-magazine") == 0
     and gun_ammo.get_item_count("firearm-magazine") == 10,
     "turret refill: 5 from the main inventory, the gun keeps its 10 (" .. t.ammo .. " in the turret)")
+end
+
+-- --------------------------------------------- acceptance tests from #87
+local function biter(x, y)
+  local b = entity({ name = "small-biter", type = "unit", x = x, y = y, health = 15, max = 15 })
+  b.force = ef
+  return b
+end
+local function walks_to(x, y)
+  local n = 0
+  for _, w in ipairs(walks) do if w.x == x and w.y == y then n = n + 1 end end
+  return n
+end
+local function with_ammo(n)
+  local inv = { { valid_for_read = n > 0, count = n } }
+  c.get_inventory = function(i) if i == defines.inventory.character_ammo then return inv end end
+end
+
+do -- an unreachable enemy doesn't starve the repair; it is retried after the skip time
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 20, y = 0 } }
+  character({ packs(5) })
+  with_ammo(10)
+  local b = biter(20, 0)
+  local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local task = guard(600)
+  check(wall.health == 350, "unreachable enemy: the damaged wall still gets repaired (wall at " .. wall.health .. ")")
+  check(walks_to(20, 0) == 1, "unreachable enemy: walked at once, then left out of the scan (" .. walks_to(20, 0) .. ")")
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  check(count_of(all, "I couldn't reach the small-biter at (20.0, 0.0)") == 1,
+    "unreachable enemy: named once in an event (" .. all .. ")")
+  check(count_of(_G.said, "1 enemy in the area can't be reached") == 1,
+    "unreachable enemy: the area is not called clear, it says the enemy can't be reached (" .. tostring(_G.said) .. ")")
+  check(count_of(all, "1 enemy in the area can't be reached") == 1, "unreachable enemy: the summary is an event too")
+
+  -- after the skip time it is tried again
+  guard(1800, task)
+  check(walks_to(20, 0) == 2, "unreachable enemy: retried after the skip time (" .. walks_to(20, 0) .. " walks)")
+  check(count_of(_G.said, "1 enemy in the area can't be reached") == 1,
+    "unreachable enemy: the unchanged summary is not repeated")
+
+  -- it comes into gun range while skipped: shot from where we stand, no walk
+  b.position = { x = c.position.x + 5, y = c.position.y }
+  guard(130, task)
+  check(task._def.enemy == b and c.shooting_state and c.shooting_state.state == defines.shooting.shooting_enemies,
+    "unreachable enemy: shot once it is in range, skip or not")
+
+  -- it dies: its bookkeeping is pruned at the next scan
+  b.valid = false
+  guard(1900, task)
+  local left = 0
+  for k in pairs(task._def.skip or {}) do if has(tostring(k), "enemy:") then left = left + 1 end end
+  for _ in pairs(task._def.warned_unreachable or {}) do left = left + 1 end
+  check(left == 0, "unreachable enemy: dead enemy and expired skips are pruned (" .. left .. " left)")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- several unreachable enemies: counted, the bookkeeping stays bounded
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = {}
+  character({ packs(5) })
+  with_ammo(10)
+  for i = 1, 3 do
+    unreachable_enemies[#unreachable_enemies + 1] = { x = 20, y = i }
+    biter(20, i)
+  end
+  local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local task = guard(900)
+  check(wall.health == 350, "three unreachable enemies: the wall gets repaired")
+  check(has(_G.said, "3 enemies in the area can't be reached"),
+    "three unreachable enemies: counted (" .. tostring(_G.said) .. ")")
+  -- they all leave the area: nothing of them stays in the duty's memory
+  for _, e in ipairs(world) do if e.force == ef then e.position = { x = 200, y = 0 } end end
+  guard(1900, task)
+  local n = 0
+  for _ in pairs(task._def.skip or {}) do n = n + 1 end
+  for _ in pairs(task._def.warned_unreachable or {}) do n = n + 1 end
+  check(n == 0, "enemies gone from the area: skip and warning entries pruned (" .. n .. " left)")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- out of personal ammo with an enemy in the area: turret service and repairs still run
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  character({ packs(5) })
+  with_ammo(0)
+  biter(20, 0)
+  local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  guard(600)
+  check(wall.health == 350, "no personal ammo: the enemy doesn't starve the repair (wall at " .. wall.health .. ")")
+  check(count_of(_G.said, "out of personal ammo") == 1, "no personal ammo: said once (" .. tostring(_G.said) .. ")")
+  _G.enemies_visible = false
+end
+
+-- --------------------------------------------- review round on #87 (PR #93)
+local function events_text()
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  return all
+end
+-- n unreachable biters on a circle of 20 tiles, each walked at and failed;
+-- the scan is forced every other tick so they fail within one event window
+local function fail_biters(n, task)
+  local list = {}
+  for i = 1, n do
+    local a = i * 2 * math.pi / n
+    local x, y = math.floor(20 * math.cos(a) * 10 + 0.5) / 10, math.floor(20 * math.sin(a) * 10 + 0.5) / 10
+    unreachable_enemies[#unreachable_enemies + 1] = { x = x, y = y }
+    list[#list + 1] = biter(x, y)
+  end
+  for _ = 1, 2 * n + 4 do
+    task._def.next_scan = 0
+    guard(1, task)
+  end
+  return list
+end
+
+do -- overflow only: the 50 listed enemies die, the counted rest is still reported (rate-limited)
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = {}
+  character({})
+  with_ammo(10)
+  local task = guard(1)
+  local list = fail_biters(54, task)
+  check(count_of(events_text(), "I couldn't reach the small-biter") == 1,
+    "54 unreachable enemies: only the first went out at once (" .. events_text() .. ")")
+  for _, b in ipairs(list) do b.valid = false end
+  local before = #pushed
+  guard(100, task)
+  check(#pushed == before, "overflow only: still held by the rate limit")
+  guard(1900, task)
+  local all = events_text()
+  check(has(all, "3 more enemies"), "overflow only: the counted enemies are reported once the window opens (" .. all .. ")")
+  local n = #pushed
+  guard(3700, task)
+  check(#pushed == n, "overflow only: reported once, not again")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- overflow only at the stop of the duty: reported then
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = {}
+  character({})
+  with_ammo(10)
+  local task = guard(1)
+  local list = fail_biters(54, task)
+  for _, b in ipairs(list) do b.valid = false end
+  defend.stop(task)
+  check(has(pushed[#pushed] and pushed[#pushed].text, "3 more enemies"),
+    "overflow only, duty stopped: the counted enemies are reported (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- upkeep targets are never dropped by the enemy cap
+  _G.said, approached, unreachable, pushed, walks = nil, {}, { { x = 14, y = 0 } }, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  with_ammo(10)
+  local task = guard(1)
+  fail_biters(54, task)
+  turret(14, 0)
+  guard(400, task)
+  check(has(_G.said, "can't reach the gun-turret"), "enemy cap full: the unreachable turret is still tried")
+  defend.stop(task)
+  local last = pushed[#pushed] and pushed[#pushed].text or ""
+  check(has(last, "gun-turret at (14.0, 0.0)") and has(last, "3 more enemies"),
+    "enemy cap full: the turret is reported, the enemy overflow counted (" .. last .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- an enemy that left the area and comes back reached is not reported stale
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 19, y = 0 }, { x = 0, y = 20 } }
+  character({})
+  with_ammo(10)
+  biter(19, 0) -- fails first, its event opens the window
+  local b = biter(0, 20) -- fails next, waits for the window
+  local task = guard(300)
+  check(walks_to(0, 20) == 1 and not has(events_text(), "(0.0, 20.0)"), "second unreachable enemy waits for the window")
+  b.position = { x = 0, y = 200 } -- leaves the area
+  guard(130, task)
+  b.position = { x = 0, y = 5 } -- comes back within gun range: reached
+  guard(130, task)
+  check(task._def.enemy == b, "back within gun range: engaged")
+  guard(1900, task) -- still alive, still in range, the window opens again
+  check(not has(events_text(), "small-biter at (0.0, 20.0)") and not has(events_text(), "small-biter (couldn't"),
+    "left and came back reached: no stale warning (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- an enemy that left and comes back unreachable is named once, not twice
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 19, y = 0 }, { x = 0, y = 20 }, { x = 0, y = 21 } }
+  character({})
+  with_ammo(10)
+  biter(19, 0)
+  local b = biter(0, 20)
+  local task = guard(300)
+  b.position = { x = 0, y = 200 }
+  guard(130, task)
+  b.position = { x = 0, y = 21 }
+  guard(1900, task) -- skip expired: walked at again, fails again
+  check(walks_to(0, 21) >= 1, "came back unreachable: walked at again")
+  guard(5600, task)
+  check(count_of(events_text(), "small-biter at (0.0, 2") == 1,
+    "came back unreachable: named in exactly one event entry (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- a skipped enemy shot in range that steps out of range is let go, not walked at
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 20, y = 0 } }
+  character({})
+  with_ammo(10)
+  local b = biter(20, 0)
+  local task = guard(300)
+  check(walks_to(20, 0) == 1, "skip test: walked at once and failed")
+  b.position = { x = 13.9, y = 0 }
+  guard(130, task)
+  check(task._def.enemy == b and c.shooting_state.state == defines.shooting.shooting_enemies,
+    "skipped enemy within gun range: shot")
+  b.position = { x = 14.1, y = 0 }
+  guard(2, task)
+  check(walks_to(14.1, 0) == 0, "skipped enemy stepped out of range: no walk (" .. walks_to(14.1, 0) .. ")")
+  check(task._def.enemy == nil and c.shooting_state.state == defines.shooting.not_shooting,
+    "skipped enemy stepped out of range: let go")
+  check(task._def.kills == 0, "skipped enemy let go: not counted as a kill (" .. task._def.kills .. ")")
+  b.position = { x = 13, y = 0 }
+  guard(130, task)
+  check(task._def.enemy == b and c.shooting_state.state == defines.shooting.shooting_enemies,
+    "skipped enemy back within range: shot again")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- the warning names no position the character can't see at that moment
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 20, y = 0 } }
+  character({})
+  with_ammo(10)
+  local b = biter(20, 0)
+  local task = guard(1) -- scan: picked while visible
+  check(task._def.enemy == b, "out-of-sight test: enemy picked")
+  b.hidden = true -- out of sight before the walk fails
+  guard(1, task)
+  local all = events_text()
+  check(has(all, "I couldn't reach the small-biter") and not has(all, "(20.0, 0.0)"),
+    "unreachable enemy out of sight: named without its position (" .. all .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+-- --------------------------------------------- second review round on #87 (PR #93)
+do -- the walker's failure is named by a short fixed reason, never its raw text
+  local cases = {
+    { why = "the pathfinder stayed busy — (20.0, 0.0) is 20 tiles away", want = "pathfinder busy" },
+    { why = "the pathfinder didn't answer — (20.0, 0.0) is 20 tiles away", want = "timed out" },
+    { why = "gave up after walking 30 s, at (5.0, 0.0), still 15.0 tiles from the target", want = "timed out" },
+    { why = "got stuck at (5.0, 0.0), still 15.0 tiles from the target (not moving)", want = "blocked" },
+    { why = "the pathfinder's path didn't lead to the goal — (20.0, 0.0)", want = "no path" },
+    { why = nil, want = "no path" },
+    { why = "something new (20.0, 0.0)", want = "walk failed" },
+  }
+  for _, case in ipairs(cases) do
+    _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+    _G.enemies_visible = true
+    unreachable_enemies = { { x = 20, y = 0, why = case.why } }
+    character({})
+    with_ammo(10)
+    local b = biter(20, 0)
+    local task = guard(1)
+    b.hidden = true -- out of sight when the walk fails: no position anywhere
+    guard(1, task)
+    local all = events_text()
+    check(has(all, "I couldn't reach the small-biter (" .. case.want .. ")") and not has(all, "20.0"),
+      "walker reason '" .. tostring(case.why) .. "': named as '" .. case.want .. "' (" .. all .. ")")
+    _G.enemies_visible = false
+    unreachable_enemies = {}
+  end
+end
+
+do -- the upkeep path maps the approach's failure the same way
+  _G.said, approached, unreachable, pushed = nil, {}, {
+    { x = 14, y = 0, why = "got stuck at (9.0, 0.0), still 5.0 tiles from the target (not moving)" } }, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  turret(14, 0)
+  local task = guard(300)
+  defend.stop(task)
+  local all = events_text()
+  check(has(all, "I couldn't reach the gun-turret at (14.0, 0.0) (blocked)") and not has(all, "9.0"),
+    "unreachable turret: event names the mapped reason (" .. all .. ")")
+  check(has(_G.said, "(blocked)") and not has(_G.said, "9.0"),
+    "unreachable turret: chat names the mapped reason (" .. tostring(_G.said) .. ")")
+end
+
+do -- legacy state from the previous mod: a `true` marker keeps its waiting warning
+  _G.said, approached, unreachable, pushed = nil, {}, {}, {}
+  character({})
+  local t = turret(14, 0, nil, 50)
+  local task = { radius = 16, center = { x = 0, y = 0 } }
+  defend.start(task)
+  task._def.warned_unreachable = { [t.unit_number] = true }
+  task._def.unreachable_pending = { { key = t.unit_number, entity = t,
+    text = "I couldn't reach the gun-turret at (14.0, 0.0) (no path)" } }
+  task._def.unreachable_event_until = game.tick + 600
+  guard(700, task)
+  check(has(events_text(), "I couldn't reach the gun-turret at (14.0, 0.0)"),
+    "legacy marker: the owed warning still goes out (" .. events_text() .. ")")
+end
+
+-- --------------------------------------------- third review round on #87 (PR #93)
+-- an enemy queued while the window is closed, then gone from the area before
+-- any scan: the window opening (busy servicing, no scan) or the stop emits nothing
+local function queue_then_leave()
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 19, y = 0 }, { x = 0, y = 20 } }
+  character({ packs(5) })
+  with_ammo(10)
+  biter(19, 0) -- fails first, its event closes the window
+  local b = biter(0, 20) -- fails next, waits for the window
+  local task = guard(300)
+  check(walks_to(0, 20) == 1 and not has(events_text(), "small-biter at (0.0, 20.0)"),
+    "left-area test: the second enemy waits for the window")
+  b.position = { x = 0, y = 200 } -- out of the defended area
+  return task, b
+end
+
+do -- the window opens while the duty is engaged: the gone enemy is not emitted
+  local task = queue_then_leave()
+  -- an enemy within gun range keeps the duty engaged (no scan, no prune)
+  -- when the window opens
+  local near = biter(5, 0)
+  task._def.enemy = near
+  guard(1800, task)
+  check(task._def.enemy == near, "left-area test: still engaged when the window opened")
+  check(not has(events_text(), "(0.0, 20.0)") and not has(events_text(), "(0.0, 200.0)"),
+    "left the area, window opens without a scan: nothing emitted (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- the duty stops: the gone enemy is not emitted
+  local task = queue_then_leave()
+  defend.stop(task)
+  check(not has(events_text(), "(0.0, 20.0)") and not has(events_text(), "(0.0, 200.0)"),
+    "left the area, duty stopped: nothing emitted (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
 end
 
 if failures > 0 then
