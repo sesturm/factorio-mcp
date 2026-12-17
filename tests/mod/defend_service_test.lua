@@ -168,7 +168,13 @@ package.loaded["scripts.companion"] = {
 }
 package.loaded["scripts.vision"] = {
   filter_known = function(list) return list end,
-  filter_visible = function() return {} end, -- no enemies in these tests
+  -- enemies are visible only in the #87 tests (enemies_visible = true)
+  filter_visible = function(list)
+    if not _G.enemies_visible then return {} end
+    local out = {}
+    for _, e in ipairs(list) do if e.valid then out[#out + 1] = e end end
+    return out
+  end,
 }
 package.loaded["scripts.actions.approach"] = {
   -- like approach.ensure: within reach is "ok" before any pathfinding; only
@@ -186,7 +192,21 @@ package.loaded["scripts.actions.approach"] = {
   end,
 }
 package.loaded["scripts.equipment"] = { current_gun = function() return "pistol" end }
-package.loaded["scripts.actions.walk"] = { begin = function() end, step = function() return "arrived" end }
+-- walk toward an enemy (#87): a goal listed in unreachable_enemies fails like
+-- the pathfinder's "no path"; every begin is recorded
+local walks = {}
+local unreachable_enemies = {}
+package.loaded["scripts.actions.walk"] = {
+  begin = function(w, _, goal) w.goal = goal; walks[#walks + 1] = { x = goal.x, y = goal.y } end,
+  step = function(w)
+    for _, u in ipairs(unreachable_enemies) do
+      if w.goal and u.x == w.goal.x and u.y == w.goal.y then
+        return { status = "failed", detail = "couldn't find a path" }
+      end
+    end
+    return "arrived"
+  end,
+}
 package.loaded["scripts.chat"] = { say = function(m) _G.said = (_G.said or "") .. m.text .. "\n" end }
 local pushed = {}
 package.loaded["scripts.events"] = { push = function(kind, text) pushed[#pushed + 1] = { kind = kind, text = text } end }
@@ -492,6 +512,103 @@ do -- #64: the refill comes from the main inventory; the gun's own magazines sta
   check(t.ammo == 5 and main.get_item_count("firearm-magazine") == 0
     and gun_ammo.get_item_count("firearm-magazine") == 10,
     "turret refill: 5 from the main inventory, the gun keeps its 10 (" .. t.ammo .. " in the turret)")
+end
+
+-- --------------------------------------------- acceptance tests from #87
+local function biter(x, y)
+  local b = entity({ name = "small-biter", type = "unit", x = x, y = y, health = 15, max = 15 })
+  b.force = ef
+  return b
+end
+local function walks_to(x, y)
+  local n = 0
+  for _, w in ipairs(walks) do if w.x == x and w.y == y then n = n + 1 end end
+  return n
+end
+local function with_ammo(n)
+  local inv = { { valid_for_read = n > 0, count = n } }
+  c.get_inventory = function(i) if i == defines.inventory.character_ammo then return inv end end
+end
+
+do -- an unreachable enemy doesn't starve the repair; it is retried after the skip time
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 20, y = 0 } }
+  character({ packs(5) })
+  with_ammo(10)
+  local b = biter(20, 0)
+  local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local task = guard(600)
+  check(wall.health == 350, "unreachable enemy: the damaged wall still gets repaired (wall at " .. wall.health .. ")")
+  check(walks_to(20, 0) == 1, "unreachable enemy: walked at once, then left out of the scan (" .. walks_to(20, 0) .. ")")
+  local all = ""
+  for _, ev in ipairs(pushed) do all = all .. ev.text .. "\n" end
+  check(count_of(all, "I couldn't reach the small-biter at (20.0, 0.0)") == 1,
+    "unreachable enemy: named once in an event (" .. all .. ")")
+  check(count_of(_G.said, "1 enemy in the area can't be reached") == 1,
+    "unreachable enemy: the area is not called clear, it says the enemy can't be reached (" .. tostring(_G.said) .. ")")
+  check(count_of(all, "1 enemy in the area can't be reached") == 1, "unreachable enemy: the summary is an event too")
+
+  -- after the skip time it is tried again
+  guard(1800, task)
+  check(walks_to(20, 0) == 2, "unreachable enemy: retried after the skip time (" .. walks_to(20, 0) .. " walks)")
+  check(count_of(_G.said, "1 enemy in the area can't be reached") == 1,
+    "unreachable enemy: the unchanged summary is not repeated")
+
+  -- it comes into gun range while skipped: shot from where we stand, no walk
+  b.position = { x = c.position.x + 5, y = c.position.y }
+  guard(130, task)
+  check(task._def.enemy == b and c.shooting_state and c.shooting_state.state == defines.shooting.shooting_enemies,
+    "unreachable enemy: shot once it is in range, skip or not")
+
+  -- it dies: its bookkeeping is pruned at the next scan
+  b.valid = false
+  guard(1900, task)
+  local left = 0
+  for k in pairs(task._def.skip or {}) do if has(tostring(k), "enemy:") then left = left + 1 end end
+  for _ in pairs(task._def.warned_unreachable or {}) do left = left + 1 end
+  check(left == 0, "unreachable enemy: dead enemy and expired skips are pruned (" .. left .. " left)")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- several unreachable enemies: counted, the bookkeeping stays bounded
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = {}
+  character({ packs(5) })
+  with_ammo(10)
+  for i = 1, 3 do
+    unreachable_enemies[#unreachable_enemies + 1] = { x = 20, y = i }
+    biter(20, i)
+  end
+  local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  local task = guard(900)
+  check(wall.health == 350, "three unreachable enemies: the wall gets repaired")
+  check(has(_G.said, "3 enemies in the area can't be reached"),
+    "three unreachable enemies: counted (" .. tostring(_G.said) .. ")")
+  -- they all leave the area: nothing of them stays in the duty's memory
+  for _, e in ipairs(world) do if e.force == ef then e.position = { x = 200, y = 0 } end end
+  guard(1900, task)
+  local n = 0
+  for _ in pairs(task._def.skip or {}) do n = n + 1 end
+  for _ in pairs(task._def.warned_unreachable or {}) do n = n + 1 end
+  check(n == 0, "enemies gone from the area: skip and warning entries pruned (" .. n .. " left)")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- out of personal ammo with an enemy in the area: turret service and repairs still run
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  character({ packs(5) })
+  with_ammo(0)
+  biter(20, 0)
+  local wall = entity({ name = "stone-wall", type = "wall", x = -3, y = 0, health = 50, max = 350, modifier = 2 })
+  guard(600)
+  check(wall.health == 350, "no personal ammo: the enemy doesn't starve the repair (wall at " .. wall.health .. ")")
+  check(count_of(_G.said, "out of personal ammo") == 1, "no personal ammo: said once (" .. tostring(_G.said) .. ")")
+  _G.enemies_visible = false
 end
 
 if failures > 0 then
