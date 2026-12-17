@@ -95,22 +95,100 @@ function M.move(src, dst, key, count)
   return moved
 end
 
--- Move up to `count` of `key` from a character into `dst`: its main
--- inventory stack by stack (data kept), then whatever else it holds the
--- character's own way (remove_item over its other inventories). Returns how
--- many moved.
-function M.move_from_character(c, dst, key, count)
-  local main = c.get_main_inventory and c.get_main_inventory() or nil
-  local moved = main and M.move(main, dst, key, count) or 0
-  if moved < count then
-    local rest = math.min(count - moved, M.count(c, key))
-    if rest > 0 then
-      local put = dst.insert(M.spec(key, rest))
-      if put > 0 then c.remove_item(M.spec(key, put)) end
-      moved = moved + put
+-- ------------------------------------------- handing items out (#64)
+--
+-- Items a character hands out (insert_items, service_vehicle, turret and
+-- fuel service, items put into a placed building) come from its main
+-- inventory only. LuaControl.get_item_count/remove_item on a character cover
+-- every inventory, so a whole-character count let a hand-out take the
+-- magazines out of its own gun, its worn armor or its trash.
+
+-- The character's main inventory, or nil when it can't be read.
+function M.main_inventory(c)
+  local ok, inv = pcall(function() return c.get_main_inventory() end)
+  if ok then return inv end
+  return nil
+end
+
+-- Why a hand-out count is missing: an unread inventory is not an empty one.
+M.MAIN_UNREADABLE = "I can't read my main inventory"
+
+-- How many of `key` are in the inventory `inv`, or nil and the reason when
+-- it can't be read or counted (callers refuse or hold, never assume 0).
+function M.count_in(inv, key)
+  if not inv then return nil, M.MAIN_UNREADABLE end
+  local ok, n = pcall(M.count, inv, key)
+  if not ok or type(n) ~= "number" then return nil, M.MAIN_UNREADABLE end
+  return n
+end
+
+-- How many of `key` the character can hand out (main inventory only), or
+-- nil and the reason when its main inventory can't be read. 0 means it is
+-- really not there.
+function M.count_main(c, key)
+  return M.count_in(M.main_inventory(c), key)
+end
+
+-- Remove up to `n` of `key` from the main inventory (after they went
+-- elsewhere by spec). Returns how many were removed.
+function M.remove_from_main(c, key, n)
+  local main = M.main_inventory(c)
+  if not main or n <= 0 then return 0 end
+  return main.remove(M.spec(key, n))
+end
+
+-- Inventories that are never handed out, in the order they are named.
+local KEPT = {
+  { "character_guns", "gun slots" },
+  { "character_ammo", "ammo slots" },
+  { "character_armor", "armor slot" },
+  { "character_trash", "trash slots" },
+}
+
+-- "10 more are in my ammo slots and are not handed out" when the character
+-- holds `key` outside its main inventory, else nil.
+function M.kept_note(c, key)
+  local total, where = 0, {}
+  for _, k in ipairs(KEPT) do
+    local n = 0
+    pcall(function()
+      local idx = defines.inventory[k[1]]
+      local inv = idx and c.get_inventory(idx)
+      if inv then n = M.count(inv, key) end
+    end)
+    if n > 0 then
+      total = total + n
+      where[#where + 1] = k[2]
     end
   end
-  return moved
+  if total == 0 then return nil end
+  return string.format("%d more %s in my %s and %s not handed out", total, total == 1 and "is" or "are",
+    table.concat(where, " and "), total == 1 and "is" or "are")
+end
+
+-- "I only had 20; 10 more are in my ammo slots and are not handed out" when
+-- the main inventory held fewer of `key` than `wanted` (`have` of them), else
+-- nil. Reported alongside any other limit (a full destination), never instead.
+function M.shortfall_note(c, key, have, wanted)
+  if have >= wanted then return nil end
+  local kept = M.kept_note(c, key)
+  return string.format("I only had %d", have) .. (kept and ("; " .. kept) or "")
+end
+
+-- An entity's name for a message; "target" when it has none to read.
+function M.entity_label(e)
+  local ok, name = pcall(function() return e.name end)
+  if ok and type(name) == "string" and name ~= "" then return name end
+  return "target"
+end
+
+-- Move up to `count` of `key` from a character's main inventory into `dst`,
+-- stack by stack (data kept). Equipped guns, ammo, armor and trash are never
+-- taken (#64). Returns how many moved.
+function M.move_from_character(c, dst, key, count)
+  local main = M.main_inventory(c)
+  if not main then return 0 end
+  return M.move(main, dst, key, count)
 end
 
 -- Give a stack to a character; what doesn't fit is dropped on the ground

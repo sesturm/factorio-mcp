@@ -248,32 +248,47 @@ local function insert_items(c, e, list)
     if not prototypes.item[it.name] then
       problems[#problems + 1] = "no item called '" .. it.name .. "'"
     else
-      local have = c.get_item_count(it.name)
-      local n = math.min(it.count, have)
-      local inserted = 0
-      if n > 0 then
-        inserted = e.insert({ name = it.name, count = n })
-        if inserted > 0 then
-          c.remove_item({ name = it.name, count = inserted })
+      -- handed out from the main inventory only: equipped guns, ammo,
+      -- armor and trash stay with the character (#64)
+      local have, unread = items.count_main(c, it.name)
+      if not have then
+        problems[#problems + 1] = string.format("its %s was not inserted (%s)", it.name, unread)
+      else
+        local label = items.entity_label(e)
+        local n = math.min(it.count, have)
+        local inserted = 0
+        if n > 0 then
+          inserted = e.insert({ name = it.name, count = n })
+          if inserted > 0 then
+            items.remove_from_main(c, it.name, inserted)
+          end
         end
-      end
-      if inserted < it.count then
-        if have == 0 then
-          problems[#problems + 1] = "I have no " .. it.name .. " to insert"
-        elseif inserted == 0 then
-          problems[#problems + 1] = "the " .. e.name .. " wouldn't accept " .. it.name
-        elseif inserted < n then
-          problems[#problems + 1] = string.format("the %s only took %d of %d %s",
-            e.name, inserted, it.count, it.name)
-        else
-          problems[#problems + 1] = string.format("only inserted %d of %d %s (that's all I had)",
-            inserted, it.count, it.name)
+        if inserted < it.count then
+          -- every limit that applied: a full building and a main-inventory
+          -- shortfall (with what stays equipped) are both named
+          local short = items.shortfall_note(c, it.name, have, it.count)
+          local also = short and (" (" .. short .. ")") or ""
+          if have == 0 then
+            local kept = items.kept_note(c, it.name)
+            problems[#problems + 1] = "I have no " .. it.name
+              .. (kept and (" in my main inventory to insert (" .. kept .. ")") or " to insert")
+          elseif inserted == 0 then
+            problems[#problems + 1] = "the " .. label .. " wouldn't accept " .. it.name .. also
+          elseif inserted < n then
+            problems[#problems + 1] = string.format("the %s only took %d of %d %s%s",
+              label, inserted, it.count, it.name, also)
+          else
+            local kept = items.kept_note(c, it.name)
+            problems[#problems + 1] = string.format("only inserted %d of %d %s (that's all I had%s)",
+              inserted, it.count, it.name, kept and ("; " .. kept) or "")
+          end
         end
       end
     end
   end
   return problems
 end
+M.insert_items = insert_items
 
 -- --------------------------------------------------------------- progress
 

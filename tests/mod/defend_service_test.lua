@@ -72,7 +72,9 @@ local function inventory(contents)
   inv.add = function(name, n)
     inv[#inv + 1] = { valid_for_read = true, name = name, count = n }
   end
+  -- LuaInventory.remove takes an item spec; the tests also call it as (name, n)
   inv.remove = function(name, n)
+    if type(name) == "table" then name, n = name.name, name.count or 1 end
     local removed = 0
     for i = 1, #inv do
       local s = inv[i]
@@ -472,6 +474,24 @@ do -- cancelling or replacing the duty reports what still waits, at once
     "events carry no retry promise, only what happened (" .. all .. ")")
   defend.stop(task)
   check(#pushed == 2, "duty stopped again with nothing waiting: no event")
+end
+
+do -- #64: the refill comes from the main inventory; the gun's own magazines stay
+  _G.said, approached, unreachable = nil, {}, {}
+  character({ { name = "firearm-magazine", count = 5 } })
+  local gun_ammo = inventory({ { name = "firearm-magazine", count = 10 } })
+  c.get_inventory = function(i) if i == defines.inventory.character_ammo then return gun_ammo end end
+  -- like LuaControl on a character: count and remove cover every inventory, main first
+  c.get_item_count = function(n) return main.get_item_count(n) + gun_ammo.get_item_count(n) end
+  c.remove_item = function(st)
+    local got = main.remove(st.name, st.count)
+    return got + gun_ammo.remove(st.name, st.count - got)
+  end
+  local t = turret(3, 0)
+  guard(300)
+  check(t.ammo == 5 and main.get_item_count("firearm-magazine") == 0
+    and gun_ammo.get_item_count("firearm-magazine") == 10,
+    "turret refill: 5 from the main inventory, the gun keeps its 10 (" .. t.ammo .. " in the turret)")
 end
 
 if failures > 0 then

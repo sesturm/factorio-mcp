@@ -1632,7 +1632,10 @@ def register(app: MCPServer, game: Game) -> None:
         return await run_job({"type": "insert", "target": {"x": x, "y": y}, "items": moving}, wait_s, replace, True)
 
     @tool("Move items from your inventory into the entity at x,y (walks within reach). "
-          "Belt tiles too: the items land on that tile's own lanes, up to 8 per tile.")
+          "Belt tiles too: the items land on that tile's own lanes, up to 8 per tile. Only your main inventory "
+          "is handed out (mod 0.5.0+; older mods may also take from your ammo slots, armor and trash): equipped "
+          "gun ammo, guns, armor and trash stay with you, and a shortfall says how many of the item are still "
+          "there.")
     async def insert_items(x: Coord, y: Coord, items: Items, optional: Annotated[bool, Field(description="true: if this fails, the jobs queued after it still run (e.g. a fuel top-up)")] = False,
                            wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "insert", "target": {"x": x, "y": y}, "items": items}, wait_s, replace, optional)
@@ -2193,15 +2196,18 @@ def register(app: MCPServer, game: Game) -> None:
           "from your inventory — until cancelled. In a car or tank: the parked vehicle shoots enemies within its "
           "guns' range and does not drive (no turret service or repairs from the seat); mod 0.3.8+: never where a shot "
           "would hit our own entities — it holds fire and says so once. On foot, mod 0.5.0+: a turret is only "
-          "visited when you carry ammo it takes and damage only with repair packs; otherwise you are told once and "
-          "it is passed over until that changes, and a target you can't reach is passed over for 30 s, so the "
-          "rest of the duty goes on. Replaces your current jobs.")
+          "visited when your main inventory holds ammo it takes (your gun's own ammo is never handed out) and "
+          "damage only with repair packs; otherwise you are told once and it is passed over until that changes, "
+          "and a target you can't reach is passed over for 30 s, so the rest of the duty goes on. Replaces your "
+          "current jobs.")
     async def defend_area(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=8, le=32)] = 16,
                           vehicle_weapon: VehicleWeapon = "auto") -> str:
         return await run_job({"type": "defend_area", "center": xy(x, y), "radius": radius,
                               "vehicle_weapon": vehicle_weapon}, 0, True)
 
-    @tool("Service a vehicle (car, tank, locomotive...): fuel and ammo from your inventory into it, and repair it "
+    @tool("Service a vehicle (car, tank, locomotive...): fuel and ammo from your main inventory into it (your "
+          "equipped gun ammo, armor and trash are never handed out; mod 0.5.0+, older mods may also take from "
+          "your ammo slots), and repair it "
           "with repair packs. Without x, y: the vehicle you sit in, else ours within 10 tiles. Walks within reach; "
           "fuel and ammo also go in from the driver's seat; repairing is done on foot — a driver gets out, repairs "
           "to full (or until the packs run out) and gets back in. A vehicle left below full health (no packs, packs "
@@ -2356,7 +2362,8 @@ def register(app: MCPServer, game: Game) -> None:
              "direction": r["direction"]}]}
         return "\n".join(lines) + "\n" + await run_job(task, wait_s, replace)
 
-    @tool("Persistent job: keep burner machines around a point fuelled from your inventory until cancelled. "
+    @tool("Persistent job: keep burner machines around a point fuelled from your main inventory (never the "
+          "trash slots; mod 0.5.0+, older mods may also take from the trash) until cancelled. "
           "Replaces your current jobs.")
     async def keep_fueled(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=5, le=40)] = 24,
                           fuel: str | None = None) -> str:

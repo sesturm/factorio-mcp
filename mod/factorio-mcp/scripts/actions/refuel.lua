@@ -7,6 +7,7 @@ local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 local chat = require("scripts.chat")
 local events = require("scripts.events")
+local items = require("scripts.items")
 
 local M = {}
 
@@ -21,14 +22,20 @@ local function dist_sq(a, b)
   return dx * dx + dy * dy
 end
 
--- Best fuel item the companion carries that this burner accepts.
+-- Best fuel item the companion carries (main inventory) that this burner
+-- accepts; nil when there is none, or nil and the reason when the main
+-- inventory can't be listed (not the same as empty).
 local function pick_fuel(c, burner, preferred)
   local categories = {}
   pcall(function()
     for cat in pairs(burner.fuel_categories) do categories[cat] = true end
   end)
   local best, best_value = nil, 0
-  for _, item in ipairs(c.get_main_inventory().get_contents()) do
+  local main = items.main_inventory(c)
+  local listed, contents = false, nil
+  if main then listed, contents = pcall(function() return main.get_contents() end) end
+  if not listed or type(contents) ~= "table" then return nil, items.MAIN_UNREADABLE end
+  for _, item in ipairs(contents) do
     if not preferred or item.name == preferred then
       local ok = pcall(function()
         local proto = prototypes.item[item.name]
@@ -70,6 +77,20 @@ function M.start(task)
   }
 end
 
+-- The main inventory can't be listed or counted: not an empty one. Pass
+-- this machine over for now, say why once, keep the duty going.
+local function hold_unreadable(task, rf, what, unread)
+  if not rf.warned_unreadable then
+    rf.warned_unreadable = true
+    local text = string.format("I can't hand out %s: %s. I'll keep trying.", what, unread)
+    pcall(chat.say, { text = text })
+    pcall(events.push, "supply_warning", text)
+  end
+  rf.target = nil
+  task._approach = nil
+  return nil
+end
+
 function M.tick(task)
   local c = companion.get()
   if not c then
@@ -95,7 +116,10 @@ function M.tick(task)
     end
     if reached ~= "ok" then return nil end
 
-    local fuel = pick_fuel(c, target.burner, task.fuel)
+    local fuel, unread = pick_fuel(c, target.burner, task.fuel)
+    if not fuel and unread then
+      return hold_unreadable(task, rf, task.fuel or "fuel", unread)
+    end
     if not fuel then
       if not rf.warned_empty then
         rf.warned_empty = true
@@ -107,11 +131,19 @@ function M.tick(task)
       return nil
     end
     rf.warned_empty = false
-    local n = math.min(c.get_item_count(fuel), TOP_UP_COUNT)
+    -- handed out from the main inventory only, never the trash slots (#64);
+    -- an unreadable count is not an empty one: hold and say why, once
+    local have
+    have, unread = items.count_main(c, fuel)
+    if not have then return hold_unreadable(task, rf, fuel, unread) end
+    rf.warned_unreadable = nil
+    local n = math.min(have, TOP_UP_COUNT)
     local inserted = 0
-    pcall(function() inserted = target.burner.inventory.insert({ name = fuel, count = n }) end)
+    if n > 0 then
+      pcall(function() inserted = target.burner.inventory.insert({ name = fuel, count = n }) end)
+    end
     if inserted > 0 then
-      c.remove_item({ name = fuel, count = inserted })
+      items.remove_from_main(c, fuel, inserted)
       rf.topped_up = rf.topped_up + 1
     end
     rf.target = nil

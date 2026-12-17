@@ -285,10 +285,15 @@ local function service(task, c, def)
     local ammo_name = ammo_for(c, target)
     local inserted = 0
     if ammo_name then
-      local n = math.min(c.get_main_inventory().get_item_count(ammo_name), TURRET_TOP_UP)
-      pcall(function() inserted = target.insert({ name = ammo_name, count = n }) end)
+      -- counted and taken from the main inventory only: the gun's own
+      -- magazines stay in its ammo slot (#64)
+      local main = c.get_main_inventory()
+      local n = math.min(main.get_item_count(ammo_name), TURRET_TOP_UP)
+      if n > 0 then
+        pcall(function() inserted = target.insert({ name = ammo_name, count = n }) end)
+      end
       if inserted > 0 then
-        c.remove_item({ name = ammo_name, count = inserted })
+        main.remove({ name = ammo_name, count = inserted })
         def.refills = (def.refills or 0) + 1
         def.warned_turret_ammo = nil
         def.warned_turret_unknown = nil

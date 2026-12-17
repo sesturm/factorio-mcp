@@ -146,8 +146,29 @@ local c = {
   get_main_inventory = function() return main end,
 }
 c.get_inventory = function(k) if k == defines.inventory.character_main then return main end return c._invs and c._invs[k] end
-c.get_item_count = function(n) return main.get_item_count(n) end
-c.remove_item = function(st) return main.remove(st) end
+-- like LuaControl on a character: count and remove cover every inventory
+-- (main first, then the equipment slots in c._invs)
+local function char_invs()
+  local out = { main }
+  for _, k in ipairs({ "character_guns", "character_ammo", "character_armor" }) do
+    local inv = c._invs and c._invs[defines.inventory[k]]
+    if inv then out[#out + 1] = inv end
+  end
+  return out
+end
+c.get_item_count = function(n)
+  local total = 0
+  for _, inv in ipairs(char_invs()) do total = total + inv.get_item_count(n) end
+  return total
+end
+c.remove_item = function(st)
+  local got = 0
+  for _, inv in ipairs(char_invs()) do
+    if got >= (st.count or 1) then break end
+    got = got + inv.remove({ name = st.name, count = (st.count or 1) - got })
+  end
+  return got
+end
 c.insert = function(st) return main.insert(st) end
 
 package.preload["scripts.companion"] = function()
@@ -533,6 +554,47 @@ do -- fuel + repair where no fuel fits and the repair can't happen: failed, says
   check(r and r.status == "failed" and has(r.detail, "fuel 0 coal") and has(r.detail, "NOT repaired"),
     "service_vehicle: nothing loaded and repair incomplete -> failed (" .. tostring(r and r.detail) .. ")")
   main.remove({ name = "coal", count = 5 })
+  v.valid = false
+end
+
+do -- #64: the gun's own magazines are never loaded into the vehicle
+  local gun_ammo = inventory(3)
+  gun_ammo.insert({ name = "piercing-rounds-magazine", count = 10 })
+  c._invs = { [defines.inventory.character_ammo] = gun_ammo }
+  main.insert({ name = "piercing-rounds-magazine", count = 20 })
+  c.vehicle = nil
+  local v = make_tank(95, 95)
+  local e = err_of(function()
+    service.start({ ammo = { ["piercing-rounds-magazine"] = 30 }, repair = false, target = { x = 95, y = 95 } })
+  end)
+  check(has(e, "I carry 20 piercing-rounds-magazine in my main inventory, not 30")
+    and has(e, "10 more are in my ammo slots and are not handed out"),
+    "service_vehicle: equipped ammo is not counted as carried (" .. tostring(e) .. ")")
+  local task = { ammo = { ["piercing-rounds-magazine"] = 20 }, repair = false, target = { x = 95, y = 95 } }
+  service.start(task)
+  local r
+  for _ = 1, 50 do
+    r = service.tick(task)
+    if r then break end
+  end
+  -- the gun's 10 leave between start and loading: still only main inventory
+  check(r and r.status == "done" and v._ammo.get_item_count("piercing-rounds-magazine") == 20
+    and gun_ammo.get_item_count("piercing-rounds-magazine") == 10,
+    "service_vehicle: 20 loaded from the main inventory, the gun keeps its 10 (" .. tostring(r and r.detail) .. ")")
+  -- short at loading time: says how many it really had, not "no room"
+  main.insert({ name = "piercing-rounds-magazine", count = 5 })
+  local task2 = { ammo = { ["piercing-rounds-magazine"] = 5 }, repair = false, target = { x = 95, y = 95 } }
+  service.start(task2)
+  main.remove({ name = "piercing-rounds-magazine", count = 3 })
+  local r2
+  for _ = 1, 50 do
+    r2 = service.tick(task2)
+    if r2 then break end
+  end
+  check(r2 and has(r2.detail, "ammo 2 piercing-rounds-magazine (I only had 2; 10 more are in my ammo slots")
+    and gun_ammo.get_item_count("piercing-rounds-magazine") == 10,
+    "service_vehicle: a shortfall at loading time names the real reason (" .. tostring(r2 and r2.detail) .. ")")
+  c._invs = nil
   v.valid = false
 end
 
