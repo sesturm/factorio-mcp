@@ -845,5 +845,23 @@ do
     "zero share refreshed: B gets the last coal instead of 'out of items' (" .. tostring(r2 and r2.detail) .. ")")
 end
 
+-- progress: what went in so far, read-only (the step-out guard ends a job without its tick)
+do
+  local a, b = boiler(20, 0, 0), boiler(40, 0, 0)
+  reset({ a, b }, { coal = 100 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(70), count = 10 }
+  distribute.start(task)
+  check(distribute.progress(task) == nil, "progress: nothing yet before the first insert")
+  for _ = 1, 200 do
+    distribute.tick(task)
+    if holds(a, "coal") > 0 then break end
+  end
+  local p1 = distribute.progress(task)
+  check(has(p1, "inserted 5 of 10 coal") and has(p1, "boiler (20.0, 0.0) 5"), "progress: names the first share ("
+    .. tostring(p1) .. ")")
+  check(distribute.progress(task) == p1 and holds(b, "coal") == 0 and char_items.coal == 95,
+    "progress: reading it changes nothing")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)

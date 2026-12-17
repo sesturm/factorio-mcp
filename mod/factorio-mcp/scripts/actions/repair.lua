@@ -193,6 +193,25 @@ local function finish(rp, c, why_stopped)
   return { status = "done", detail = detail }
 end
 
+-- What was repaired so far, for a job ended from outside its tick (the
+-- step-out guard). finish settles its entries, so it works on copies: the
+-- task state is only read. nil before anything was healed.
+function M.progress(task)
+  local rp = task._rp
+  if not (rp and rp.entries) then return nil end
+  local healed, copy = 0, {}
+  for k, v in pairs(rp) do copy[k] = v end
+  copy.entries = {}
+  for i, en in ipairs(rp.entries) do
+    healed = healed + (en.healed or 0)
+    local e2 = {}
+    for k, v in pairs(en) do e2[k] = v end
+    copy.entries[i] = e2
+  end
+  if healed <= 0 then return nil end
+  return finish(copy, nil, nil).detail
+end
+
 -- Next entry to work on: the worst (by current health fraction) still
 -- damaged; entries that are gone or got repaired meanwhile are settled here.
 local function next_entry(rp, c)

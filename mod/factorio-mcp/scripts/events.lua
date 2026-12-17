@@ -187,16 +187,26 @@ local function attack_text(name, causes, health)
   return string.format("%s is being attacked: %s: %s", name, table.concat(parts, "; "), health)
 end
 
+-- causes reported late (their window's notice had been read): the tick and
+-- health are those of the first of them, and the text says so
+local function late_text(name, causes)
+  local parts = {}
+  for _, k in ipairs(causes) do parts[#parts + 1] = k.kind .. " damage from " .. k.from end
+  return string.format("%s was attacked at tick %d (reported late, the notice of that window was already read): "
+    .. "%s; at that hit: %s", name, causes[1].tick or game.tick, table.concat(parts, "; "), causes[1].health or "")
+end
+
 local function windows()
   local ev = buffer()
   if type(ev.attack_window) ~= "table" then ev.attack_window = {} end
   return ev.attack_window
 end
 
-local function push_attack(name, causes, health, now)
+local function push_attack(name, causes, health, now, late)
   local extra = { companion = name, damage_type = causes[1].kind, cause = causes[1].from, causes = {} }
   for _, k in ipairs(causes) do extra.causes[#extra.causes + 1] = { damage_type = k.kind, cause = k.from } end
-  M.push("attacked", attack_text(name, causes, health), extra)
+  if late then extra.hit_tick = causes[1].tick end
+  M.push("attacked", late and late_text(name, causes) or attack_text(name, causes, health), extra)
   local keys = {}
   for _, k in ipairs(causes) do keys[k.key] = true end
   windows()[name] = { id = buffer().next_id - 1, tick = now, keys = keys, causes = causes, pending = {},
@@ -236,7 +246,9 @@ local function note_attack(name, cause, health, now)
     e.causes = e.causes or {}
     e.causes[#e.causes + 1] = { damage_type = cause.kind, cause = cause.from }
   else
-    -- already read: the next window's event names it
+    -- already read: the next window's event names it, with this hit's tick
+    -- and health
+    cause.tick, cause.health = now, health
     w.pending[#w.pending + 1] = cause
   end
 end
@@ -249,7 +261,7 @@ function M.flush_attacks()
       windows()[name] = nil
     elseif now - (w.tick or 0) >= ATTACK_THROTTLE_TICKS then
       if w.pending and #w.pending > 0 then
-        push_attack(name, w.pending, w.health or "", now)
+        push_attack(name, w.pending, w.health or "", now, true)
       else
         windows()[name] = nil
       end
@@ -304,7 +316,8 @@ function M.recent(ticks)
   local out = {}
   for _, e in ipairs(buffer().list) do
     if e.tick >= cutoff and COMBAT_KINDS[e.kind] then
-      out[#out + 1] = { tick = e.tick, kind = e.kind, text = e.text }
+      -- a late attack notice shows when the hit was, not when it was sent
+      out[#out + 1] = { tick = e.hit_tick or e.tick, kind = e.kind, text = e.text }
     end
   end
   return out

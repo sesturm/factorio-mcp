@@ -590,6 +590,14 @@ local function report(d)
   return { status = "done", detail = detail }
 end
 
+-- What went out so far, for a job ended from outside its tick (the
+-- step-out guard); reads only. nil while nothing went in.
+function M.progress(task)
+  local d = task._d
+  if d and d.inserted > 0 then return report(d).detail end
+  return nil
+end
+
 local function skip(d, t, reason)
   d.skipped[#d.skipped + 1] = skip_record(reason, t.name, t.position)
 end

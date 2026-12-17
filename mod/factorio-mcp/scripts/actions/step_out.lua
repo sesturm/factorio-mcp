@@ -15,8 +15,9 @@
 -- is out of fire (no fire and no recorded hit within hazards.CLEAR_RADIUS)
 -- is a candidate. A candidate counts only when the whole straight segment
 -- from the character to it, sampled every SAMPLE tiles, passes:
---   * fit: known ground a character can stand on, none of our own entities
---     on it (belts too: they carry a character); inside a building the
+--   * fit: known ground a character can stand on (the body's own spot
+--     exempt), none of our own entities on it (belts too: they carry a
+--     character; checked right next to the body as well); inside a building the
 --     character is stuck in at the start (one that collides with a
 --     character) only the room check is skipped, and only that building is
 --     no footprint (the target lies outside it, so the segment leaves it);
@@ -25,7 +26,8 @@
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
---     can't creep): no sample closer than the origin minus ENEMY_SLACK =
+--     can't creep), over the whole way (the nearest point of each piece
+--     between samples): no point closer than the origin minus ENEMY_SLACK =
 --     0.25 (an accepted tolerance) to the nearest enemy or to any whose
 --     range reaches the origin, and none in the range of one whose range
 --     doesn't (prototype range, capped at RANGE_CAP, plus RANGE_MARGIN; an
@@ -335,26 +337,38 @@ local function moves_away(p, own)
   return dist(p, own) >= own.ref - ENEMY_SLACK
 end
 
+-- The distance from e to the nearest point of the segment a-b.
+local function seg_dist(a, b, e)
+  local vx, vy = b.x - a.x, b.y - a.y
+  local l2 = vx * vx + vy * vy
+  local t = 0
+  if l2 > 0 then t = math.max(0, math.min(1, ((e.x - a.x) * vx + (e.y - a.y) * vy) / l2)) end
+  return dist({ x = a.x + vx * t, y = a.y + vy * t }, e)
+end
+
 -- The straight segment from `from` along unit vector (dx, dy) for `len`
 -- tiles: nil when it passes, else the kind of refusal (fire, enemy, blocked,
 -- unknown).
 local function refusal(c, s, v, from, dx, dy, len)
   local foe, foe_d = nearest(v.enemies, s.origin)
   local n = math.max(1, math.ceil(len / SAMPLE - 1e-9))
+  local prev = from
   for i = 1, n do
     local t = math.min(i * SAMPLE, len)
     local p = { x = from.x + dx * t, y = from.y + dy * t }
-    -- enemies, strictly against the origin: never closer to the nearest one,
+    -- enemies, strictly against the origin, over the whole way (the nearest
+    -- point of each piece between samples): never closer to the nearest one,
     -- nor to any whose range reaches the origin; never into a range that doesn't
-    if foe and dist(p, foe) < foe_d - ENEMY_SLACK then return "enemy" end
+    if foe and seg_dist(prev, p, foe) < foe_d - ENEMY_SLACK then return "enemy" end
     for _, e in ipairs(v.enemies) do
-      local r, d_o = e.range + RANGE_MARGIN, dist(s.origin, e)
+      local r, d_o, d = e.range + RANGE_MARGIN, dist(s.origin, e), seg_dist(prev, p, e)
       if d_o > r then
-        if dist(p, e) <= r then return "enemy" end
-      elseif dist(p, e) < d_o - ENEMY_SLACK then
+        if d <= r then return "enemy" end
+      elseif d < d_o - ENEMY_SLACK then
         return "enemy"
       end
     end
+    prev = p
     -- fire: the ones the character is in only moving away, the others kept off
     for _, f in ipairs(v.own_fires) do
       if f.unknown or not moves_away(p, f) then return "fire" end
@@ -367,7 +381,7 @@ local function refusal(c, s, v, from, dx, dy, len)
       if dist(h, p) <= hazards.CLEAR_RADIUS then return "fire" end
     end
     -- fit: known ground with room for a character and none of our buildings;
-    -- the character's own body, and a building it started inside, are exempt
+    -- the character's own body (room check only) and a building it started inside are exempt
     local okk, known = pcall(vision.is_known, c.surface, c.force, p)
     if not (okk and known) then return "unknown" end
     local by_body = math.abs(p.x - from.x) < 2 * CHAR_HALF + 0.05 and math.abs(p.y - from.y) < 2 * CHAR_HALF + 0.05
@@ -378,7 +392,8 @@ local function refusal(c, s, v, from, dx, dy, len)
       if in_box(st.box, p) then inside = true break end
     end
     if not by_body and not inside and not standable(c, p) then return "blocked" end
-    if not by_body and own_footprint(c, p, s.under or s.stuck) then return "blocked" end
+    -- our entities: always checked, the body is no exemption here
+    if own_footprint(c, p, s.under or s.stuck) then return "blocked" end
   end
   return nil
 end
@@ -442,7 +457,7 @@ local function done(task, c, s)
     .. "(out at (%.1f, %.1f))", s.label, s.cap.count, s.cap.seconds, pos.x, pos.y)
   pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) %s",
     companion.context(), s.label, pos.x, pos.y, tostring(task.id), tostring(task.type),
-    stop and "stops: it kept walking back into fire" or "goes on"),
+    stop and "stops: it stood in fire too often" or "goes on"),
     { companion = companion.context(), job_id = task.id, ticks = game.tick - s.started })
   if stop then return failed(stop) end
   return nil

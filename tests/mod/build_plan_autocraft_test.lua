@@ -44,6 +44,14 @@ check(crafted["transport-belt"] == 1 and crafted["burner-mining-drill"] == 1,
 check(task._waiting_for_crafts == true and task._auto_crafted == 3,
   "build_plan: construction waits for its preparation queue (3 items prepared)")
 
+-- progress: what was placed so far, read-only (the step-out guard ends a job without its tick)
+check(build_plan.progress(task) == nil, "build_plan: no progress before the first step")
+task._placed = 2
+local p1 = build_plan.progress(task)
+check(type(p1) == "string" and p1:find("placed 2/4", 1, true) ~= nil and task._placed == 2,
+  "build_plan: progress names what was placed (" .. tostring(p1) .. ")")
+task._placed = 0
+
 crafted = {}
 character.crafting_queue_size = 0
 build_plan.start({ auto_craft = false, steps = {

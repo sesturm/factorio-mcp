@@ -166,10 +166,9 @@ package.loaded["scripts.vision"] = {
     if perceive_breaks then error("perception broke") end
     local out = {}
     for _, e in ipairs(list) do
-      local okp = pcall(function() return e.position end)
-      if not okp then
-        if e.valid and e.force == force then out[#out + 1] = e end
-      elseif e.valid and not unknown(e.position) then
+      -- like vision.filter_known, the position is read: an unreadable one
+      -- breaks the whole filter
+      if e.valid and not unknown(e.position) then
         local other = e.force ~= force and e.force.name ~= "neutral"
         if not other or not fogged(e.position) then out[#out + 1] = e end
       end
@@ -241,6 +240,10 @@ for _, m in ipairs({ "follow", "mine", "build", "craft", "transfer", "distribute
   "vehicle_service" }) do
   package.loaded["scripts.actions." .. m] = runner
 end
+
+-- distribute reports what it already handed out (read-only)
+package.loaded["scripts.actions.distribute"] = { start = function() end, tick = runner_tick,
+  progress = function(t) return t.shared and string.format("inserted %d coal into boiler (2.5, 0.5)", t.shared) end }
 
 local hazards = require("scripts.hazards")
 local events = require("scripts.events")
@@ -555,7 +558,7 @@ do -- a visible attacker is named even while the character stands in acid
     .. tostring(t[1]) .. "')")
 end
 
-do -- a fire whose position can't be read: counted, never placed at a made-up spot
+do -- a fire whose position can't be read: the visibility check can't place it, the scan is refused
   reset(0.5, 0.5)
   local f = { name = "fire-flame", type = "fire", force = pf, valid = true, unit_number = 999, surface = surface,
     bounding_box = { left_top = { x = 0.4, y = 0.4 }, right_bottom = { x = 0.6, y = 0.6 } } }
@@ -563,14 +566,11 @@ do -- a fire whose position can't be read: counted, never placed at a made-up sp
   world[#world + 1] = f
   acid(4.5, 0.5, { force = pf })
   local hz = hazards.scan(c)
-  check(hz.count == 2 and hz.position_unknown == 1, "unknown position: counted and flagged")
-  check(hz.nearest_distance == 4, "unknown position: the nearest distance is the nearest KNOWN one ("
-    .. tostring(hz.nearest_distance) .. ")")
-  local unk
-  for _, e in ipairs(hz.fires) do if e.position_unknown then unk = e end end
-  check(unk and unk.x == nil and unk.distance == nil, "unknown position: no coordinates, no distance")
-  check(hz.standing_in and hz.standing_in.position_unknown and hz.standing_in.x == nil,
-    "unknown position: standing in it says so, without coordinates")
+  check(hz.unreadable ~= nil and hz.fires == nil, "unknown position: the scan says it can't be read ("
+    .. tostring(hz.unreadable) .. ")")
+  local fire, why = hazards.standing_in(c)
+  check(fire == nil and why ~= nil, "unknown position: standing_in can't tell, and says why")
+  f.valid = false
 end
 
 -- ================================================================ 3. stepping out
@@ -1024,7 +1024,8 @@ do -- (3) a runner that keeps walking back into the same puddle: fails at the 41
   check(seen == 41, "again and again: the 41st step-out still happens (" .. seen .. ")")
   check(out_of_acid(c.position) and hazards.standing_in(c) == nil, "again and again: outside the fire when it fails")
   local last = event_texts("stepped_out")[seen]
-  check(has(last, "stops"), "again and again: the last stepped_out event says the job stops")
+  check(has(last, "stops: it stood in fire too often") and not has(last, "walking"),
+    "again and again: the last stepped_out event says the job stops, without blaming the job's moves")
 end
 
 do -- (3) the window slides: 40 step-outs, a pause of 61 s, then more: no failure
@@ -1148,6 +1149,99 @@ do -- (3) a fresh puddle first seen mid-step keeps its distance at first sight, 
     "fresh puddle: 1.8 from here, 0.9 from the origin")
   check(closest_to(fresh.position, m0) >= 1.8 - 0.25 - 0.01, "fresh puddle: never more than 0.25 closer than at "
     .. "first sight (" .. string.format("%.2f", closest_to(fresh.position, m0)) .. ")")
+end
+
+do -- (CR) the way between samples keeps out of an enemy's range too
+  reset(0, 0)
+  acid(0, 0)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 0.15625, y = 1.99609375 },
+    prototype = { attack_parameters = { range = 1 } } })
+  water = function(p) return math.abs(p.y) > 1e-6 or p.x < -1e-6 end -- only east
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  check(dist({ x = 0, y = 0 }, spitter.position) > 2, "range gap: the origin is outside the padded range")
+  check(closest_to(spitter.position, m0) > 2, "range gap: the body never enters the padded range ("
+    .. string.format("%.4f", closest_to(spitter.position, m0)) .. ")")
+end
+
+do -- (CR) a belt right next to the body on a diagonal is a footprint too
+  reset(-0.25, -0.35)
+  acid(-0.25, -0.35)
+  local belt = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = -0.5 },
+    half = 0.5 })
+  local o = { x = -0.25, y = -0.35 }
+  water = function(p) -- only south-east
+    return not (math.abs((p.x - o.x) - (p.y - o.y)) < 1e-6 and p.x >= o.x - 1e-6)
+  end
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local on_belt = false
+  for i = m0, #moves do
+    local p = moves[i]
+    if p.x + 0.15 > 0 and p.x - 0.15 < 1 and p.y + 0.15 > -1 and p.y - 0.15 < 0 then on_belt = true end
+  end
+  check(not on_belt, "diagonal belt: never stepped onto it")
+  check(belt.valid, "diagonal belt: still there")
+end
+
+do -- (CR) a guard failure keeps the runner's progress in the detail
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  water = function(p) return dist(p, { x = 0.5, y = 0.5 }) > 0.3 end -- nowhere to go
+  local id = enqueue({ type = "distribute", need = 100000, shared = 4 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "no safe straight way out")
+    and has(detail, "; before that: inserted 4 coal into boiler (2.5, 0.5)"),
+    "progress: the failure names the share already inserted (" .. tostring(detail) .. ")")
+  local id2 = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 100000 })
+  run_until_done(id2)
+  local _, d2 = status_of(id2)
+  check(not has(d2, "before that"), "progress: a runner without a report adds nothing (" .. tostring(d2) .. ")")
+end
+
+do -- (CR) retiring a companion drops its pending attack causes
+  reset(0.5, 0.5)
+  local stub = package.loaded["scripts.companion"]
+  package.loaded["scripts.companion"] = nil
+  local real = require("scripts.companion")
+  package.loaded["scripts.companion"] = stub
+  storage.events.attack_window = { Tim = { id = 1, tick = game.tick, keys = {}, causes = {},
+    pending = { { kind = "acid", from = "the ground (spitter acid)", key = "acid|ground", tick = game.tick,
+      health = "health 100/250 at (0.5, 0.5)." } }, health = "" } }
+  real.set_context("Tim")
+  real.retire()
+  real.set_context(nil)
+  game.tick = game.tick + 301
+  events.flush_attacks()
+  check(#event_texts("attacked") == 0, "retire: no late attack notice for the next character of that name")
+end
+
+do -- (CR) a late notice keeps the hit's tick and says its health is from then
+  reset(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  damage("physical", { cause = biter })
+  storage.cursors = storage.cursors or {}
+  storage.cursors.Tim = { events = storage.events.next_id - 1 } -- read
+  game.tick = game.tick + 10
+  local hit_tick = game.tick
+  local puddle = acid(0.5, 0.5)
+  damage("acid", { source = puddle })
+  c.health = 250
+  game.tick = game.tick + 300
+  events.flush_attacks()
+  local list = {}
+  for _, e in ipairs(storage.events.list) do if e.kind == "attacked" then list[#list + 1] = e end end
+  local late = list[2]
+  check(late and late.hit_tick == hit_tick and late.tick > hit_tick, "late notice: delivered later, the hit tick kept")
+  check(late and has(late.text, "was attacked at tick " .. hit_tick) and has(late.text, "reported late")
+    and has(late.text, "at that hit: health 200/250"), "late notice: says when, and that health is from then ('"
+    .. tostring(late and late.text) .. "')")
+  local rec = events.recent(3600)
+  check(rec[#rec] and rec[#rec].tick == hit_tick, "late notice: battle_report shows the hit's tick")
+  storage.cursors.Tim = nil
 end
 
 do -- (6) new picks don't add up the tolerance toward the fire the character started in

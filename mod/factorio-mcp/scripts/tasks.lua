@@ -378,7 +378,15 @@ local function step_lane(name, l)
   elseif guard == "hold" then
     return
   elseif type(guard) == "table" then
-    finish(task, guard.status, guard.detail)
+    -- the runner's tick is skipped: say what it already did, when it can
+    -- tell without acting (a read-only progress(task), see distribute)
+    local detail = guard.detail
+    local r = runners[task.type]
+    if r and r.progress then
+      local okp, done = pcall(r.progress, task)
+      if okp and type(done) == "string" and done ~= "" then detail = detail .. "; before that: " .. done end
+    end
+    finish(task, guard.status, detail)
     return
   end
 

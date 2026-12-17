@@ -312,6 +312,14 @@ local function summary(task)
   return s
 end
 
+-- What was placed so far, for a job ended from outside its tick (the
+-- step-out guard); reads only. nil before the first step.
+function M.progress(task)
+  if type(task._placed) ~= "number" or type(task._failures) ~= "table" then return nil end
+  if task._placed == 0 and #task._failures == 0 then return nil end
+  return summary(task)
+end
+
 -- Undergrounds this plan placed that ended up without a partner.
 local function unpaired_note(task)
   local notes = {}
