@@ -11,7 +11,7 @@ local hazards = require("scripts.hazards")
 local M = {}
 
 local MAX_EVENTS = 100
-local ATTACK_THROTTLE_TICKS = 300 -- one "attacked" event per character and cause per 5s
+local ATTACK_THROTTLE_TICKS = 300 -- at most one "attacked" event per character per 5s, naming every cause
 local COMBAT_WINDOW_TICKS = 300 -- 5s aggregation window for force-entity damage
 local COMBAT_LISTED = 5 -- entities named per "under attack" event
 local COMBAT_KINDS = { attacked = true, died = true, under_attack = true, destroyed = true }
@@ -67,6 +67,7 @@ local function on_our_force(entity)
 end
 
 function M.flush_combat()
+  M.flush_attacks()
   local ev = buffer()
   local cb = ev.combat
   if not cb or not cb.window_tick then return end
@@ -168,6 +169,94 @@ local function describe_damage(entity, event)
   return kind, nil, "unknown", false
 end
 
+-- "attacked" events: at most one per character per ATTACK_THROTTLE_TICKS,
+-- naming every cause seen in that window (a melee hit must not hide the acid
+-- the character stands in, and many causes must not flood the buffer).
+-- The window state lives under its own key (attack_window): 0.4.x keeps one
+-- tick per character in last_attack_tick_by and is left alone.
+local function attack_text(name, causes, health)
+  if #causes == 1 then
+    local k = causes[1]
+    if k.ground then
+      return string.format("%s is taking %s damage from %s: %s", name, k.kind, k.from, health)
+    end
+    return string.format("%s is being attacked: %s damage from %s: %s", name, k.kind, k.from, health)
+  end
+  local parts = {}
+  for _, k in ipairs(causes) do parts[#parts + 1] = k.kind .. " damage from " .. k.from end
+  return string.format("%s is being attacked: %s: %s", name, table.concat(parts, "; "), health)
+end
+
+local function windows()
+  local ev = buffer()
+  if type(ev.attack_window) ~= "table" then ev.attack_window = {} end
+  return ev.attack_window
+end
+
+local function push_attack(name, causes, health, now)
+  local extra = { companion = name, damage_type = causes[1].kind, cause = causes[1].from, causes = {} }
+  for _, k in ipairs(causes) do extra.causes[#extra.causes + 1] = { damage_type = k.kind, cause = k.from } end
+  M.push("attacked", attack_text(name, causes, health), extra)
+  local keys = {}
+  for _, k in ipairs(causes) do keys[k.key] = true end
+  windows()[name] = { id = buffer().next_id - 1, tick = now, keys = keys, causes = causes, pending = {},
+    health = health }
+end
+
+-- the open event, while nobody has read it yet (then a new cause joins it)
+local function unread_event(name, w)
+  local cur = storage.cursors and storage.cursors[name]
+  if cur and (cur.events or 0) >= w.id then return nil end
+  for i = #buffer().list, 1, -1 do
+    local e = buffer().list[i]
+    if e.id == w.id then return e end
+    if e.id < w.id then break end
+  end
+  return nil
+end
+
+local function note_attack(name, cause, health, now)
+  local w = windows()[name]
+  if type(w) ~= "table" or now - (w.tick or 0) >= ATTACK_THROTTLE_TICKS then
+    local causes = {}
+    for _, k in ipairs(type(w) == "table" and w.pending or {}) do causes[#causes + 1] = k end
+    local seen = {}
+    for _, k in ipairs(causes) do seen[k.key] = true end
+    if not seen[cause.key] then causes[#causes + 1] = cause end
+    push_attack(name, causes, health, now)
+    return
+  end
+  if w.keys[cause.key] then return end
+  w.keys[cause.key] = true
+  w.health = health
+  local e = unread_event(name, w)
+  if e then
+    w.causes[#w.causes + 1] = cause
+    e.text = attack_text(name, w.causes, health)
+    e.causes = e.causes or {}
+    e.causes[#e.causes + 1] = { damage_type = cause.kind, cause = cause.from }
+  else
+    -- already read: the next window's event names it
+    w.pending[#w.pending + 1] = cause
+  end
+end
+
+-- causes seen after their window's event was read: one event when the window ends
+function M.flush_attacks()
+  local now = game.tick
+  for name, w in pairs(windows()) do
+    if type(w) ~= "table" then
+      windows()[name] = nil
+    elseif now - (w.tick or 0) >= ATTACK_THROTTLE_TICKS then
+      if w.pending and #w.pending > 0 then
+        push_attack(name, w.pending, w.health or "", now)
+      else
+        windows()[name] = nil
+      end
+    end
+  end
+end
+
 function M.on_entity_damaged(event)
   local entity = event.entity
   if not (entity and entity.valid) then return end
@@ -179,36 +268,10 @@ function M.on_entity_damaged(event)
     -- (the step-out guard reads it): a fire as the source or the cause
     record_fire_hit(entity, event)
     local kind, from, key, ground = describe_damage(entity, event)
-    -- one throttle per character AND cause: a melee hit must not hide the
-    -- acid the character stands in. Its own key: 0.4.x keeps one tick per
-    -- character in last_attack_tick_by and would crash on a table after a
-    -- downgrade, so that key is left alone.
-    ev.attack_tick_by_cause = ev.attack_tick_by_cause or {}
-    local by = ev.attack_tick_by_cause[name]
-    if type(by) ~= "table" then
-      by = {}
-      ev.attack_tick_by_cause[name] = by
-    end
-    key = (kind or "?") .. "|" .. key
-    local last = by[key]
-    if last and now - last < ATTACK_THROTTLE_TICKS then
-      return
-    end
-    -- forget causes whose window has passed (the table stays small)
-    for k, t in pairs(by) do
-      if now - t >= ATTACK_THROTTLE_TICKS then by[k] = nil end
-    end
-    by[key] = now
     local health = string.format("health %d/%s at (%.1f, %.1f).", math.floor(entity.health or 0),
       tostring(math.floor(entity.max_health or 250)), entity.position.x, entity.position.y)
-    local text
-    if ground then
-      text = string.format("%s is taking %s damage from %s: %s", name, kind or "unknown", from, health)
-    else
-      text = string.format("%s is being attacked: %s damage from %s: %s", name, kind or "unknown",
-        from or "an unknown cause", health)
-    end
-    M.push("attacked", text, { companion = name, damage_type = kind or "unknown", cause = from or "unknown" })
+    note_attack(name, { kind = kind or "unknown", from = from or "an unknown cause", ground = ground,
+      key = (kind or "?") .. "|" .. key }, health, now)
     return
   end
   if not on_our_force(entity) then return end

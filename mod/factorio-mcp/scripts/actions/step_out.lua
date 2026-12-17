@@ -2,9 +2,9 @@
 -- turrets, inserting ammo, waiting or on defend duty doesn't move by itself,
 -- so it used to stand in spitter acid until it died. tasks.lua calls
 -- M.guard right before every runner tick (rule A.1: checked at the moment of
--- action); movement jobs (walk_to, drive_to, follow_player), drivers and a
--- fight below its flee_below health (its own retreat walks it away) are left
--- alone. Any other fight steps out too.
+-- action); movement jobs (walk_to, drive_to, follow_player while its own
+-- walk is under way), drivers and a fight below its flee_below health (its
+-- own retreat walks it away) are left alone. Any other fight steps out too.
 --
 -- The step out is one straight walk in one of the 8 directions the engine
 -- walks in, set directly through walking_state (no pathfinder: every phase
@@ -16,20 +16,23 @@
 -- is a candidate. A candidate counts only when the whole straight segment
 -- from the character to it, sampled every SAMPLE tiles, passes:
 --   * fit: known ground a character can stand on, none of our own entities
---     on it (belts too: they carry a character); samples inside a building
---     the character overlaps at the start are exempt (the target lies
---     outside it, so the segment leaves it);
---   * enemies, strictly against the step's ORIGIN (where it began; never
---     against where the character stands now, so a zig-zag can't creep):
---     no sample closer to the nearest visible enemy than the origin minus
---     ENEMY_SLACK = 0.25 (an accepted tolerance), and none in the attack
---     range of a visible enemy whose range doesn't reach the origin
---     (prototype range, capped at RANGE_CAP, plus RANGE_MARGIN; an
---     unreadable range counts as RANGE_CAP);
+--     on it (belts too: they carry a character); inside a building the
+--     character is stuck in at the start (one that collides with a
+--     character) only the room check is skipped, and only that building is
+--     no footprint (the target lies outside it, so the segment leaves it);
+--   * enemies (the visible ones, and enemy turrets and worms on charted
+--     ground even in fog), strictly against the step's ORIGIN (where it
+--     began; never against where the character stands now, so a zig-zag
+--     can't creep): no sample closer than the origin minus ENEMY_SLACK =
+--     0.25 (an accepted tolerance) to the nearest enemy or to any whose
+--     range reaches the origin, and none in the range of one whose range
+--     doesn't (prototype range, capped at RANGE_CAP, plus RANGE_MARGIN; an
+--     unreadable range counts as RANGE_CAP, spawners 0);
 --   * fire: the fires the character stands in (at the origin or now), and
---     the hits around it, may be crossed only moving away from them (the
---     distance to their centre never drops by more than ENEMY_SLACK); every
---     other fire and hit keeps CLEAR_RADIUS.
+--     the hits around it, may be crossed only moving away from them: the
+--     distance to their centre never drops more than ENEMY_SLACK below the
+--     one at first sight in the step (fixed, so new picks can't add it up);
+--     every other fire and hit keeps CLEAR_RADIUS.
 -- The nearest candidate wins, ties going to the one farther from the
 -- nearest enemy. Every tick of the step the rest of the segment (from where
 -- the character stands, in the chosen direction, up to the target) is
@@ -39,7 +42,8 @@
 --
 -- Bounded: no candidate, too many picks or not out within STEP_TICKS of the
 -- first sight of the fire fails the job with the acid reason and the
--- refusals per kind. A body, ground, enemies or fire that can't be read
+-- refusals per kind; so does a job that needs more than MAX_STEPS step-outs
+-- within STEPS_WINDOW_TICKS (it keeps ending up in fire). A body, ground, enemies or fire that can't be read
 -- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason;
 -- with no body at all (dead) the guard stands back. The runner resumes
 -- where it left off once the character is out; however the job ends,
@@ -62,17 +66,16 @@ local RANGE_CAP = 60            -- attack ranges are capped here; an unreadable 
 local RANGE_MARGIN = 1          -- the character's own size and a little room
 local CHAR_HALF = 0.2           -- half the character's collision box
 local ENEMY_TYPES = { "unit", "unit-spawner", "turret", "spider-unit", "segmented-unit" }
--- jobs that move the character themselves
-M.EXEMPT = { walk_to = true, drive_to = true, follow_player = true }
+-- enemies that don't move: known (charted) ones count even in fog
+local STATIC_TYPES = { "turret", "ammo-turret", "fluid-turret", "electric-turret" }
+-- a character walking back into fire within one job: at most this many steps in this window
+M.MAX_STEPS, M.STEPS_WINDOW_TICKS = 5, 60 * 60
+-- jobs that move the character themselves (follow_player only while its own walk is under way)
+M.EXEMPT = { walk_to = true, drive_to = true }
 -- our things that are no footprint to keep off (they move, or are no building)
 local NOT_FOOTPRINT = { character = true, ["character-corpse"] = true, fire = true, sticker = true, stream = true,
   projectile = true, ["construction-robot"] = true, ["logistic-robot"] = true, ["combat-robot"] = true,
   ["item-entity"] = true, ["smoke-with-trigger"] = true }
--- not a building a character can be stuck in
-local NOT_SOLID = { character = true, ["character-corpse"] = true, fire = true, sticker = true, stream = true,
-  projectile = true, ["construction-robot"] = true, ["logistic-robot"] = true, ["combat-robot"] = true,
-  ["item-entity"] = true, ["smoke-with-trigger"] = true, ["transport-belt"] = true, ["entity-ghost"] = true,
-  ["tile-ghost"] = true, corpse = true, resource = true }
 
 local D = 1 / math.sqrt(2)
 -- the 8 walking directions: name in defines.direction and unit vector (y grows south)
@@ -105,20 +108,33 @@ local function attack_range(e)
   return RANGE_CAP
 end
 
--- Visible enemies around pos as {x, y, range}, or nil and why.
-local function visible_enemies(c, pos)
+-- The enemies around pos as {x, y, range}, or nil and why: the visible
+-- ones, and turrets and worms on known ground even in fog (they don't move;
+-- as vehicle_fight's known worms).
+local function enemies_around(c, pos)
+  local radius = RANGE_CAP + RANGE_MARGIN + M.RAY_MAX + 1
   local ok, list = pcall(function()
-    return c.surface.find_entities_filtered({ position = pos, radius = RANGE_CAP + RANGE_MARGIN + M.RAY_MAX + 1,
-      force = "enemy", type = ENEMY_TYPES })
+    return c.surface.find_entities_filtered({ position = pos, radius = radius, force = "enemy", type = ENEMY_TYPES })
   end)
   if not ok or type(list) ~= "table" then return nil, "the enemies around couldn't be read" end
   local ok2, seen = pcall(vision.filter_visible, list, c.surface, c.force)
   if not ok2 or type(seen) ~= "table" then return nil, "the enemies around couldn't be checked for visibility" end
-  local out = {}
-  for _, e in ipairs(seen) do
-    local okp, p = pcall(function() return e.position end)
-    if not okp or type(p) ~= "table" then return nil, "an enemy's position couldn't be read" end
-    out[#out + 1] = { x = p.x, y = p.y, range = attack_range(e) }
+  local ok3, statics = pcall(function()
+    return c.surface.find_entities_filtered({ position = pos, radius = radius, force = "enemy", type = STATIC_TYPES })
+  end)
+  if not ok3 or type(statics) ~= "table" then return nil, "the enemy turrets around couldn't be read" end
+  local ok4, known = pcall(vision.filter_known, statics, c.surface, c.force)
+  if not ok4 or type(known) ~= "table" then return nil, "the enemy turrets around couldn't be checked for charting" end
+  local out, have = {}, {}
+  for _, l in ipairs({ seen, known }) do
+    for _, e in ipairs(l) do
+      if not have[e] then
+        have[e] = true
+        local okp, p = pcall(function() return e.position end)
+        if not okp or type(p) ~= "table" then return nil, "an enemy's position couldn't be read" end
+        out[#out + 1] = { x = p.x, y = p.y, range = attack_range(e) }
+      end
+    end
   end
   return out
 end
@@ -149,12 +165,25 @@ local function look(c, s)
   local here = c.position
   local fires, fwhy = hazards.fires(c, here, M.RAY_MAX + hazards.CLEAR_RADIUS + 2)
   if not fires then return nil, fwhy end
-  local enemies, ewhy = visible_enemies(c, here)
+  local enemies, ewhy = enemies_around(c, here)
   if not enemies then return nil, ewhy end
+  -- the fires and hits the character is in are left only moving away from
+  -- them; each one's distance at first sight in this step (the origin for
+  -- those it started in) is kept as the fixed reference, so new picks can't
+  -- add up the tolerance
+  s.ref = s.ref or {}
+  local function own_entry(centre)
+    local k = centre.x .. "," .. centre.y
+    if not s.ref[k] then s.ref[k] = math.min(dist(here, centre), dist(s.origin, centre)) end
+    return { x = centre.x, y = centre.y, ref = s.ref[k] }
+  end
   local own, other = {}, {}
   for _, f in ipairs(fires) do
     if hazards.covers(f, here, CLEAR_MARGIN) or hazards.covers(f, s.origin, CLEAR_MARGIN) then
-      own[#own + 1] = f
+      local fp = fire_pos(f)
+      local o = fp and own_entry(fp) or { unknown = true } -- no position: no telling which way is away
+      o.entity = f
+      own[#own + 1] = o
     else
       other[#other + 1] = f
     end
@@ -162,7 +191,7 @@ local function look(c, s)
   local own_hits, other_hits = {}, {}
   for _, h in ipairs(hazards.recent_hits(c)) do
     if dist(h, here) <= hazards.CLEAR_RADIUS or dist(h, s.origin) <= hazards.CLEAR_RADIUS then
-      own_hits[#own_hits + 1] = h
+      own_hits[#own_hits + 1] = own_entry(h)
     else
       other_hits[#other_hits + 1] = h
     end
@@ -173,8 +202,9 @@ end
 
 -- Is p out of fire (a ray's target): no fire and no hit within CLEAR_RADIUS.
 local function out_of_fire(v, p)
-  if hazards.fire_at(v.own_fires, p, CLEAR_MARGIN) or hazards.fire_at(v.other_fires, p, CLEAR_MARGIN) then
-    return false
+  if hazards.fire_at(v.other_fires, p, CLEAR_MARGIN) then return false end
+  for _, f in ipairs(v.own_fires) do
+    if hazards.fire_at({ f.entity }, p, CLEAR_MARGIN) then return false end
   end
   for _, list in ipairs({ v.own_hits, v.other_hits }) do
     for _, h in ipairs(list) do
@@ -190,8 +220,24 @@ local function in_box(box, p)
     and p.y + CHAR_HALF > box.left_top.y and p.y - CHAR_HALF < box.right_bottom.y
 end
 
--- The boxes of the buildings the character overlaps at p (the step's start).
-local function boxes_at(c, p)
+-- Does the entity collide with a character (walk.lua's test: a shared
+-- collision layer; an unreadable mask counts as colliding)?
+local function collides(e)
+  local layers
+  pcall(function() layers = e.prototype.collision_mask.layers end)
+  if type(layers) ~= "table" then return true end
+  local mine
+  pcall(function() mine = prototypes.entity["character"].collision_mask.layers end)
+  if type(mine) ~= "table" then return true end
+  for layer in pairs(layers) do
+    if mine[layer] then return true end
+  end
+  return false
+end
+
+-- The buildings the character is stuck in at p (the step's start): ones
+-- that collide with it and overlap its box, as {entity, box}.
+local function stuck_in(c, p)
   local out = {}
   local ok, list = pcall(function()
     return c.surface.find_entities_filtered({ area = { { p.x - CHAR_HALF, p.y - CHAR_HALF },
@@ -201,8 +247,9 @@ local function boxes_at(c, p)
   for _, e in ipairs(list) do
     local okt, t = pcall(function() return e.type end)
     local okb, b = pcall(function() return e.bounding_box end)
-    if okt and okb and e ~= c and not NOT_SOLID[t] and type(b) == "table" and b.left_top and in_box(b, p) then
-      out[#out + 1] = b
+    if okt and okb and e ~= c and t ~= "character" and t ~= "fire" and type(b) == "table" and b.left_top
+      and in_box(b, p) and collides(e) then
+      out[#out + 1] = { entity = e, box = b }
     end
   end
   return out
@@ -213,7 +260,7 @@ end
 -- flush against is beside it, not under it). An unreadable scan counts as
 -- occupied (fail safe).
 local FOOT_HALF = CHAR_HALF - 0.05
-local function own_footprint(c, p)
+local function own_footprint(c, p, ignore)
   local ok, list = pcall(function()
     return c.surface.find_entities_filtered({ area = { { p.x - FOOT_HALF, p.y - FOOT_HALF },
       { p.x + FOOT_HALF, p.y + FOOT_HALF } }, force = c.force })
@@ -222,7 +269,11 @@ local function own_footprint(c, p)
   for _, e in ipairs(list) do
     local okt, t = pcall(function() return e.type end)
     if not okt then return true end
-    if e ~= c and not NOT_FOOTPRINT[t] then return true end
+    local skip = false
+    for _, st in ipairs(ignore or {}) do
+      if st.entity == e then skip = true break end
+    end
+    if e ~= c and not NOT_FOOTPRINT[t] and not skip then return true end
   end
   return false
 end
@@ -234,10 +285,10 @@ local function standable(c, p)
   return ok and fits == true
 end
 
--- Leaving a centre: the way's distance to it never drops below the start's
--- minus the tolerance.
-local function moves_away(from, p, centre)
-  return dist(p, centre) >= dist(from, centre) - ENEMY_SLACK
+-- Leaving a fire or hit the character is in: the way's distance to its
+-- centre never drops below the fixed reference (see look) minus the tolerance.
+local function moves_away(p, own)
+  return dist(p, own) >= own.ref - ENEMY_SLACK
 end
 
 -- The straight segment from `from` along unit vector (dx, dy) for `len`
@@ -249,20 +300,24 @@ local function refusal(c, s, v, from, dx, dy, len)
   for i = 1, n do
     local t = math.min(i * SAMPLE, len)
     local p = { x = from.x + dx * t, y = from.y + dy * t }
-    -- enemies, strictly against the origin
+    -- enemies, strictly against the origin: never closer to the nearest one,
+    -- nor to any whose range reaches the origin; never into a range that doesn't
     if foe and dist(p, foe) < foe_d - ENEMY_SLACK then return "enemy" end
     for _, e in ipairs(v.enemies) do
-      local r = e.range + RANGE_MARGIN
-      if dist(s.origin, e) > r and dist(p, e) <= r then return "enemy" end
+      local r, d_o = e.range + RANGE_MARGIN, dist(s.origin, e)
+      if d_o > r then
+        if dist(p, e) <= r then return "enemy" end
+      elseif dist(p, e) < d_o - ENEMY_SLACK then
+        return "enemy"
+      end
     end
     -- fire: the ones the character is in only moving away, the others kept off
     for _, f in ipairs(v.own_fires) do
-      local fp = fire_pos(f)
-      if not fp or not moves_away(from, p, fp) then return "fire" end -- no position: no telling which way is away
+      if f.unknown or not moves_away(p, f) then return "fire" end
     end
     if hazards.fire_at(v.other_fires, p, CLEAR_MARGIN) then return "fire" end
     for _, h in ipairs(v.own_hits) do
-      if not moves_away(from, p, h) then return "fire" end
+      if not moves_away(p, h) then return "fire" end
     end
     for _, h in ipairs(v.other_hits) do
       if dist(h, p) <= hazards.CLEAR_RADIUS then return "fire" end
@@ -272,11 +327,14 @@ local function refusal(c, s, v, from, dx, dy, len)
     local okk, known = pcall(vision.is_known, c.surface, c.force, p)
     if not (okk and known) then return "unknown" end
     local by_body = math.abs(p.x - from.x) < 2 * CHAR_HALF + 0.05 and math.abs(p.y - from.y) < 2 * CHAR_HALF + 0.05
+    -- inside a building the character is stuck in: only the fit check is
+    -- skipped there, and only that building is no footprint
     local inside = false
-    for _, b in ipairs(s.start_boxes) do
-      if in_box(b, p) then inside = true break end
+    for _, st in ipairs(s.stuck) do
+      if in_box(st.box, p) then inside = true break end
     end
-    if not by_body and not inside and (not standable(c, p) or own_footprint(c, p)) then return "blocked" end
+    if not by_body and not inside and not standable(c, p) then return "blocked" end
+    if not by_body and own_footprint(c, p, s.stuck) then return "blocked" end
   end
   return nil
 end
@@ -438,6 +496,8 @@ end
 -- skip the runner this tick) or {status = "failed", detail = ...}.
 function M.guard(task, c)
   if M.EXEMPT[task.type] then return nil end
+  -- follow_player walks by itself while it catches up; standing by the player it is guarded
+  if task.type == "follow_player" and type(task._follow) == "table" and task._follow.walk then return nil end
   -- no body at all (dead): nothing stands in fire; a job that needs a body
   -- says so itself, one that doesn't (say) goes on
   if c == nil then return nil end
@@ -465,9 +525,21 @@ function M.guard(task, c)
   if not s then
     task._hazard = nil
     if not fire then return nil end
+    -- walking back into fire again and again: the job ends with the reason (A.3)
+    local recent = {}
+    for _, t in ipairs(task._hazard_steps or {}) do
+      if game.tick - t < M.STEPS_WINDOW_TICKS then recent[#recent + 1] = t end
+    end
+    task._hazard_steps = recent
+    if #recent >= M.MAX_STEPS then
+      stand(c)
+      return failed(string.format("standing in %s at (%.1f, %.1f); kept walking back into fire (%d step-outs in %d s)",
+        hazards.label(fire.name), c.position.x, c.position.y, #recent, math.ceil((game.tick - recent[1]) / 60)))
+    end
+    recent[#recent + 1] = game.tick
     local origin = { x = c.position.x, y = c.position.y }
     s = { label = hazards.label(fire.name), origin = origin, started = game.tick,
-      deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, start_boxes = boxes_at(c, origin) }
+      deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
     task._hazard = s
   end
   return step(task, c, s, fire)

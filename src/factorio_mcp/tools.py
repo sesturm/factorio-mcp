@@ -1296,8 +1296,9 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Events since your last read (or since since_id): your jobs finishing or failing, your character attacked "
           "or killed, research finished, supply warnings of duties. Mod 0.5.0+: an attack names the damage type and "
-          "cause (\"taking acid damage from the ground (spitter acid)\", an unseen or unknown cause says so), one "
-          "event per cause every 5 s; a job that stepped out of ground fire reports \"moved out of ...\".")
+          "cause (\"taking acid damage from the ground (spitter acid)\", an unseen or unknown cause says so), at "
+          "most one event per 5 s naming every cause; a job that stepped out of ground fire reports \"moved out of "
+          "...\".")
     async def get_events(since_id: Annotated[int | None, Field(ge=0)] = None) -> str:
         b = await game.bridge()
         r = await b.read_events(since_id)

@@ -59,10 +59,10 @@ Model of the world:
   exploration radius of your character.
 - get_events / wait_for_events report your jobs finishing or failing, attacks on your character, research finished.
 - Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
-  drive_to or follow_player) whose character stands in one first walks straight to a safe spot nearby, never
-  toward a visible enemy or into an enemy's range, then goes on; it fails with the reason when there is none or
-  the step takes over 5 s. A character in a vehicle doesn't step out, nor does a fight at low health (it
-  retreats) (mod 0.5.0+).
+  drive_to, or follow_player while it walks) whose character stands in one first walks straight to a safe spot
+  nearby, never toward a visible enemy or into an enemy's range, then goes on; it fails with the reason when there
+  is none, the step takes over 5 s, or it keeps ending up in fire (a sixth step-out within 60 s). A character in a
+  vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+).
 """
 
 # FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a

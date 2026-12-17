@@ -17,6 +17,8 @@ _G.game = { tick = 1000, forces = { player = pf, enemy = ef, neutral = nf } }
 _G.defines = { shooting = { not_shooting = 0 }, direction = { north = 0, northeast = 2, east = 4, southeast = 6,
   south = 8, southwest = 10, west = 12, northwest = 14 } }
 _G.storage = {}
+-- what a character collides with (walk.lua's collision test reads this)
+_G.prototypes = { entity = { character = { collision_mask = { layers = { player = true, object = true } } } } }
 
 -- ---------------------------------------------------------------- world
 -- Entities with a position, force, type and (optionally) a bounding box.
@@ -201,6 +203,7 @@ local function solids_at(p)
   return out
 end
 local moves = {} -- every position the body took, for "never ..." checks
+local bumps = 0  -- ticks the body was told to walk into water or a building
 local function engine_tick()
   local ws = c.walking_state
   if ws and ws.walking and ws.direction ~= nil and not engine_blocked then
@@ -213,6 +216,8 @@ local function engine_tick()
     if ok then
       c.position = np
       moves[#moves + 1] = np
+    else
+      bumps = bumps + 1
     end
   end
   c.walking_state = { walking = false }
@@ -367,19 +372,56 @@ do
   check(#event_texts("attacked") == 2, "event: the next window reports again")
 end
 
-do -- an earlier melee event doesn't swallow acid
+do -- an earlier melee event doesn't swallow acid: one event per 5 s, naming every cause
   reset(0.5, 0.5)
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
   damage("physical", { cause = biter })
   local puddle = acid(0.5, 0.5)
   damage("acid", { source = puddle, cause = nil })
   local t = event_texts("attacked")
-  check(#t == 2, "event: acid after melee within 5 s is still reported (per-cause throttle)")
-  check(has(t[1], "Tim is being attacked") and has(t[1], "physical damage from small-biter"),
-    "event: melee names the attacker ('" .. tostring(t[1]) .. "')")
-  check(has(t[2], "acid damage from the ground"), "event: second event is the acid")
+  check(#t == 1, "event: acid after melee within 5 s joins the same event (" .. #t .. ")")
+  check(has(t[1], "Tim is being attacked") and has(t[1], "physical damage from small-biter")
+    and has(t[1], "acid damage from the ground (spitter acid)"), "event: both causes named ('" .. tostring(t[1]) .. "')")
   damage("physical", { cause = biter })
-  check(#event_texts("attacked") == 2, "event: melee again within 5 s stays throttled")
+  check(#event_texts("attacked") == 1, "event: melee again within 5 s adds nothing")
+end
+
+do -- five causes within 5 s: one event naming all five
+  reset(0.5, 0.5)
+  local puddle = acid(0.5, 0.5)
+  damage("acid", { source = puddle })
+  for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "big-biter" }) do
+    local e = ent({ name = n, type = "unit", force = ef, position = { x = 2.5 + i, y = 0.5 } })
+    game.tick = game.tick + 50
+    damage(i % 2 == 0 and "acid" or "physical", { cause = e })
+  end
+  local t = event_texts("attacked")
+  check(#t == 1, "event: five causes in 5 s make one event (" .. #t .. ")")
+  local all = #t == 1
+  for _, n in ipairs({ "the ground (spitter acid)", "small-biter", "medium-biter", "small-spitter", "big-biter" }) do
+    if not has(t[1], n) then all = false end
+  end
+  check(all, "event: it names all five ('" .. tostring(t[1]) .. "')")
+end
+
+do -- a cause after the event was read: in the next event, 5 s after the last (never lost, never more often)
+  reset(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  damage("physical", { cause = biter })
+  storage.cursors = { Tim = { events = storage.events.next_id - 1 } } -- Tim has read it
+  local puddle = acid(0.5, 0.5)
+  game.tick = game.tick + 10
+  damage("acid", { source = puddle })
+  check(#event_texts("attacked") == 1, "event: no second event within the window")
+  game.tick = game.tick + 200
+  events.flush_combat()
+  check(#event_texts("attacked") == 1, "event: still none before the window ends")
+  game.tick = game.tick + 100
+  events.flush_combat()
+  local t = event_texts("attacked")
+  check(#t == 2 and has(t[2], "acid damage from the ground") and not has(t[2], "small-biter"),
+    "event: the new cause comes with the next window ('" .. tostring(t[2]) .. "')")
+  storage.cursors = nil
 end
 
 do -- acid without a readable source, while standing in a puddle: the ground
@@ -881,6 +923,119 @@ do -- a job cancelled mid-step: the character stops, the step is dropped
   tasks.cancel({ task_id = id }) -- ... and the cancel comes in the same tick
   check(task._hazard == nil and not (c.walking_state and c.walking_state.walking),
     "cancel: stopped and dropped")
+end
+
+do -- (1) every enemy whose range covers the origin: never closer to it, not only to the nearest
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "small-biter", type = "unit", force = ef, position = { x = 0.5, y = -4.5 },
+    prototype = { attack_parameters = { range = 1 } } })                      -- the nearest
+  local worm = ent({ name = "medium-worm-turret", type = "turret", force = ef, position = { x = 20.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 25 } } })                     -- in range at the origin
+  water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end -- only toward the worm
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local st, detail = run_until_done(id)
+  check(closest_to(worm.position, m0) >= 20 - 0.25 - 1e-6, "every enemy: not toward the worm in range ("
+    .. (20 - closest_to(worm.position, m0)) .. " closer)")
+  check(st == "failed" and has(detail, "enemy "), "every enemy: no other way: fails (" .. tostring(detail) .. ")")
+end
+
+do -- (4) a worm in fog on charted ground still counts
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local worm = ent({ name = "medium-worm-turret", type = "turret", force = ef, position = { x = 20.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 18 } } })
+  fogged = function(p) return p.x > 10 end -- charted, not in view
+  water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run_until_done(id)
+  check(closest_to(worm.position, m0) > 19, "fogged worm: never into its range (" .. closest_to(worm.position, m0)
+    .. ")")
+end
+
+do -- (2) follow_player standing by the player is guarded; the follow goes on after the step
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "follow_player", need = 40 })
+  run(30)
+  check(#event_texts("stepped_out") == 1, "follow: an agent standing by the player steps out of acid")
+  run(60)
+  check(status_of(id) == "done" and (ticked[id] or 0) >= 40, "follow: the follow job goes on")
+  -- while its own walk is under way, it is left alone
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  id = enqueue({ type = "follow_player", need = 3 })
+  run(1)
+  local t = active()
+  if t then t._follow = { walk = {} } end
+  run(3)
+  check(#event_texts("stepped_out") == 0 and status_of(id) == "done", "follow: its own walk isn't interrupted")
+end
+
+do -- (3) a job that keeps ending up in fire again: bounded
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "wait_until", need = 100000 })
+  local seen = 0
+  for _ = 1, 3000 do
+    run(1)
+    local n = #event_texts("stepped_out")
+    if n > seen then
+      seen = n
+      c.position = { x = 0.5, y = 0.5 } -- back into the same puddle
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "kept walking back into fire (5 step-outs in"),
+    "again and again: fails after 5 step-outs (" .. tostring(detail) .. ")")
+  check(seen == 5, "again and again: exactly 5 step-outs (" .. seen .. ")")
+end
+
+do -- (5) standing on a rail (no collision with a character): a belt inside its box is not crossed
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "curved-rail-a", type = "curved-rail-a", force = pf, position = { x = 1.5, y = 0.5 },
+    bounding_box = { left_top = { x = -1.5, y = -1.5 }, right_bottom = { x = 4.5, y = 2.5 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  local belt = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 2.5, y = 0.5 },
+    half = 0.5 })
+  water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end
+  local m0, b0 = #moves + 1, bumps
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run_until_done(id)
+  check(bumps == b0, "rail: the fit check isn't skipped on a rail (no walk into water: " .. (bumps - b0) .. ")")
+  local crossed = false
+  for i = m0, #moves do
+    if math.abs(moves[i].x - belt.position.x) < 0.7 then crossed = true end
+  end
+  check(not crossed, "rail: the belt inside the rail's box is not crossed")
+end
+
+do -- (6) new picks don't add up the tolerance toward the fire the character started in
+  -- east dips 0.24 toward the centre, then (east closed) only south-west is
+  -- open, dipping another 0.19 from there: 0.43 from the origin in all
+  reset(0.5, 0.5)
+  local puddle = acid(1.165, 1.3) -- 1.04 from the character: in it
+  local foot
+  water = function(p)
+    if not foot then return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end
+    return not (math.abs((p.x - foot.x) + (p.y - foot.y)) < 1e-6 and p.y >= foot.y - 1e-6)
+  end
+  local d0 = dist({ x = 0.5, y = 0.5 }, puddle.position)
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  for _ = 1, 400 do
+    run(1)
+    if not foot and c.position.x >= 1.09 then foot = { x = c.position.x, y = c.position.y } end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  check(foot ~= nil, "own fire: the first way was cut off on the way")
+  check(closest_to(puddle.position, m0) >= d0 - 0.25 - 0.01, "own fire: never more than 0.25 closer to its centre ("
+    .. (d0 - closest_to(puddle.position, m0)) .. ")")
 end
 
 do -- no body at all (dead): no guard; a job that needs none (say) still runs
