@@ -847,6 +847,47 @@ do -- legacy state from the previous mod: a `true` marker keeps its waiting warn
     "legacy marker: the owed warning still goes out (" .. events_text() .. ")")
 end
 
+-- --------------------------------------------- third review round on #87 (PR #93)
+-- an enemy queued while the window is closed, then gone from the area before
+-- any scan: the window opening (busy servicing, no scan) or the stop emits nothing
+local function queue_then_leave()
+  _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+  _G.enemies_visible = true
+  unreachable_enemies = { { x = 19, y = 0 }, { x = 0, y = 20 } }
+  character({ packs(5) })
+  with_ammo(10)
+  biter(19, 0) -- fails first, its event closes the window
+  local b = biter(0, 20) -- fails next, waits for the window
+  local task = guard(300)
+  check(walks_to(0, 20) == 1 and not has(events_text(), "small-biter at (0.0, 20.0)"),
+    "left-area test: the second enemy waits for the window")
+  b.position = { x = 0, y = 200 } -- out of the defended area
+  return task, b
+end
+
+do -- the window opens while the duty is engaged: the gone enemy is not emitted
+  local task = queue_then_leave()
+  -- an enemy within gun range keeps the duty engaged (no scan, no prune)
+  -- when the window opens
+  local near = biter(5, 0)
+  task._def.enemy = near
+  guard(1800, task)
+  check(task._def.enemy == near, "left-area test: still engaged when the window opened")
+  check(not has(events_text(), "(0.0, 20.0)") and not has(events_text(), "(0.0, 200.0)"),
+    "left the area, window opens without a scan: nothing emitted (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
+do -- the duty stops: the gone enemy is not emitted
+  local task = queue_then_leave()
+  defend.stop(task)
+  check(not has(events_text(), "(0.0, 20.0)") and not has(events_text(), "(0.0, 200.0)"),
+    "left the area, duty stopped: nothing emitted (" .. events_text() .. ")")
+  _G.enemies_visible = false
+  unreachable_enemies = {}
+end
+
 if failures > 0 then
   print(failures .. " failure(s)")
   os.exit(1)
