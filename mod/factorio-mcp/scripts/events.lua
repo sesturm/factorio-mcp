@@ -236,10 +236,16 @@ local function note_attack(name, cause, health, now)
     push_attack(name, causes, health, now)
     return
   end
+  local e = unread_event(name, w)
+  if e and e.hit_tick then
+    -- an unread late notice tells of an earlier hit: it stays as it is, and
+    -- this hit gets its own current notice
+    push_attack(name, { cause }, health, now)
+    return
+  end
   if w.keys[cause.key] then return end
   w.keys[cause.key] = true
   w.health = health
-  local e = unread_event(name, w)
   if e then
     w.causes[#w.causes + 1] = cause
     e.text = attack_text(name, w.causes, health)

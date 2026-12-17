@@ -1219,6 +1219,32 @@ do -- (CR) retiring a companion drops its pending attack causes
   check(#event_texts("attacked") == 0, "retire: no late attack notice for the next character of that name")
 end
 
+do -- (CR2) an unread late notice is not rewritten: a new hit gets its own current notice
+  reset(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  damage("physical", { cause = biter })
+  storage.cursors = storage.cursors or {}
+  storage.cursors.Tim = { events = storage.events.next_id - 1 } -- read
+  game.tick = game.tick + 10
+  local puddle = acid(0.5, 0.5)
+  damage("acid", { source = puddle })
+  game.tick = game.tick + 300
+  events.flush_attacks()
+  local late
+  for _, e in ipairs(storage.events.list) do if e.kind == "attacked" and e.hit_tick then late = e end end
+  local late_text, late_hit = late and late.text, late and late.hit_tick
+  game.tick = game.tick + 10
+  local now = game.tick
+  damage("physical", { cause = biter })
+  check(late and late.text == late_text and late.hit_tick == late_hit, "late notice: left as it was ('"
+    .. tostring(late and late.text) .. "')")
+  local newest = storage.events.list[#storage.events.list]
+  check(newest ~= late and newest.kind == "attacked" and newest.tick == now and newest.hit_tick == nil
+    and has(newest.text, "physical damage from small-biter"), "late notice: the new hit is a current notice ('"
+    .. tostring(newest.text) .. "')")
+  storage.cursors.Tim = nil
+end
+
 do -- (CR) a late notice keeps the hit's tick and says its health is from then
   reset(0.5, 0.5)
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
@@ -1242,6 +1268,64 @@ do -- (CR) a late notice keeps the hit's tick and says its health is from then
   local rec = events.recent(3600)
   check(rec[#rec] and rec[#rec].tick == hit_tick, "late notice: battle_report shows the hit's tick")
   storage.cursors.Tim = nil
+end
+
+do -- (CR2) a biter runs up mid-step: the character can still walk away from it
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 8.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 1 } } })
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local ran, d_run, m0 = false, nil, nil
+  for _ = 1, 400 do
+    run(1)
+    if not ran and #moves > 0 and dist(c.position, { x = 0.5, y = 0.5 }) >= 0.3 then
+      -- right in front of it now, 1 tile ahead on its way: closer than at the origin by more than 0.25
+      local o = { x = 0.5, y = 0.5 }
+      local dd = dist(c.position, o)
+      biter.position = { x = c.position.x + (c.position.x - o.x) / dd, y = c.position.y + (c.position.y - o.y) / dd }
+      ran, d_run, m0 = true, 1.0, #moves + 1
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  local st, detail = status_of(id)
+  check(ran, "biter runs up: it came mid-step")
+  check(dist({ x = 0.5, y = 0.5 }, biter.position) - d_run > 0.25, "biter runs up: closer than at the origin")
+  check(st == "done" and out_of_acid(c.position), "biter runs up: it still walks out (" .. tostring(detail) .. ")")
+  check(closest_to(biter.position, m0) >= d_run - 1e-6, "biter runs up: never closer to it than when it came ("
+    .. string.format("%.3f", closest_to(biter.position, m0)) .. ")")
+end
+
+do -- (CR2) carried onto the next belt tile mid-step: it still steps out; a belt farther on still blocks
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  for _, x in ipairs({ 0.5, 1.5, 2.5 }) do
+    ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = x, y = 0.5 }, half = 0.5 })
+  end
+  local far = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = -1.5 },
+    half = 0.5 })
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local carried, m0 = false, nil
+  for _ = 1, 400 do
+    run(1)
+    if not carried and active() and active()._hazard and active()._hazard.dir then
+      c.position = { x = 1.5, y = 0.5 } -- the belt carried it one tile on
+      carried, m0 = true, #moves + 1
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  local st, detail = status_of(id)
+  check(carried, "carried: it was carried mid-step")
+  check(st == "done" and out_of_acid(c.position), "carried: it still steps out (" .. tostring(detail) .. ")")
+  local on_far = false
+  for i = m0 or 1, #moves do
+    local p = moves[i]
+    if math.abs(p.x - far.position.x) < 0.65 and math.abs(p.y - far.position.y) < 0.65 then on_far = true end
+    if math.abs(p.x - 2.5) < 0.65 and math.abs(p.y - 0.5) < 0.65 then on_far = true end
+  end
+  check(not on_far, "carried: belts it doesn't stand on still block")
 end
 
 do -- (6) new picks don't add up the tolerance toward the fire the character started in
