@@ -65,3 +65,9 @@ def test_felt_fire_without_a_puddle_centre_nearby():
                         "felt": True}}))
     assert "HAZARD: taking spitter acid damage where you stand (0.5, 0.5)." in text
     assert "0 ground fires" not in text
+
+
+def test_instructions_say_drivers_dont_step_out():
+    from factorio_mcp.server import INSTRUCTIONS
+    flat = " ".join(INSTRUCTIONS.split())
+    assert "A character in a vehicle doesn't step out" in flat

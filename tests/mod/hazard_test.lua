@@ -27,6 +27,8 @@ local fogged = function() return false end
 local unknown = function() return false end
 local water = function() return false end
 local scan_breaks = false
+local enemy_scan_breaks = false
+local perceive_breaks = false
 
 local function in_types(t, want)
   if not want then return true end
@@ -52,6 +54,7 @@ end
 local surface = { index = 1, name = "nauvis" }
 surface.find_entities_filtered = function(f)
   if scan_breaks then error("scan broke") end
+  if enemy_scan_breaks and (f.force == "enemy" or f.force == ef) then error("enemy scan broke") end
   local out = {}
   for _, e in ipairs(world) do
     local ok = e.valid
@@ -118,6 +121,9 @@ local function reset(x, y)
   unknown = function() return false end
   water = function() return false end
   scan_breaks = false
+  enemy_scan_breaks = false
+  perceive_breaks = false
+  walk_via = nil
   storage.events = { list = {}, next_id = 1 }
   storage.hazard_hits = nil
   c = { valid = true, name = "character", type = "character", force = pf, surface = surface,
@@ -153,6 +159,7 @@ package.loaded["scripts.vision"] = {
     return out
   end,
   filter_perceivable = function(list, _, force)
+    if perceive_breaks then error("perception broke") end
     local out = {}
     for _, e in ipairs(list) do
       if e.valid and not unknown(e.position) then
@@ -167,6 +174,8 @@ package.loaded["scripts.vision"] = {
 -- The walker: walks straight at running speed (0.15 tiles a tick) unless
 -- `walk_blocked`; also the walk_to runner.
 local walk_blocked = false
+walk_via = nil
+local function dist2(a, b) return (a.x - b.x) ^ 2 + (a.y - b.y) ^ 2 end
 local walk_targets = {}
 local walk_stub = {
   begin = function(state, _, target, arrive)
@@ -174,12 +183,29 @@ local walk_stub = {
     state.target = { x = target.x, y = target.y }
     state.arrive = arrive
     walk_targets[#walk_targets + 1] = state.target
+    -- a route like the pathfinder's: `walk_via` waypoints (used once), then the target
+    if walk_via then
+      state.path = {}
+      for _, w in ipairs(walk_via) do state.path[#state.path + 1] = { x = w.x, y = w.y } end
+      state.path[#state.path + 1] = { x = target.x, y = target.y }
+      state.waypoint, state.phase = 1, "following"
+      walk_via = nil
+    else
+      state.phase = "straight"
+    end
   end,
   step = function(state, ch)
-    local dx, dy = state.target.x - ch.position.x, state.target.y - ch.position.y
+    local goal = state.target
+    if state.phase == "following" then
+      while state.path[state.waypoint] and dist2(ch.position, state.path[state.waypoint]) <= 0.04 do
+        state.waypoint = state.waypoint + 1
+      end
+      if state.path[state.waypoint] then goal = state.path[state.waypoint] else state.phase = "straight" end
+    end
+    local dx, dy = goal.x - ch.position.x, goal.y - ch.position.y
     local d = math.sqrt(dx * dx + dy * dy)
-    if d <= state.arrive then return "arrived" end
-    if walk_blocked then return nil end
+    if dist2(ch.position, state.target) <= state.arrive * state.arrive then return "arrived" end
+    if walk_blocked or d == 0 then return nil end
     local s = math.min(0.15, d)
     ch.position = { x = ch.position.x + dx / d * s, y = ch.position.y + dy / d * s }
     return nil
@@ -322,7 +348,6 @@ end
 
 do
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   local puddle = acid(0.5, 0.5)
   damage("acid", { source = puddle })
   local t = event_texts("attacked")
@@ -338,7 +363,6 @@ end
 
 do -- an earlier melee event doesn't swallow acid
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
   damage("physical", { cause = biter })
   local puddle = acid(0.5, 0.5)
@@ -354,7 +378,6 @@ end
 
 do -- acid without a readable source, while standing in a puddle: the ground
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   acid(0.5, 0.5)
   damage("acid")
   local t = event_texts("attacked")
@@ -363,7 +386,6 @@ end
 
 do -- nothing readable: unknown cause, never 'no danger'
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   events.on_entity_damaged({ entity = c })
   local t = event_texts("attacked")
   check(#t == 1 and has(t[1], "unknown cause") and has(t[1], "Tim is being attacked"),
@@ -372,7 +394,6 @@ end
 
 do -- an attacker in fog is not named
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   local worm = ent({ name = "behemoth-worm-turret", type = "turret", force = ef, position = { x = 40.5, y = 0.5 } })
   fogged = function(p) return p.x > 30 end
   damage("acid", { cause = worm })
@@ -381,11 +402,51 @@ do -- an attacker in fog is not named
     "event: an attacker in fog is not named ('" .. tostring(t[1]) .. "')")
 end
 
-do -- an old storage layout (one tick per character) is taken over
+do -- the per-cause throttle lives under its own key: 0.4.x reads last_attack_tick_by as numbers
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = { Tim = game.tick }
+  storage.events.last_attack_tick_by = { Tim = game.tick - 1000 }
   damage("physical")
-  check(#event_texts("attacked") == 1, "event: old throttle layout doesn't break the handler")
+  check(#event_texts("attacked") == 1, "event: an old throttle entry doesn't break the handler")
+  check(type(storage.events.last_attack_tick_by.Tim) == "number",
+    "event: the old key keeps numbers (a downgrade to 0.4.x doesn't crash)")
+  reset(0.5, 0.5)
+  damage("physical")
+  local old = storage.events.last_attack_tick_by
+  local ok_old = old == nil
+  if old then
+    ok_old = true
+    for _, v in pairs(old) do if type(v) ~= "number" then ok_old = false end end
+  end
+  check(ok_old, "event: no table is ever written under the old key")
+end
+
+do -- source nil, cause a fire: still the ground (ipairs stopped at the nil)
+  reset(0.5, 0.5)
+  local puddle = acid(3.5, 0.5)
+  events.on_entity_damaged({ entity = c, damage_type = { name = "acid" }, source = nil, cause = puddle })
+  local t = event_texts("attacked")
+  check(#t == 1 and has(t[1], "from the ground (spitter acid)"), "event: cause = fire with no source is the ground ('"
+    .. tostring(t[1]) .. "')")
+end
+
+do -- cause nil, source a readable unit: the unit is named
+  reset(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 10.5, y = 0.5 } })
+  events.on_entity_damaged({ entity = c, damage_type = { name = "acid" }, cause = nil, source = spitter })
+  local t = event_texts("attacked")
+  check(#t == 1 and has(t[1], "acid damage from small-spitter"), "event: source names the attacker when cause is nil ('"
+    .. tostring(t[1]) .. "')")
+end
+
+do -- the visibility check itself fails: unknown cause, not "out of sight"
+  reset(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 10.5, y = 0.5 } })
+  perceive_breaks = true
+  damage("acid", { cause = spitter })
+  perceive_breaks = false
+  local t = event_texts("attacked")
+  check(#t == 1 and has(t[1], "an unknown cause") and not has(t[1], "out of sight"),
+    "event: a failed visibility check reports an unknown cause ('" .. tostring(t[1]) .. "')")
 end
 
 -- ================================================================ 2b. felt fire
@@ -393,7 +454,6 @@ end
 -- burns 2+ tiles from its centre. A hit by a fire counts where it landed.
 do
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   storage.hazard_hits = nil
   local puddle = acid(2.6, 0.5) -- 2.1 tiles away: not "in" it by position
   check(hazards.standing_in(c) == nil, "felt: a puddle 2.1 tiles away alone doesn't count")
@@ -417,7 +477,6 @@ end
 
 do -- a visible attacker is named even while the character stands in acid
   reset(0.5, 0.5)
-  storage.events.last_attack_tick_by = nil
   acid(0.5, 0.5)
   local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 10.5, y = 0.5 } })
   damage("acid", { cause = spitter })
@@ -609,6 +668,79 @@ do -- out of the fire but the tile went bad on the way: a new tile, not "done" w
   check(#walk_targets >= 2 and status_of(id) == "done", "re-plan: a new tile once the old one caught acid")
   check(last and dist(c.position, last) <= 0.3, "re-plan: the step ends on the new tile, not mid-way")
   check(dist(c.position, { x = 0.5, y = 0.5 }) <= 8, "re-plan: stays within 8 tiles of where the step began")
+end
+
+do -- the enemy moves: the tile is re-chosen against the same reference (where the step began)
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 } })
+  walk_targets = {}
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(1)
+  local first = walk_targets[1]
+  check(first ~= nil, "moving enemy: a first tile")
+  -- the spitter circles round to just beyond that tile
+  if first then
+    local dx, dy = first.x - 0.5, first.y - 0.5
+    local d = math.sqrt(dx * dx + dy * dy)
+    spitter.position = { x = first.x + dx / d * 6, y = first.y + dy / d * 6 }
+  end
+  run(120)
+  local origin = { x = 0.5, y = 0.5 }
+  check(#walk_targets >= 2, "moving enemy: a new tile once the old one lies toward it")
+  check(status_of(id) == "done" and dist(c.position, spitter.position) >= dist(origin, spitter.position) - 0.31,
+    "moving enemy: the character ends no closer to the enemy than where it began")
+end
+
+do -- leaving the fire with the enemy scan unreadable: hold, then fail with the reason
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local n = 0
+  repeat run(1) n = n + 1 until dist(c.position, { x = 0.5, y = 0.5 }) > 1.3 or n > 60
+  enemy_scan_breaks = true
+  run(6)
+  enemy_scan_breaks = false
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "enemies around couldn't be read"),
+    "unreadable enemies: the job fails with the reason ('" .. tostring(detail) .. "')")
+  check(ticked[id] == nil, "unreadable enemies: the job never resumed on unknown data")
+end
+
+do -- the route's next waypoint runs past another puddle: rejected, another way out
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local other = acid(4.5, 4.5)
+  walk_targets = {}
+  walk_via = { { x = 4.5, y = 3.0 } } -- 1.5 tiles from the other puddle
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local closest = math.huge
+  for _ = 1, 150 do
+    run(1)
+    closest = math.min(closest, dist(c.position, other.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  check(#walk_targets >= 2, "route: a way past another puddle is dropped")
+  check(closest > 2, "route: the character never came within 2 tiles of the other puddle (" .. closest .. ")")
+  check(status_of(id) == "done", "route: the job finished after stepping out another way")
+end
+
+do -- the route's next waypoint heads toward the enemy: rejected
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 } })
+  walk_targets = {}
+  walk_via = { { x = 3.5, y = 0.5 } } -- 3 tiles toward the spitter
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local nearest_d = math.huge
+  for _ = 1, 150 do
+    run(1)
+    nearest_d = math.min(nearest_d, dist(c.position, spitter.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  check(#walk_targets >= 2, "route: a way toward the enemy is dropped")
+  check(nearest_d >= 12 - 0.4, "route: the character never got notably closer to the enemy (" .. nearest_d .. ")")
+  check(status_of(id) == "done", "route: the job finished after stepping out another way")
 end
 
 do -- an unreadable ground scan holds the runner and then fails with the reason

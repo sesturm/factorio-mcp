@@ -127,26 +127,30 @@ local function describe_damage(entity, event)
   pcall(function() kind = event.damage_type and event.damage_type.name end)
   if type(kind) ~= "string" then kind = nil end
   local source, cause = event.source, event.cause
-  for _, e in ipairs({ source, cause }) do
-    if readable(e) then
-      local label = fire_label(e)
-      if label then
-        -- where it burns (the step-out guard reads it; recorded before the throttle)
-        pcall(hazards.record_hit, entity, e.name)
-        return kind, "the ground (" .. label .. ")", "ground:" .. label, true
-      end
+  -- both looked at in turn (a list literal would stop at a nil source)
+  local function ground(e)
+    if not readable(e) then return nil end
+    local label = fire_label(e)
+    if label then
+      -- where it burns (the step-out guard reads it; recorded before the throttle)
+      pcall(hazards.record_hit, entity, e.name)
+      return label
     end
+    return nil
   end
-  for _, e in ipairs({ cause, source }) do
-    if readable(e) then
-      local ok, seen = pcall(vision.filter_perceivable, { e }, entity.surface, entity.force)
-      if ok and type(seen) == "table" and seen[1] ~= nil then
-        local name = tostring(e.name)
-        return kind, name, "by:" .. name, false
-      end
-      return kind, "something out of sight", "unseen", false
-    end
+  local label = ground(source) or ground(cause)
+  if label then return kind, "the ground (" .. label .. ")", "ground:" .. label, true end
+  local function attacker(e)
+    if not readable(e) then return nil end
+    local ok, seen = pcall(vision.filter_perceivable, { e }, entity.surface, entity.force)
+    if not ok or type(seen) ~= "table" then return "unknown" end -- the check itself failed
+    if seen[1] ~= nil then return tostring(e.name) end
+    return "unseen"
   end
+  local who = attacker(cause) or attacker(source)
+  if who == "unseen" then return kind, "something out of sight", "unseen", false end
+  if who == "unknown" then return kind, nil, "unknown", false end
+  if who then return kind, who, "by:" .. who, false end
   -- nothing named at all: acid or fire damage while standing in a fire is
   -- that fire
   if kind == "acid" or kind == "fire" then
@@ -168,12 +172,14 @@ function M.on_entity_damaged(event)
     local ev = buffer()
     local kind, from, key, ground = describe_damage(entity, event)
     -- one throttle per character AND cause: a melee hit must not hide the
-    -- acid the character stands in (an older save kept one tick per character)
-    ev.last_attack_tick_by = ev.last_attack_tick_by or {}
-    local by = ev.last_attack_tick_by[name]
+    -- acid the character stands in. Its own key: 0.4.x keeps one tick per
+    -- character in last_attack_tick_by and would crash on a table after a
+    -- downgrade, so that key is left alone.
+    ev.attack_tick_by_cause = ev.attack_tick_by_cause or {}
+    local by = ev.attack_tick_by_cause[name]
     if type(by) ~= "table" then
       by = {}
-      ev.last_attack_tick_by[name] = by
+      ev.attack_tick_by_cause[name] = by
     end
     key = (kind or "?") .. "|" .. key
     local last = by[key]
