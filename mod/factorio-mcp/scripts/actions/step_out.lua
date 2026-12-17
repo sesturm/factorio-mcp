@@ -15,33 +15,41 @@
 --   * isn't covered by one of our own entities (belts and ghosts included),
 --   * is no closer to the nearest visible enemy than where the step began,
 --     comes into the attack range of no visible enemy whose range doesn't
---     already cover that point, and has no more visible enemies around it,
+--     already cover that point (nor closer than that point to one whose
+--     range does), and has no more visible enemies around it,
 -- preferring tiles that keep the job's target within reach.
 --
 -- The way there is checked too, every tick: the stretch from the character
 -- to the point the walker heads to (a path waypoint, the tile on the last
 -- straight stretch, or the walker's escape spot when it first steps clear of
--- a building), sampled every ROUTE_SAMPLE tiles. It must come into no
--- enemy's range and among no more enemies, must not come closer to a fire or
--- a recorded hit within CLEAR_RADIUS than the character is now (the fires
--- it started in and hits around the start are exempt), and the point it
--- heads to may lie at most WAYPOINT_SLACK = 0.25 tiles closer to the nearest
--- visible enemy than where the step began. That slack is an accepted
--- tolerance (the pathfinder's first waypoints sit around the start, off it by
--- a fraction of a tile); the target tile itself never comes closer. A path or
--- waypoint the walker takes up inside walk.step is checked right after it,
--- before the engine moves the body. A tile or way that fails is dropped and
--- another tile chosen. While the pathfinder hasn't answered yet, or when
--- the walker's escape from a building leads somewhere unsafe, the character
--- walks straight toward the tile when that straight line passes the same
--- checks and fits a character all along; otherwise it waits for the path (or, for the escape, drops the
--- tile).
+-- a building), sampled every ROUTE_SAMPLE tiles. It must not bring the
+-- character into the range of an enemy that reaches neither where the step
+-- began nor where it stands now (nor closer than both to one that reaches
+-- either), nor among more enemies than at either point, nor closer than it
+-- is now to any fire or recorded hit within CLEAR_RADIUS, the one it
+-- started in too (the first WAYPOINT_SLACK around the character excepted).
+-- The point it heads to may lie at most WAYPOINT_SLACK = 0.25 tiles closer to
+-- the nearest visible enemy than where the step began or where it stands
+-- now. That slack is an accepted tolerance (the pathfinder's first waypoints
+-- sit around the start, off it by a fraction of a tile); the target tile
+-- itself never comes closer than where the step began, which anchors the
+-- step. Every straight line (ours, the walker's last stretch, its escape)
+-- must also fit a character all along. Anything the walker takes up inside
+-- walk.step (a path, a waypoint, an escape or its spot) is checked right
+-- after it, before the engine moves the body. A tile or way that fails is
+-- dropped and another tile chosen. While the pathfinder hasn't answered
+-- yet, or when the walker's escape from a building leads somewhere unsafe,
+-- the character walks straight toward the tile when that straight line
+-- passes the same checks; otherwise it waits for the path (or, for the
+-- escape, drops the tile). A path that arrives after such a hop skips the
+-- waypoints the character has already left behind.
 --
 -- The step is bounded (STEP_TICKS from the first sight of the fire); without
 -- a tile, or when the step doesn't finish in time, the job fails with the
--- reason. A character, ground, enemies or fire that can't be read hold the
--- step for MAX_UNREAD_TICKS, then the job fails with that reason. The runner
--- resumes where it left off once the character is out.
+-- reason. A body, ground, enemies or fire that can't be read hold the step
+-- for MAX_UNREAD_TICKS, then the job fails with that reason; with no body at
+-- all (dead) the guard stands back. The runner resumes where it left off
+-- once the character is out; however the job ends, M.stop drops the step.
 local hazards = require("scripts.hazards")
 local walk = require("scripts.actions.walk")
 local vision = require("scripts.vision")
@@ -149,14 +157,29 @@ local function nearest(enemies, pos)
   return best
 end
 
--- Would p be inside the attack range of an enemy whose range doesn't
--- already reach `from`?
-local function into_range(enemies, from, p)
+-- Does p bring the character into an enemy's reach? Into the range of an
+-- enemy whose range reaches neither `origin` (where the step began) nor
+-- `here` (where the character stands now), or, for one whose range already
+-- reaches either, closer to it than both (`slack` tiles allowed). Comparing
+-- with `here` too lets a character walk on out of the range of an enemy
+-- that closed in during the step.
+local function into_range(enemies, origin, here, p, slack)
   for _, e in ipairs(enemies) do
     local r = e.range + RANGE_MARGIN
-    if dist_sq(from, e) > r * r and dist_sq(p, e) <= r * r then return true end
+    local d_o, d_h, d_p = math.sqrt(dist_sq(origin, e)), math.sqrt(dist_sq(here, e)), math.sqrt(dist_sq(p, e))
+    if d_o > r and d_h > r then
+      if d_p <= r then return true end
+    elseif d_p < math.min(d_o, d_h) - (slack or 0) then
+      return true
+    end
   end
   return false
+end
+
+-- more enemies around p than around where the step began and where the
+-- character stands now
+local function more_crowded(enemies, origin, here, p)
+  return crowd(enemies, p) > math.max(crowd(enemies, origin), crowd(enemies, here))
 end
 
 -- Is one of our own entities (not a character, robot or fire) on the tile?
@@ -213,10 +236,15 @@ local function tile_ok(c, pos, fires, hits, enemies, from, why, walking_to)
     why.fire = why.fire + 1
     return false
   end
+  -- strict against where the step began: the step never ends closer to the
+  -- nearest enemy, however it went (this anchors the looser way checks)
   local foe = nearest(enemies, from)
   if foe and dist_sq(pos, foe) < dist_sq(from, foe) then why.enemy = why.enemy + 1 return false end
-  if into_range(enemies, from, pos) then why.enemy = why.enemy + 1 return false end
-  if crowd(enemies, pos) > crowd(enemies, from) then why.enemy = why.enemy + 1 return false end
+  local here = c.position
+  if into_range(enemies, from, here, pos) or more_crowded(enemies, from, here, pos) then
+    why.enemy = why.enemy + 1
+    return false
+  end
   local okk, known = pcall(vision.is_known, c.surface, c.force, pos)
   if not (okk and known) then why.unknown = why.unknown + 1 return false end
   if not (walking_to and on_tile(c, pos)) and not standable(c, pos) then
@@ -289,16 +317,30 @@ local function fire_pos(f)
   return nil
 end
 
+-- Is p closer than the character now to a point that reaches it (`reach`
+-- tiles)? Right around the character (within ROUTE_SAMPLE) WAYPOINT_SLACK
+-- is allowed: the pathfinder's first waypoint sits a fraction of a tile off
+-- where it was asked for.
+local function closer_to(here, p, centre, reach)
+  local d_p = math.sqrt(dist_sq(p, centre))
+  if d_p > reach then return false end
+  local slack = dist_sq(p, here) <= ROUTE_SAMPLE * ROUTE_SAMPLE and WAYPOINT_SLACK or 1e-6
+  return d_p < math.sqrt(dist_sq(here, centre)) - slack
+end
+
 -- The way from the character to `goal`, sampled every ROUTE_SAMPLE tiles.
 -- Returns true, false (bad: the reason in s.route_bad), or false and why
--- when fire couldn't be read. A fire or a hit is passed when the way comes
--- no closer to it than the character is now, or when it is one the step
--- began in. A `straight` way (no path behind it) must also fit a character
--- all along (no water, nothing solid), past the character's own body.
+-- when fire couldn't be read. No sample may come into an enemy's reach (see
+-- into_range) or among more enemies, nor closer than the character is now
+-- to a fire or a recorded hit within CLEAR_RADIUS (also the fire it started
+-- in: a path back to where it was asked for leads into the puddle). A
+-- `straight` way (no path behind it) must also fit a character all along
+-- (no water, nothing solid), past the character's own body.
 local function route_ok(c, s, goal, enemies, straight)
   local here = c.position
   local foe = nearest(enemies, s.origin)
-  if foe and math.sqrt(dist_sq(goal, foe)) < math.sqrt(dist_sq(s.origin, foe)) - WAYPOINT_SLACK then
+  if foe and math.sqrt(dist_sq(goal, foe)) < math.sqrt(dist_sq(s.origin, foe)) - WAYPOINT_SLACK
+    and math.sqrt(dist_sq(goal, foe)) < math.sqrt(dist_sq(here, foe)) - WAYPOINT_SLACK then
     s.route_bad = "toward the enemy"
     return false
   end
@@ -306,34 +348,26 @@ local function route_ok(c, s, goal, enemies, straight)
   local mid = { x = (here.x + goal.x) / 2, y = (here.y + goal.y) / 2 }
   local fires, fwhy = hazards.fires(c, mid, len / 2 + hazards.CLEAR_RADIUS + 2)
   if not fires then return false, fwhy end
-  local hits = {}
-  local r2 = hazards.CLEAR_RADIUS * hazards.CLEAR_RADIUS
-  for _, h in ipairs(hazards.recent_hits(c)) do
-    if dist_sq(h, s.origin) > r2 then hits[#hits + 1] = h end -- hits around the start are where it leaves from
-  end
+  local hits = hazards.recent_hits(c)
   local n = math.max(1, math.ceil(len / ROUTE_SAMPLE))
   for i = 1, n do
     local t = i / n
     local p = { x = here.x + (goal.x - here.x) * t, y = here.y + (goal.y - here.y) * t }
-    if into_range(enemies, s.origin, p) then s.route_bad = "into an enemy's range" return false end
-    if crowd(enemies, p) > crowd(enemies, s.origin) then s.route_bad = "among more enemies" return false end
+    if into_range(enemies, s.origin, here, p, WAYPOINT_SLACK) then s.route_bad = "into an enemy's range" return false end
+    if more_crowded(enemies, s.origin, here, p) then s.route_bad = "among more enemies" return false end
     if straight and not on_tile(c, p) and not standable(c, p) then s.route_bad = "blocked" return false end
     for _, f in ipairs(fires) do
-      local started_in = false
-      for _, sf in ipairs(s.start_fires or {}) do
-        if sf == f then started_in = true break end
-      end
-      if not started_in and hazards.covers(f, p, CLEAR_MARGIN) then
+      if hazards.covers(f, p, CLEAR_MARGIN) then
         local fp = fire_pos(f)
         -- closer to that fire than the character is now (or no telling): bad
-        if not fp or dist_sq(p, fp) < dist_sq(here, fp) - 1e-6 then
+        if not fp or closer_to(here, p, fp, math.huge) then
           s.route_bad = "past more fire"
           return false
         end
       end
     end
     for _, h in ipairs(hits) do
-      if dist_sq(p, h) <= r2 and dist_sq(p, h) < dist_sq(here, h) - 1e-6 then
+      if closer_to(here, p, h, hazards.CLEAR_RADIUS) then
         s.route_bad = "where fire hit me"
         return false
       end
@@ -366,7 +400,9 @@ local function still_ok(c, s, goal)
   if not tile_ok(c, s.spot, fires, hazards.recent_hits(c), enemies, s.origin, counters(), true) then return false end
   local wp = goal or heading(s)
   if not wp then return true end -- still waiting for a path: the body doesn't move
-  return route_ok(c, s, wp, enemies, goal ~= nil)
+  -- every straight line (ours, the walker's last stretch, its escape) must fit a character
+  local ph = s.walk.phase
+  return route_ok(c, s, wp, enemies, goal ~= nil or ph == "straight" or ph == "escape")
 end
 
 -- How the character goes this tick, against the tile and its way right now:
@@ -401,16 +437,6 @@ local function drop_route(s)
   if s.route_bad then s.excluded[tile_key(s.spot)] = true end
 end
 
--- The fires the character starts in: its way out may lead through them.
-local function start_fires(c, origin)
-  local list = hazards.fires(c, origin, hazards.CLEAR_RADIUS + 2) or {}
-  local out = {}
-  for _, f in ipairs(list) do
-    if hazards.covers(f, origin, CLEAR_MARGIN) then out[#out + 1] = f end
-  end
-  return out
-end
-
 -- The step is over: drop its pending path request and its state.
 local function end_step(task, s)
   forget(s)
@@ -418,7 +444,7 @@ local function end_step(task, s)
 end
 
 -- Choose a tile and start walking. `prev` is the step so far (its origin,
--- deadline, starting fires and dropped tiles carry over). Returns nil, or a
+-- deadline and dropped tiles carry over). Returns nil, or a
 -- failure ({status, detail, unread = why} when it was a read failure).
 local function plan(task, c, label, prev)
   local origin = prev and prev.origin or { x = c.position.x, y = c.position.y }
@@ -437,8 +463,7 @@ local function plan(task, c, label, prev)
   end
   forget(old)
   local s = { label = label, spot = spot, walk = {}, deadline = prev and prev.deadline or game.tick + M.STEP_TICKS,
-    body = body_id(c), origin = origin, excluded = excluded, started = prev and prev.started or game.tick,
-    start_fires = prev and prev.start_fires or start_fires(c, origin) }
+    body = body_id(c), origin = origin, excluded = excluded, started = prev and prev.started or game.tick }
   task._hazard = s
   walk.begin(s.walk, c, spot, ARRIVE_WITHIN)
   return nil
@@ -499,6 +524,34 @@ local function refuse(task, c, s, uwhy)
   return "hold"
 end
 
+-- What the walker heads for, as a comparable key: a change inside walk.step
+-- (a path arrived, a new waypoint, an escape started or its spot picked)
+-- means the movement it set must be checked before the engine applies it.
+local function movement_key(s)
+  local w = s.walk
+  local e = w.escape and w.escape.spot
+  return table.concat({ tostring(w.phase), tostring(w.waypoint), e and (e.x .. "," .. e.y) or "-" }, "|")
+end
+
+-- After a straight hop (while the path was pending) the path still starts
+-- where it was asked for: waypoints the character has already left behind
+-- (closer to where the step began than it is now) are skipped, and the
+-- walker is turned to the next one (it would walk back into the puddle).
+local function skip_behind(c, s)
+  local w = s.walk
+  if w.phase ~= "following" or type(w.path) ~= "table" then return end
+  local here = c.position
+  local d_here = dist_sq(here, s.origin)
+  local skipped = false
+  while w.path[w.waypoint + 1] and dist_sq(w.path[w.waypoint], s.origin) < d_here do
+    w.waypoint = w.waypoint + 1
+    skipped = true
+  end
+  if skipped then
+    c.walking_state = { walking = true, direction = walk.direction_toward(here, w.path[w.waypoint]) }
+  end
+end
+
 -- One tick of a step under way. `fire` is what the character stands in now
 -- (nil when out).
 local function step(task, c, s, fire)
@@ -527,9 +580,10 @@ local function step(task, c, s, fire)
   end
   task._hazard_unread_route = nil
 
-  local before_phase, before_wp = s.walk.phase, s.walk.waypoint
+  local before = movement_key(s)
   local r = walk.step(s.walk, c, task.id)
-  if r == nil and (s.walk.phase ~= before_phase or s.walk.waypoint ~= before_wp) then
+  if r == nil and s.hopped then skip_behind(c, s) end
+  if r == nil and movement_key(s) ~= before then
     -- a path arrived, the walker moved on to a new waypoint or started an
     -- escape, inside this step, and it has already set the movement: check
     -- that before the engine moves the body (walking_state applies after the
@@ -539,6 +593,7 @@ local function step(task, c, s, fire)
     if not go then return refuse(task, c, s, uwhy3) end
   end
   if r == nil and go == "straight" then
+    s.hopped = true
     if dist_sq(c.position, s.spot) <= ARRIVE_WITHIN * ARRIVE_WITHIN then
       r = "arrived" -- there (the walker itself may still be busy with its escape)
     else
@@ -573,14 +628,24 @@ local function fight_retreating(task, c)
   return ok and low == true
 end
 
+-- The job ended (done, failed, cancelled, also from outside the guard):
+-- drop the step's pending path request and its state.
+function M.stop(task)
+  end_step(task, task._hazard)
+  task._hazard_unread_scan, task._hazard_unread_route = nil, nil
+end
+
 -- Returns nil (run the job's tick), "hold" (the character is stepping out;
 -- skip the runner this tick) or {status = "failed", detail = ...}.
 function M.guard(task, c)
   if M.EXEMPT[task.type] then return nil end
-  -- no readable body: the job doesn't act blind (A.2)
-  local okv, valid = pcall(function() return c ~= nil and c.valid end)
+  -- no body at all (dead): nothing stands in fire; a job that needs a body
+  -- says so itself, one that doesn't (say) goes on
+  if c == nil then return nil end
+  -- a body that can't be read: the job doesn't act blind (A.2)
+  local okv, valid = pcall(function() return c.valid end)
   if not (okv and valid) then
-    return unread_scan(task, nil, "couldn't read my character (it is gone or invalid)")
+    return unread_scan(task, nil, "couldn't read my character (it is invalid)")
   end
   local okd, driving = pcall(function() return c.vehicle ~= nil end)
   if not okd then return unread_scan(task, c, "couldn't read whether I'm in a vehicle") end

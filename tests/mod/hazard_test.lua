@@ -130,6 +130,7 @@ local function reset(x, y)
   walk_defer = false
   walk_delay = nil
   walk_escape = nil
+  walk_escape_late = false
   walk_delivered = nil
   storage.events = { list = {}, next_id = 1 }
   storage.hazard_hits = nil
@@ -195,11 +196,31 @@ local walk_targets = {}
 -- `walk_delay` (ticks): the pathfinder's answer comes that much later (the
 -- walker stands meanwhile). `walk_escape` (a point, used once): the start is
 -- flush against a building, so the walker first steps to that point
--- ("escape" phase), as walk.lua does before asking for a path.
+-- ("escape" phase), as walk.lua does before asking for a path; also when the
+-- target is already in reach (walk.lua: no "arrived" while escaping, the
+-- arrival only counts once the escape is over).
 walk_defer = false
 walk_delay = nil
 walk_escape = nil
+-- `walk_escape_late`: like walk.lua when the spot is found a tick later, the
+-- walker enters "escape" with no spot yet and picks it inside a later step
+walk_escape_late = false
 walk_delivered = nil
+-- like walk.lua: the 8-way direction toward a point (OCTANT_RATIO = tan 22.5°)
+local OCTANT_RATIO = 0.41421356
+local function direction_toward(from, to)
+  local dx, dy = to.x - from.x, to.y - from.y
+  local adx, ady = math.abs(dx), math.abs(dy)
+  local d = defines.direction
+  if adx < OCTANT_RATIO * ady then return dy >= 0 and d.south or d.north end
+  if ady < OCTANT_RATIO * adx then return dx >= 0 and d.east or d.west end
+  if dx >= 0 then return dy >= 0 and d.southeast or d.northeast end
+  return dy >= 0 and d.southwest or d.northwest
+end
+local function walk_toward(ch, p)
+  ch.walking_state = { walking = true, direction = direction_toward(ch.position, p) }
+end
+local WAYPOINT_RADIUS_SQ = 0.25 -- walk.lua: the next waypoint within 0.5 tiles
 local walk_stub = {
   begin = function(state, _, target, arrive)
     for k in pairs(state) do state[k] = nil end
@@ -214,6 +235,14 @@ local walk_stub = {
     end
     if walk_delay then
       state.phase, state.deliver_at = "waiting", game.tick + walk_delay
+      -- with `walk_via` too: the late path starts where it was asked for (path[1])
+      if walk_via then
+        local path = { { x = c.position.x, y = c.position.y } }
+        for _, w in ipairs(walk_via) do path[#path + 1] = { x = w.x, y = w.y } end
+        path[#path + 1] = { x = target.x, y = target.y }
+        state.late_path = path
+        walk_via = nil
+      end
       return
     end
     -- a route like the pathfinder's: `walk_via` waypoints (used once), then the target
@@ -238,13 +267,21 @@ local walk_stub = {
       return { failed = "the pathfinder found no path" }
     end
     if state.phase == "request" and state.escape_spot then
+      if walk_escape_late then
+        state.phase, state.escape = "escape", nil
+        ch.walking_state = { walking = false }
+        return nil
+      end
       state.phase, state.escape = "escape", { spot = state.escape_spot }
     end
+    if state.phase == "escape" and not state.escape then
+      state.escape = { spot = state.escape_spot } -- picked now, and walked at once
+    end
     if state.phase == "escape" then
-      if dist2(ch.position, state.escape.spot) <= 0.04 then
+      if dist2(ch.position, state.escape.spot) <= 0.0625 then -- walk.lua ESCAPE_ARRIVE_SQ
         state.phase, state.escape = "straight", nil
       else
-        ch.walking_state = { walking = true, toward = { x = state.escape.spot.x, y = state.escape.spot.y } }
+        walk_toward(ch, state.escape.spot)
         return nil
       end
     end
@@ -257,7 +294,13 @@ local walk_stub = {
         ch.walking_state = { walking = false }
         return nil
       end
-      state.deliver_at, state.phase = nil, "straight"
+      state.deliver_at = nil
+      if state.late_path then
+        state.path, state.waypoint, state.phase, state.late_path = state.late_path, 1, "following", nil
+        walk_delivered = { tick = game.tick, from = { x = ch.position.x, y = ch.position.y } }
+      else
+        state.phase = "straight"
+      end
     end
     if state.phase == "waiting" then
       -- the pathfinder's answer arrives now
@@ -266,7 +309,7 @@ local walk_stub = {
     end
     local goal = state.target
     if state.phase == "following" then
-      while state.path[state.waypoint] and dist2(ch.position, state.path[state.waypoint]) <= 0.04 do
+      while state.path[state.waypoint] and dist2(ch.position, state.path[state.waypoint]) <= WAYPOINT_RADIUS_SQ do
         state.waypoint = state.waypoint + 1
       end
       if state.path[state.waypoint] then goal = state.path[state.waypoint] else state.phase = "straight" end
@@ -279,28 +322,18 @@ local walk_stub = {
       ch.walking_state = { walking = false }
       return nil
     end
-    ch.walking_state = { walking = true, toward = { x = goal.x, y = goal.y } }
+    walk_toward(ch, goal)
     return nil
   end,
 }
--- like walk.lua: the 8-way direction toward a point
-walk_stub.direction_toward = function(from, to)
-  local a = math.atan(to.x - from.x, -(to.y - from.y)) -- 0 = north, clockwise
-  return (math.floor(a / (2 * math.pi) * 8 + 0.5) % 8) * 2
-end
--- the engine's part of a tick: a walking character moves 0.15 tiles
+walk_stub.direction_toward = direction_toward
+-- the engine's part of a tick: a walking character moves 0.15 tiles in
+-- one of 8 directions, like the game (rule 12: the walker can't steer finer)
 local function engine_tick()
   local ws = c.walking_state
-  if ws and ws.walking and ws.direction and not ws.toward then
+  if ws and ws.walking and ws.direction then
     local a = ws.direction / 16 * 2 * math.pi
     c.position = { x = c.position.x + math.sin(a) * 0.15, y = c.position.y - math.cos(a) * 0.15 }
-  elseif ws and ws.walking and ws.toward then
-    local dx, dy = ws.toward.x - c.position.x, ws.toward.y - c.position.y
-    local d = math.sqrt(dx * dx + dy * dy)
-    if d > 0 then
-      local st = math.min(0.15, d)
-      c.position = { x = c.position.x + dx / d * st, y = c.position.y + dy / d * st }
-    end
   end
   c.walking_state = { walking = false } -- lasts one tick
 end
@@ -1073,6 +1106,90 @@ do -- (F) a fight at low health retreats on its own; the guard doesn't stop it w
   check(status_of(id2) == "failed", "fight: at full health the guard applies (acid everywhere: fails)")
 end
 
+do -- (r1) the walker picks its escape spot inside a later step: checked before the body moves
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  walk_escape = { x = 3.5, y = 0.5 }
+  walk_escape_late = true
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local nearest_d = math.huge
+  for _ = 1, 200 do
+    run(1)
+    nearest_d = math.min(nearest_d, dist(c.position, spitter.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  check(nearest_d >= 12 - 1e-6, "late escape: not one step toward the enemy (" .. nearest_d .. ")")
+  check(status_of(id) == "done", "late escape: out another way, the job finished")
+end
+
+do -- (r2) an enemy closes in during the step: the character still walks out, away from it
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = -19.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  walk_via = { { x = 1.5, y = 1.5 }, { x = 2.5, y = 1.5 } }
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(3)
+  spitter.position = { x = c.position.x - 13, y = c.position.y } -- now 13 tiles off, in its range
+  local start_d = dist(c.position, spitter.position)
+  local nearest_d = math.huge
+  for _ = 1, 200 do
+    run(1)
+    nearest_d = math.min(nearest_d, dist(c.position, spitter.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  check(status_of(id) == "done", "closing enemy: out of the fire, the job finished ("
+    .. tostring(select(2, status_of(id))) .. ")")
+  check(nearest_d >= start_d - 0.25, "closing enemy: never closer to it than when it closed in (" .. nearest_d .. ")")
+end
+
+do -- (r3) the path comes after a straight hop: it doesn't lead back into the puddle
+  reset(0.5, 0.5)
+  local puddle = acid(0.5, 0.5)
+  walk_delay = 12
+  walk_via = {} -- the late path is just {where it was asked for, the tile}
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local far, back = 0, 0
+  for _ = 1, 200 do
+    run(1)
+    local d = dist(c.position, puddle.position)
+    far = math.max(far, d)
+    back = math.max(back, far - d)
+    if status_of(id) ~= "pending" then break end
+  end
+  check(back <= 0.2, "late path: never walked back toward the puddle (" .. back .. " tiles back)")
+  check(status_of(id) == "done", "late path: out of the fire, the job finished")
+end
+
+do -- (r5) a job cancelled during a step drops the step's path request and state
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  walk_delay = 60
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(2)
+  local task = storage.tasks.by_companion.Tim.active
+  local s = task and task._hazard
+  tasks.cancel({ task_id = id })
+  check(s and s.walk.forgotten == true and task._hazard == nil, "cancel: the step's path request is dropped")
+end
+
+do -- (r6) the walker's own straight stretch fits a character all along too (no walk into a building)
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "stone-wall", type = "wall", force = pf, position = { x = 2.5, y = 0.5 }, half = 0.5, solid = true })
+  water = function(p) return not (p.y == 0.5 and p.x > 0.5) end
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local east = -math.huge
+  for _ = 1, 50 do
+    run(1)
+    east = math.max(east, c.position.x)
+  end
+  check(east <= 0.5 + 1e-6, "walker straight: no walk into a building (" .. east .. ")")
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+end
+
 do -- a fire whose position can't be read: counted, never placed at a made-up spot
   reset(0.5, 0.5)
   local f = { name = "fire-flame", type = "fire", force = pf, valid = true, unit_number = 999, surface = surface,
@@ -1091,12 +1208,21 @@ do -- a fire whose position can't be read: counted, never placed at a made-up sp
     "unknown position: standing in it says so, without coordinates")
 end
 
-do -- the character can't be read: hold, then fail with the reason (never run the job blind)
+do -- no body at all (dead): no guard; a job that needs none (say) still runs
   reset(0.5, 0.5)
   body_gone = true
+  local id = enqueue({ type = "say", need = 1 })
+  run(3)
+  body_gone = false
+  check(status_of(id) == "done", "no body: a queued say still speaks (" .. tostring(status_of(id)) .. ")")
+end
+
+do -- a body that can't be read (invalid): hold, then fail with the reason (never run the job blind)
+  reset(0.5, 0.5)
+  c.valid = false
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
   run(5)
-  body_gone = false
+  c.valid = true
   local st, detail = status_of(id)
   check(st == "failed" and has(detail, "couldn't read my character"), "no body: the job fails with the reason ('"
     .. tostring(detail) .. "')")
