@@ -14,7 +14,8 @@ local function has(s, sub) return type(s) == "string" and string.find(s, sub, 1,
 
 local pf, ef, nf = { name = "player" }, { name = "enemy" }, { name = "neutral" }
 _G.game = { tick = 1000, forces = { player = pf, enemy = ef, neutral = nf } }
-_G.defines = { shooting = { not_shooting = 0 }, direction = { north = 0, east = 4, south = 8, west = 12 } }
+_G.defines = { shooting = { not_shooting = 0 }, direction = { north = 0, northeast = 2, east = 4, southeast = 6,
+  south = 8, southwest = 10, west = 12, northwest = 14 } }
 _G.storage = {}
 
 -- ---------------------------------------------------------------- world
@@ -124,7 +125,11 @@ local function reset(x, y)
   enemy_scan_breaks = false
   perceive_breaks = false
   walk_via = nil
+  body_gone = false
+  walk_fails = false
   walk_defer = false
+  walk_delay = nil
+  walk_escape = nil
   walk_delivered = nil
   storage.events = { list = {}, next_id = 1 }
   storage.hazard_hits = nil
@@ -142,7 +147,7 @@ package.loaded["scripts.companion"] = {
   set_context = function() end,
   context = function() return "Tim" end,
   require_companion = function() return c end,
-  get = function() return c end,
+  get = function() if body_gone then return nil end return c end,
   name_of = function(e) return e.char_name end,
 }
 -- vision models the rules under test: other forces' entities need VISIBLE
@@ -164,7 +169,10 @@ package.loaded["scripts.vision"] = {
     if perceive_breaks then error("perception broke") end
     local out = {}
     for _, e in ipairs(list) do
-      if e.valid and not unknown(e.position) then
+      local okp = pcall(function() return e.position end)
+      if not okp then
+        if e.valid and e.force == force then out[#out + 1] = e end
+      elseif e.valid and not unknown(e.position) then
         local other = e.force ~= force and e.force.name ~= "neutral"
         if not other or not fogged(e.position) then out[#out + 1] = e end
       end
@@ -184,7 +192,13 @@ local walk_targets = {}
 -- false} in the same tick stops it. With `walk_defer`, the path of a
 -- `walk_via` route arrives inside a later step() (waiting -> following), and
 -- that same call already sets the movement, as walk.lua does.
+-- `walk_delay` (ticks): the pathfinder's answer comes that much later (the
+-- walker stands meanwhile). `walk_escape` (a point, used once): the start is
+-- flush against a building, so the walker first steps to that point
+-- ("escape" phase), as walk.lua does before asking for a path.
 walk_defer = false
+walk_delay = nil
+walk_escape = nil
 walk_delivered = nil
 local walk_stub = {
   begin = function(state, _, target, arrive)
@@ -192,6 +206,16 @@ local walk_stub = {
     state.target = { x = target.x, y = target.y }
     state.arrive = arrive
     walk_targets[#walk_targets + 1] = state.target
+    if walk_escape then
+      state.escape_spot = { x = walk_escape.x, y = walk_escape.y }
+      walk_escape = nil
+      state.phase = "request"
+      return
+    end
+    if walk_delay then
+      state.phase, state.deliver_at = "waiting", game.tick + walk_delay
+      return
+    end
     -- a route like the pathfinder's: `walk_via` waypoints (used once), then the target
     if walk_via then
       local path = {}
@@ -207,7 +231,34 @@ local walk_stub = {
       state.phase = "straight"
     end
   end,
+  forget = function(state) state.forgotten = true end,
   step = function(state, ch)
+    if walk_fails then
+      ch.walking_state = { walking = false }
+      return { failed = "the pathfinder found no path" }
+    end
+    if state.phase == "request" and state.escape_spot then
+      state.phase, state.escape = "escape", { spot = state.escape_spot }
+    end
+    if state.phase == "escape" then
+      if dist2(ch.position, state.escape.spot) <= 0.04 then
+        state.phase, state.escape = "straight", nil
+      else
+        ch.walking_state = { walking = true, toward = { x = state.escape.spot.x, y = state.escape.spot.y } }
+        return nil
+      end
+    end
+    if state.deliver_at then
+      if dist2(ch.position, state.target) <= state.arrive * state.arrive then
+        ch.walking_state = { walking = false }
+        return "arrived"
+      end
+      if game.tick < state.deliver_at then
+        ch.walking_state = { walking = false }
+        return nil
+      end
+      state.deliver_at, state.phase = nil, "straight"
+    end
     if state.phase == "waiting" then
       -- the pathfinder's answer arrives now
       state.path, state.waypoint, state.phase, state.pending = state.pending, 1, "following", nil
@@ -232,10 +283,18 @@ local walk_stub = {
     return nil
   end,
 }
+-- like walk.lua: the 8-way direction toward a point
+walk_stub.direction_toward = function(from, to)
+  local a = math.atan(to.x - from.x, -(to.y - from.y)) -- 0 = north, clockwise
+  return (math.floor(a / (2 * math.pi) * 8 + 0.5) % 8) * 2
+end
 -- the engine's part of a tick: a walking character moves 0.15 tiles
 local function engine_tick()
   local ws = c.walking_state
-  if ws and ws.walking and ws.toward then
+  if ws and ws.walking and ws.direction and not ws.toward then
+    local a = ws.direction / 16 * 2 * math.pi
+    c.position = { x = c.position.x + math.sin(a) * 0.15, y = c.position.y - math.cos(a) * 0.15 }
+  elseif ws and ws.walking and ws.toward then
     local dx, dy = ws.toward.x - c.position.x, ws.toward.y - c.position.y
     local d = math.sqrt(dx * dx + dy * dy)
     if d > 0 then
@@ -508,6 +567,28 @@ do
   c.position = { x = 5.5, y = 5.5 }
   game.tick = game.tick - hazards.HIT_TICKS - 1
   check(hazards.standing_in(c) == nil, "felt: a hit somewhere else doesn't count here")
+end
+
+do -- source a fire, cause the spitter that made it: ground, and the hit is recorded
+  reset(0.5, 0.5)
+  local puddle = acid(3.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 10.5, y = 0.5 } })
+  events.on_entity_damaged({ entity = c, damage_type = { name = "acid" }, source = puddle, cause = spitter })
+  local t = event_texts("attacked")
+  check(#t == 1 and has(t[1], "from the ground (spitter acid)"), "event: a fire source wins over its spitter cause")
+  check(hazards.hit_at(c, c.position) ~= nil, "event: the fire hit is recorded")
+end
+
+do -- cause a fire, source a readable unit (odd, but possible): the hit is still recorded
+  reset(0.5, 0.5)
+  local puddle = acid(3.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 10.5, y = 0.5 } })
+  events.on_entity_damaged({ entity = c, damage_type = { name = "acid" }, source = spitter, cause = puddle })
+  check(hazards.hit_at(c, c.position) ~= nil, "event: a fire as the cause records the hit too")
+  -- and a throttled repeat still records (recording is separate from the event)
+  c.position = { x = 0.5, y = 2.5 }
+  events.on_entity_damaged({ entity = c, damage_type = { name = "acid" }, source = spitter, cause = puddle })
+  check(hazards.hit_at(c, c.position) ~= nil, "event: a throttled repeat still records the hit")
 end
 
 do -- a visible attacker is named even while the character stands in acid
@@ -803,6 +884,207 @@ for _, defer in ipairs({ false, true }) do
     end
     check(status_of(id) == "done", "route: the job finished after stepping out another way" .. how)
   end
+end
+
+do -- (A) flush against a building: the walker's escape spot is a waypoint, checked like any other
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  walk_targets = {}
+  walk_escape = { x = 3.5, y = 0.5 } -- stepping clear of the building leads toward the spitter
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local nearest_d = math.huge
+  for _ = 1, 200 do
+    run(1)
+    nearest_d = math.min(nearest_d, dist(c.position, spitter.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  check(nearest_d >= 12 - 0.25, "escape: the character never stepped toward the enemy to clear a building ("
+    .. nearest_d .. ")")
+  check(#walk_targets >= 2 and status_of(id) == "done", "escape: another tile, then the job finished")
+end
+
+do -- (B) a straight leg crossing another puddle: the whole stretch is checked, not only its end
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local other = acid(3.5, 0.5)
+  -- only the row east of the character is ground to stand on
+  water = function(p) return not (p.y == 0.5 and p.x > 0.5) end
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local closest = math.huge
+  for _ = 1, 400 do
+    run(1)
+    closest = math.min(closest, dist(c.position, other.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(closest >= 3 - 1e-6, "segment: the character never walked into the puddle on the way (" .. closest .. ")")
+  check(st == "failed" and has(detail, "no safe tile"), "segment: no way out without crossing fire: the job fails ("
+    .. tostring(detail) .. ")")
+end
+
+do -- (C) away from spitter A must not lead into worm B's range
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 0.5, y = -12.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  local worm = ent({ name = "medium-worm-turret", type = "turret", force = ef, position = { x = 0.5, y = 26.5 },
+    prototype = { attack_parameters = { range = 24 } } })
+  -- only the column through the character is ground: north is the spitter, south the worm
+  water = function(p) return p.x ~= 0.5 end
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local worm_d = math.huge
+  for _ = 1, 200 do
+    run(1)
+    worm_d = math.min(worm_d, dist(c.position, worm.position))
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(worm_d > 25, "range: the character never came into the worm's range (" .. worm_d .. ")")
+  check(st == "failed" and has(detail, "toward or among enemies"), "range: no tile out of every range: fails ("
+    .. tostring(detail) .. ")")
+end
+
+do -- (C) an enemy whose range can't be read counts as far-reaching
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 0.5, y = -12.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  ent({ name = "odd-worm", type = "turret", force = ef, position = { x = 0.5, y = 64.5 } }) -- no prototype
+  water = function(p) return p.x ~= 0.5 end
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local south = -math.huge
+  for _ = 1, 200 do
+    run(1)
+    south = math.max(south, c.position.y)
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  check(south <= 0.5 + 1e-6, "range unknown: not walked toward the worm (" .. south .. ")")
+end
+
+do -- (D) a waypoint where fire hit the character lately is refused like one near a puddle
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  c.position = { x = 5.5, y = 3.0 }
+  hazards.record_hit(c, "acid-splash-fire-spitter-small")
+  c.position = { x = 0.5, y = 0.5 }
+  walk_targets = {}
+  walk_via = { { x = 4.5, y = 3.0 } } -- 1 tile from that hit
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local closest = math.huge
+  for _ = 1, 200 do
+    run(1)
+    closest = math.min(closest, dist(c.position, { x = 5.5, y = 3.0 }))
+    if status_of(id) ~= "pending" then break end
+  end
+  check(closest > 2, "hits: the character never walked within 2 tiles of a recent hit (" .. closest .. ")")
+  check(#walk_targets >= 2 and status_of(id) == "done", "hits: another way out, then the job finished")
+end
+
+do -- (E) the pathfinder is slow: walk straight at the tile when that line is clear
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  walk_delay = 120
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local out_at
+  local start = game.tick
+  for _ = 1, 200 do
+    run(1)
+    if not out_at and #event_texts("stepped_out") > 0 and not in_any_fire(c.position) then
+      out_at = game.tick - start
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  check(out_at and out_at <= 60, "slow path: out of the fire within 1 s (" .. tostring(out_at) .. " ticks)")
+  check(status_of(id) == "done", "slow path: the job finished")
+end
+
+do -- (E) ... but not when the straight line runs past more fire: then it waits for the path
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local other = acid(3.5, 0.5)
+  water = function(p) return not (p.y == 0.5 and p.x > 0.5) end
+  walk_delay = 120
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local closest = math.huge
+  for _ = 1, 60 do
+    run(1)
+    closest = math.min(closest, dist(c.position, other.position))
+  end
+  check(closest >= 3 - 1e-6, "slow path: no straight walk past more fire (" .. closest .. ")")
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+end
+
+do -- (F) a fight at low health retreats on its own; the guard doesn't stop it with "no safe tile"
+  reset(0.5, 0.5)
+  for x = -9.5, 9.5 do for y = -9.5, 9.5, 3 do acid(x, y) end end -- acid everywhere
+  c.health = 50 -- 20 %
+  local id = enqueue({ type = "fight", target = { x = 0.5, y = 0.5 }, need = 3, flee_below = 0.3 })
+  run(5)
+  check(status_of(id) == "done" and (ticked[id] or 0) >= 3, "fight: low health runs fight's own retreat ("
+    .. tostring(status_of(id)) .. ")")
+  -- and at full health the fight steps out like any job (it isn't exempt)
+  reset(0.5, 0.5)
+  for x = -9.5, 9.5 do for y = -9.5, 9.5, 3 do acid(x, y) end end
+  local id2 = enqueue({ type = "fight", target = { x = 0.5, y = 0.5 }, need = 3, flee_below = 0.3 })
+  run(5)
+  check(status_of(id2) == "failed", "fight: at full health the guard applies (acid everywhere: fails)")
+end
+
+do -- a fire whose position can't be read: counted, never placed at a made-up spot
+  reset(0.5, 0.5)
+  local f = { name = "fire-flame", type = "fire", force = pf, valid = true, unit_number = 999, surface = surface,
+    bounding_box = { left_top = { x = 0.4, y = 0.4 }, right_bottom = { x = 0.6, y = 0.6 } } }
+  setmetatable(f, { __index = function(_, k) if k == "position" then error("position unreadable") end end })
+  world[#world + 1] = f
+  acid(4.5, 0.5, { force = pf })
+  local hz = hazards.scan(c)
+  check(hz.count == 2 and hz.position_unknown == 1, "unknown position: counted and flagged")
+  check(hz.nearest_distance == 4, "unknown position: the nearest distance is the nearest KNOWN one ("
+    .. tostring(hz.nearest_distance) .. ")")
+  local unk
+  for _, e in ipairs(hz.fires) do if e.position_unknown then unk = e end end
+  check(unk and unk.x == nil and unk.distance == nil, "unknown position: no coordinates, no distance")
+  check(hz.standing_in and hz.standing_in.position_unknown and hz.standing_in.x == nil,
+    "unknown position: standing in it says so, without coordinates")
+end
+
+do -- the character can't be read: hold, then fail with the reason (never run the job blind)
+  reset(0.5, 0.5)
+  body_gone = true
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(5)
+  body_gone = false
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "couldn't read my character"), "no body: the job fails with the reason ('"
+    .. tostring(detail) .. "')")
+  check(ticked[id] == nil, "no body: the runner never acted")
+end
+
+do -- a step that ends by driving or by a failed walk drops its path request
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(1)
+  local s = storage.tasks.by_companion.Tim.active and storage.tasks.by_companion.Tim.active._hazard
+  check(s ~= nil, "forget: a step is under way")
+  c.vehicle = { name = "car" }
+  run(1)
+  c.vehicle = nil
+  check(s and s.walk.forgotten == true, "forget: getting into a vehicle drops the step's path request")
+  storage.tasks.by_companion.Tim.queue = {}
+  if storage.tasks.by_companion.Tim.active then tasks.cancel({ task_id = id }) end
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(1)
+  s = storage.tasks.by_companion.Tim.active and storage.tasks.by_companion.Tim.active._hazard
+  walk_fails = true
+  run(1)
+  walk_fails = false
+  check(status_of(id) == "failed" and s and s.walk.forgotten == true, "forget: a failed walk drops the path request")
 end
 
 do -- an unreadable ground scan holds the runner and then fails with the reason

@@ -122,6 +122,17 @@ local function fire_label(e)
   return nil
 end
 
+local function record_fire_hit(entity, event)
+  for _, k in ipairs({ "source", "cause" }) do
+    local e = event[k]
+    if readable(e) and fire_label(e) then
+      local ok, name = pcall(function() return e.name end)
+      pcall(hazards.record_hit, entity, ok and name or "fire")
+      return
+    end
+  end
+end
+
 local function describe_damage(entity, event)
   local kind
   pcall(function() kind = event.damage_type and event.damage_type.name end)
@@ -130,13 +141,7 @@ local function describe_damage(entity, event)
   -- both looked at in turn (a list literal would stop at a nil source)
   local function ground(e)
     if not readable(e) then return nil end
-    local label = fire_label(e)
-    if label then
-      -- where it burns (the step-out guard reads it; recorded before the throttle)
-      pcall(hazards.record_hit, entity, e.name)
-      return label
-    end
-    return nil
+    return fire_label(e)
   end
   local label = ground(source) or ground(cause)
   if label then return kind, "the ground (" .. label .. ")", "ground:" .. label, true end
@@ -170,6 +175,9 @@ function M.on_entity_damaged(event)
   if name then
     local now = game.tick
     local ev = buffer()
+    -- where fire burns, whatever the event says and whether it is throttled
+    -- (the step-out guard reads it): a fire as the source or the cause
+    record_fire_hit(entity, event)
     local kind, from, key, ground = describe_damage(entity, event)
     -- one throttle per character AND cause: a melee hit must not hide the
     -- acid the character stands in. Its own key: 0.4.x keeps one tick per

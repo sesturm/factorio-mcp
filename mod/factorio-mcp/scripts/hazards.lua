@@ -148,9 +148,11 @@ function M.standing_in(c)
   return nil
 end
 
--- get_state's view: { radius, count, nearest_distance, standing_in = {name,
--- label, x, y}, fires = [{name, label, x, y, distance}] (nearest first, at
--- most MAX_LISTED) }, or { radius, unreadable = why }.
+-- get_state's view: { radius, count, nearest_distance (nearest known one),
+-- position_unknown (how many have no readable position), standing_in =
+-- {name, label, x, y, felt?, position_unknown?}, fires = [{name, label, x, y,
+-- distance} or {name, label, position_unknown = true}] (known places nearest
+-- first, at most MAX_LISTED) }, or { radius, unreadable = why }.
 function M.scan(c, radius)
   radius = radius or M.SCAN_RADIUS
   local pos = c.position
@@ -165,12 +167,20 @@ function M.scan(c, radius)
         distance = math.floor(d * 10 + 0.5) / 10, entity = f }
     else
       -- a fire whose position can't be read still counts, without a place
-      list[#list + 1] = { name = f.name, label = M.label(f.name), distance = 0, entity = f }
+      -- or a distance (never a made-up 0)
+      list[#list + 1] = { name = f.name, label = M.label(f.name), position_unknown = true, entity = f }
     end
   end
-  table.sort(list, function(a, b) return a.distance < b.distance end)
+  -- known places nearest first, unknown ones after them
+  table.sort(list, function(a, b)
+    if (a.distance == nil) ~= (b.distance == nil) then return a.distance ~= nil end
+    return (a.distance or 0) < (b.distance or 0)
+  end)
   local out = { radius = radius, count = #list }
-  if #list > 0 then out.nearest_distance = list[1].distance end
+  local unknown = 0
+  for _, f in ipairs(list) do if f.position_unknown then unknown = unknown + 1 end end
+  if unknown > 0 then out.position_unknown = unknown end
+  if list[1] and list[1].distance then out.nearest_distance = list[1].distance end
   local inside = M.fire_at(fires, pos)
   if not inside then
     -- felt, not seen: burning flames away from any puddle's centre
@@ -182,7 +192,7 @@ function M.scan(c, radius)
   local shown = {}
   for i, f in ipairs(list) do
     if f.entity == inside then
-      out.standing_in = { name = f.name, label = f.label, x = f.x, y = f.y }
+      out.standing_in = { name = f.name, label = f.label, x = f.x, y = f.y, position_unknown = f.position_unknown }
     end
     f.entity = nil
     if i <= MAX_LISTED then shown[#shown + 1] = f end

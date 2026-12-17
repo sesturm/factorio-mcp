@@ -39,15 +39,26 @@ def hazard_line(hz: dict[str, Any]) -> str:
     acid = bool(fires) and n == len(fires) and all("acid" in str(f.get("label", "")) for f in fires)
     noun = ("acid puddle" if acid else "ground fire") + ("" if n == 1 else "s")
     st = hz.get("standing_in")
+
+    def at(f: dict[str, Any]) -> str:
+        # a fire whose position couldn't be read gets no made-up coordinates
+        return "(position unknown)" if f.get("x") is None else f"at ({f.get('x')}, {f.get('y')})"
+
     if st and st.get("felt"):
         # hurt by a fire right here, no puddle centre close by (a fed puddle burns wide)
         around = f"; {n} {noun} within {radius} tiles" if n else ""
         return f"HAZARD: taking {st.get('label')} damage where you stand ({st.get('x')}, {st.get('y')}){around}."
     if st:
-        return f"HAZARD: standing in {st.get('label')} at ({st.get('x')}, {st.get('y')}); {n} {noun} within {radius} tiles."
-    near = fires[0] if fires else {}
-    where = f", {near.get('label')} at ({near.get('x')}, {near.get('y')})" if near.get("x") is not None else ""
-    return f"{noun[0].upper()}{noun[1:]} within {radius} tiles: {n} (nearest {hz.get('nearest_distance')} tiles{where})."
+        return f"HAZARD: standing in {st.get('label')} {at(st)}; {n} {noun} within {radius} tiles."
+    unknown = int(hz.get("position_unknown") or 0)
+    near = next((f for f in fires if f.get("x") is not None), None)
+    head = f"{noun[0].upper()}{noun[1:]} within {radius} tiles: {n}"
+    if near is None:
+        return f"{head} (position unknown)."
+    where = f"{near.get('label')} {at(near)}"
+    if unknown:
+        return f"{head} ({unknown} at an unknown position; nearest known {hz.get('nearest_distance')} tiles, {where})."
+    return f"{head} (nearest {hz.get('nearest_distance')} tiles, {where})."
 
 
 def state(s: dict[str, Any]) -> str:

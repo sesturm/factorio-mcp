@@ -71,3 +71,36 @@ def test_instructions_say_drivers_dont_step_out():
     from factorio_mcp.server import INSTRUCTIONS
     flat = " ".join(INSTRUCTIONS.split())
     assert "A character in a vehicle doesn't step out" in flat
+
+
+def test_standing_in_a_fire_whose_position_is_unknown():
+    text = state(base(hazards={
+        "radius": 8, "count": 1, "position_unknown": 1,
+        "standing_in": {"name": "fire-flame", "label": "fire", "position_unknown": True},
+        "fires": [{"name": "fire-flame", "label": "fire", "position_unknown": True}]}))
+    assert "HAZARD: standing in fire (position unknown); 1 ground fire within 8 tiles." in text
+    assert "None" not in text
+
+
+def test_nearby_fire_with_unknown_position_never_claims_a_distance():
+    text = state(base(hazards={
+        "radius": 8, "count": 2, "position_unknown": 1, "nearest_distance": 3.5,
+        "fires": [{"name": "fire-flame", "label": "fire", "x": 4, "y": 0.5, "distance": 3.5},
+                  {"name": "fire-flame", "label": "fire", "position_unknown": True}]}))
+    assert "Ground fires within 8 tiles: 2 (1 at an unknown position; nearest known 3.5 tiles, fire at (4, 0.5))." in text
+    assert "None" not in text and "nearest 0" not in text
+
+
+def test_only_unknown_positions():
+    text = state(base(hazards={
+        "radius": 8, "count": 1, "position_unknown": 1,
+        "fires": [{"name": "fire-flame", "label": "fire", "position_unknown": True}]}))
+    assert "Ground fire within 8 tiles: 1 (position unknown)." in text
+    assert "None" not in text and "nearest" not in text
+
+
+def test_instructions_say_a_low_health_fight_retreats_instead():
+    from factorio_mcp import server
+
+    flat = " ".join(server.INSTRUCTIONS.split())
+    assert "nor does a fight at low health (it retreats)" in flat
