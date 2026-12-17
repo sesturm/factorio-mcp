@@ -2198,9 +2198,10 @@ def register(app: MCPServer, game: Game) -> None:
           "would hit our own entities — it holds fire and says so once. On foot, mod 0.5.0+: a turret is only "
           "visited when your main inventory holds ammo it takes (your gun's own ammo is never handed out) and "
           "damage only with repair packs; otherwise you are told once and it is passed over until that changes, "
-          "and a target you can't reach is passed over for 30 s, so the rest of the duty goes on. An enemy you "
-          "can't walk to (water, cliffs) is left out for 30 s unless it comes into gun range, and named once; with "
-          "only such enemies left you are told how many, never that the area is clear. Replaces your current jobs.")
+          "and a target you can't reach is passed over for 30 s, so the rest of the duty goes on. Mod 0.5.0+: an "
+          "enemy you can't walk to (water, cliffs) is left out for 30 s unless it comes into gun range, and named "
+          "once; with only such enemies left you are told how many, never that the area is clear. Replaces your "
+          "current jobs.")
     async def defend_area(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=8, le=32)] = 16,
                           vehicle_weapon: VehicleWeapon = "auto") -> str:
         return await run_job({"type": "defend_area", "center": xy(x, y), "radius": radius,
