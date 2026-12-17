@@ -1057,6 +1057,34 @@ do -- (3) standing still while the same fire keeps reaching it, and a felt hit 2
   check(st == "done", "still, same fire: never capped (" .. tostring(detail) .. ")")
 end
 
+do -- (3) a step that ended at the edge, then the runner walks 0.15 back into the same fire: counted
+  reset(0.5, 0.4)
+  local puddle = acid(0.5, 0.5)
+  local id = enqueue({ type = "wait_until", need = 100000 })
+  local seen, armed = 0, true
+  for _ = 1, 6000 do
+    run(1)
+    if armed and dist(c.position, puddle.position) >= 1.25 then
+      engine_blocked, armed = true, false -- the way closes right at the edge: the step ends there
+    end
+    local n = #event_texts("stepped_out")
+    if n > seen then
+      seen, engine_blocked = n, false
+      if status_of(id) == "pending" then
+        c.position = { x = c.position.x, y = c.position.y + 0.15 } -- the runner walks it back in
+        armed = true
+      end
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  engine_blocked = false
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "stopped after 5 re-entries"),
+    "short walk-back: capped after 5 re-entries (" .. tostring(detail) .. ")")
+  check(seen == 6, "short walk-back: the first step plus 5 re-entries (" .. seen .. ")")
+  check(hazards.standing_in(c) == nil, "short walk-back: outside the fire when it fails")
+end
+
 do -- (3) a runner that walks back into the same puddle: stops after 5 re-entries, outside the fire
   reset(0.5, 0.5)
   acid(0.5, 0.5)

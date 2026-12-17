@@ -47,13 +47,14 @@
 -- Bounded: no candidate, too many picks or not out within STEP_TICKS of the
 -- first sight of the fire fails the job with the acid reason and the
 -- refusals per kind. A job whose runner keeps taking the character back
--- into fire ends too: a step-out counts as a re-entry only when it moved
--- more than REENTRY_MOVE since the last step-out ended (the runner took it
--- there) and the fire is one it already stepped out of in this job or was
--- already there then (KNOWN_RADIUS around the end; unreadable counts as
--- there). Standing still never counts, whatever lands or spreads. At the MAX_REENTRIES-th re-entry within REENTRY_WINDOW_TICKS the
--- character still steps out by the rules above, and only then the job
--- fails; it never ends standing in fire. A body, ground, enemies or fire that can't be read
+-- into fire ends too: a step-out counts as a re-entry only when the runner
+-- moved it more than REENTRY_MOVE (summed tick by tick) since the last
+-- step-out ended and the fire is one it already stepped out of in this job
+-- or was already there then (KNOWN_RADIUS around the end; unreadable counts
+-- as there). Standing still never counts, whatever lands or spreads. At the
+-- MAX_REENTRIES-th re-entry within REENTRY_WINDOW_TICKS the character still
+-- steps out by the rules above, and only then the job fails; it never ends
+-- standing in fire. A body, ground, enemies or fire that can't be read
 -- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason;
 -- with no body at all (dead) the guard stands back. The runner resumes
 -- where it left off once the character is out; however the job ends,
@@ -80,7 +81,7 @@ local ENEMY_TYPES = { "unit", "unit-spawner", "turret", "spider-unit", "segmente
 local STATIC_TYPES = { "turret", "ammo-turret", "fluid-turret", "electric-turret" }
 -- a runner taking the character back into fire: at most this many re-entries in this window
 M.MAX_REENTRIES, M.REENTRY_WINDOW_TICKS = 5, 60 * 60
-local REENTRY_MOVE = 0.5        -- moved farther than this since the last step-out: it walked in
+local REENTRY_MOVE = 0.1        -- the runner moved it more than this since the last step-out: it walked in
 local KNOWN_RADIUS = 32         -- fires around the end of a step-out that count as known there
 local SAME_FIRE = 0.05          -- fires don't move: one at the same place is the same fire
 -- jobs that move the character themselves (follow_player only while its own walk is under way)
@@ -463,7 +464,7 @@ local function done(task, c, s)
   stand(c)
   local pos = { x = c.position.x, y = c.position.y }
   -- what the next detection is judged against (see is_reentry)
-  task._hazard_last = { x = pos.x, y = pos.y, known = fire_places(c, pos, KNOWN_RADIUS) }
+  task._hazard_last = { x = pos.x, y = pos.y, moved = 0, known = fire_places(c, pos, KNOWN_RADIUS) }
   local stop = s.cap and string.format("kept walking back into %s; out at (%.1f, %.1f); stopped after %d re-entries in %d s",
     s.label, pos.x, pos.y, s.cap.count, s.cap.seconds)
   pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) %s",
@@ -567,9 +568,9 @@ function M.stop(task)
   task._hazard_unread_scan, task._hazard_unread_route = nil, nil
 end
 
--- Is the fire just found under the character a re-entry? Only when it moved
--- more than REENTRY_MOVE since the last step-out ended (the runner took it
--- there), and the fire is one it already stepped out of in this job or one
+-- Is the fire just found under the character a re-entry? Only when the
+-- runner moved it more than REENTRY_MOVE (summed tick by tick) since the
+-- last step-out ended, and the fire is one it already stepped out of in this job or one
 -- that was there when that step-out ended (a felt hit: within HIT_NEAR of
 -- such a fire's reach). A place that can't be read counts as known.
 local function is_felt(fire) return type(fire) == "table" and rawget(fire, "felt") == true end
@@ -578,8 +579,7 @@ local function is_reentry(task, fire, origin)
   local last = task._hazard_last
   if not last then return false end
   -- only the runner moving it counts: standing still, nothing is a re-entry
-  local moved = (origin.x - last.x) ^ 2 + (origin.y - last.y) ^ 2 > REENTRY_MOVE * REENTRY_MOVE
-  if not moved then return false end
+  if (last.moved or 0) <= REENTRY_MOVE then return false end
   local p = fire_pos(fire)
   if not p or not last.known then return true end
   local r = is_felt(fire) and (hazards.IN_RADIUS + hazards.HIT_NEAR) or SAME_FIRE
@@ -636,6 +636,14 @@ function M.guard(task, c)
   local s = task._hazard
   -- a new body (death and respawn) starts over
   if s and s.body ~= body_id(c) then s = nil end
+  -- the way the runner moved it since the last step-out ended, summed tick
+  -- by tick (a short walk back counts, standing still doesn't)
+  local last = task._hazard_last
+  if last and not s then
+    local p = c.position
+    last.moved = (last.moved or 0) + dist(p, last)
+    last.x, last.y = p.x, p.y
+  end
 
   local fire, why = hazards.standing_in(c)
   if why then return unread_scan(task, c, "couldn't check the ground under me for acid or fire: " .. why) end
