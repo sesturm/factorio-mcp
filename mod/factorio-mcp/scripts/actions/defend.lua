@@ -101,6 +101,29 @@ local function where_of(e)
   return name .. where
 end
 
+-- Why a walk failed, as a short fixed public reason. The walker's own text
+-- (walk.step's {failed = ...}, or approach.ensure's detail around it) can
+-- name positions taken from an enemy the character no longer sees, so it is
+-- never passed on; a text not matched here is "walk failed", not "no path".
+local WALK_REASONS = {
+  { "the pathfinder stayed busy", "pathfinder busy" },
+  { "the pathfinder didn't answer", "timed out" },
+  { "gave up after walking", "timed out" },
+  { "got stuck at", "blocked" },
+  { "the pathfinder found no path", "no path" },
+  { "the pathfinder's path didn't lead to the goal", "no path" },
+}
+local function walk_reason(text)
+  if type(text) ~= "string" then return "walk failed" end
+  text = text:gsub("^couldn't get in range: ", "")
+  for _, m in ipairs(WALK_REASONS) do
+    if text:sub(1, #m[1]) == m[1] then return m[2] end
+  end
+  -- approach.ensure's exploration rule (vision.check_walk_goal)
+  if text:find(" is unexplored", 1, true) then return "unexplored ground" end
+  return "walk failed"
+end
+
 -- Unreachable targets as supply_warning events. The event ring is shared by
 -- every companion, so a duty pushes at most one such event per retry window
 -- (SERVICE_RETRY_TICKS). Each target that couldn't be reached waits in
@@ -237,13 +260,26 @@ local function prune(def, task)
   end
   local area = (task.radius + 8) ^ 2
   for key, w in pairs(def.warned_unreachable or {}) do
-    local keep = false
-    pcall(function()
-      keep = w.entity.valid == true and (not w.enemy or dist_sq(w.entity.position, def.anchor) <= area)
-    end)
-    if not keep then
-      def.warned_unreachable[key] = nil
-      unqueue_unreachable(def, key)
+    if type(w) ~= "table" then
+      -- a marker saved by an older mod (`true`): rebuilt from its waiting
+      -- entry, so a warning still owed is not lost; without one it goes
+      w = nil
+      for _, p in ipairs(def.unreachable_pending or {}) do
+        if p.key == key then w = { entity = p.entity, enemy = p.enemy } end
+      end
+      def.warned_unreachable[key] = w
+    end
+    if w then
+      local keep = false
+      pcall(function()
+        keep = w.entity.valid == true and (not w.enemy or dist_sq(w.entity.position, def.anchor) <= area)
+      end)
+      if not keep then
+        def.warned_unreachable[key] = nil
+        -- an enemy's entry goes with it; an upkeep target's entry stays
+        -- while the target is valid (drop_invalid_unreachable drops the rest)
+        if w.enemy then unqueue_unreachable(def, key) end
+      end
     end
   end
 end
@@ -333,7 +369,7 @@ local function engage(task, c, def)
       def.warned_unreachable = def.warned_unreachable or {}
       if not def.warned_unreachable[key] then
         def.warned_unreachable[key] = { entity = enemy, enemy = true }
-        queue_unreachable(def, c, key, enemy, tostring(r.detail or "no path"), true)
+        queue_unreachable(def, c, key, enemy, walk_reason(r.failed), true)
         flush_unreachable(def)
       end
       skip_for_now(def, "enemy", enemy)
@@ -367,7 +403,7 @@ local function service(task, c, def)
     def.warned_unreachable = def.warned_unreachable or {}
     if not def.warned_unreachable[key] then
       def.warned_unreachable[key] = { entity = target }
-      local why = tostring(reached.detail or "no path")
+      local why = walk_reason(reached.detail)
       pcall(chat.say, { text = string.format("I can't reach the %s (%s) — I'll try again in %d s",
         where_of(target), why, math.floor(SERVICE_RETRY_TICKS / 60)) })
       -- the event goes out with flush_unreachable (rate-limited, combined),

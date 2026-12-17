@@ -155,6 +155,10 @@ local function character(contents)
   return c
 end
 
+local function walker_no_path(goal)
+  return string.format("the pathfinder found no path — (%.1f, %.1f) is 20 tiles away; water, cliffs or buildings "
+    .. "may block every way (an island?). Try a goal on this side, or walk in shorter legs", goal.x, goal.y)
+end
 local approached = {}
 local unreachable = {}
 local function approaches_to(x, y)
@@ -183,7 +187,9 @@ package.loaded["scripts.actions.approach"] = {
     approached[#approached + 1] = { x = pos.x, y = pos.y }
     if (ch.position.x - pos.x) ^ 2 + (ch.position.y - pos.y) ^ 2 <= reach * reach then return "ok" end
     for _, u in ipairs(unreachable) do
-      if u.x == pos.x and u.y == pos.y then return { status = "failed", detail = "couldn't get in range: no path" } end
+      if u.x == pos.x and u.y == pos.y then
+        return { status = "failed", detail = "couldn't get in range: " .. (u.why or walker_no_path(pos)) }
+      end
     end
     if (ch.position.x - pos.x) ^ 2 + (ch.position.y - pos.y) ^ 2 > reach * reach then
       ch.position = { x = pos.x + reach - 1, y = pos.y }
@@ -192,8 +198,10 @@ package.loaded["scripts.actions.approach"] = {
   end,
 }
 package.loaded["scripts.equipment"] = { current_gun = function() return "pistol" end }
--- walk toward an enemy (#87): a goal listed in unreachable_enemies fails like
--- the pathfinder's "no path"; every begin is recorded
+-- walk toward an enemy (#87): a goal listed in unreachable_enemies fails the
+-- way walk.step does, {failed = <walker text>}; the text is the walker's
+-- "no path" one (it names the goal's position) unless the entry gives `why`;
+-- every begin is recorded
 local walks = {}
 local unreachable_enemies = {}
 package.loaded["scripts.actions.walk"] = {
@@ -201,7 +209,7 @@ package.loaded["scripts.actions.walk"] = {
   step = function(w)
     for _, u in ipairs(unreachable_enemies) do
       if w.goal and u.x == w.goal.x and u.y == w.goal.y then
-        return { status = "failed", detail = "couldn't find a path" }
+        return { failed = u.why or walker_no_path(w.goal) }
       end
     end
     return "arrived"
@@ -779,6 +787,64 @@ do -- the warning names no position the character can't see at that moment
     "unreachable enemy out of sight: named without its position (" .. all .. ")")
   _G.enemies_visible = false
   unreachable_enemies = {}
+end
+
+-- --------------------------------------------- second review round on #87 (PR #93)
+do -- the walker's failure is named by a short fixed reason, never its raw text
+  local cases = {
+    { why = "the pathfinder stayed busy — (20.0, 0.0) is 20 tiles away", want = "pathfinder busy" },
+    { why = "the pathfinder didn't answer — (20.0, 0.0) is 20 tiles away", want = "timed out" },
+    { why = "gave up after walking 30 s, at (5.0, 0.0), still 15.0 tiles from the target", want = "timed out" },
+    { why = "got stuck at (5.0, 0.0), still 15.0 tiles from the target (not moving)", want = "blocked" },
+    { why = "the pathfinder's path didn't lead to the goal — (20.0, 0.0)", want = "no path" },
+    { why = nil, want = "no path" },
+    { why = "something new (20.0, 0.0)", want = "walk failed" },
+  }
+  for _, case in ipairs(cases) do
+    _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}
+    _G.enemies_visible = true
+    unreachable_enemies = { { x = 20, y = 0, why = case.why } }
+    character({})
+    with_ammo(10)
+    local b = biter(20, 0)
+    local task = guard(1)
+    b.hidden = true -- out of sight when the walk fails: no position anywhere
+    guard(1, task)
+    local all = events_text()
+    check(has(all, "I couldn't reach the small-biter (" .. case.want .. ")") and not has(all, "20.0"),
+      "walker reason '" .. tostring(case.why) .. "': named as '" .. case.want .. "' (" .. all .. ")")
+    _G.enemies_visible = false
+    unreachable_enemies = {}
+  end
+end
+
+do -- the upkeep path maps the approach's failure the same way
+  _G.said, approached, unreachable, pushed = nil, {}, {
+    { x = 14, y = 0, why = "got stuck at (9.0, 0.0), still 5.0 tiles from the target (not moving)" } }, {}
+  character({ packs(5), { name = "firearm-magazine", count = 20 } })
+  turret(14, 0)
+  local task = guard(300)
+  defend.stop(task)
+  local all = events_text()
+  check(has(all, "I couldn't reach the gun-turret at (14.0, 0.0) (blocked)") and not has(all, "9.0"),
+    "unreachable turret: event names the mapped reason (" .. all .. ")")
+  check(has(_G.said, "(blocked)") and not has(_G.said, "9.0"),
+    "unreachable turret: chat names the mapped reason (" .. tostring(_G.said) .. ")")
+end
+
+do -- legacy state from the previous mod: a `true` marker keeps its waiting warning
+  _G.said, approached, unreachable, pushed = nil, {}, {}, {}
+  character({})
+  local t = turret(14, 0, nil, 50)
+  local task = { radius = 16, center = { x = 0, y = 0 } }
+  defend.start(task)
+  task._def.warned_unreachable = { [t.unit_number] = true }
+  task._def.unreachable_pending = { { key = t.unit_number, entity = t,
+    text = "I couldn't reach the gun-turret at (14.0, 0.0) (no path)" } }
+  task._def.unreachable_event_until = game.tick + 600
+  guard(700, task)
+  check(has(events_text(), "I couldn't reach the gun-turret at (14.0, 0.0)"),
+    "legacy marker: the owed warning still goes out (" .. events_text() .. ")")
 end
 
 if failures > 0 then
