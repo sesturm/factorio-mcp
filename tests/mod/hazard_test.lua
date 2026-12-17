@@ -997,116 +997,80 @@ do -- (3) fresh puddles landing on a companion that stands still never count: th
   check(st == "done", "fresh puddles: the wait job finishes, no cap (" .. tostring(detail) .. ")")
 end
 
-do -- (3) the runner moved on, then a fresh puddle lands there: no re-entry either
-  reset(0.5, 0.5)
-  acid(0.5, 0.5)
-  local id = enqueue({ type = "wait_until", need = 20 * 60 })
-  local seen, spat, next_spit = 0, 1, nil
-  for _ = 1, 20 * 60 + 200 do
+-- a runner that puts the character back into the same puddle after every
+-- step-out, `n` times at most; runs until the n + 1 step-outs are done (or
+-- the job ends) and returns how many step-outs there are in all
+local function walk_back(id, n, max_ticks)
+  local seen, back = #event_texts("stepped_out"), 0
+  local want = seen + n + 1
+  for _ = 1, max_ticks or 6000 do
     run(1)
-    local n = #event_texts("stepped_out")
-    if n > seen then
-      seen = n
-      next_spit = game.tick + 120
-    end
-    if next_spit and game.tick >= next_spit and spat < 8 then
-      c.position = { x = c.position.x + 1, y = c.position.y } -- moved a tile, onto clean ground
-      acid(c.position.x, c.position.y)
-      spat, next_spit = spat + 1, nil
-    end
-    if status_of(id) ~= "pending" then break end
-  end
-  local st, detail = status_of(id)
-  check(spat == 8 and seen == 8, "moved, then fresh puddles: 8 step-outs (" .. spat .. ", " .. seen .. ")")
-  check(st == "done", "moved, then fresh puddles: no cap (" .. tostring(detail) .. ")")
-end
-
-do -- (3) standing still while the same fire keeps reaching it, and a felt hit 2.01 tiles off it: never capped
-  reset(0.5, 0.5)
-  local puddle = acid(0.5, 0.5)
-  local id = enqueue({ type = "defend_area", center = { x = 0.5, y = 0.5 }, need = 20 * 60 })
-  local seen, cycles, next_at, phase = 0, 0, nil, nil
-  for _ = 1, 40 * 60 do
-    run(1)
-    local n = #event_texts("stepped_out")
-    if n > seen then
-      seen = n
-      next_at = game.tick + 60
-    end
-    if next_at and game.tick >= next_at then
-      next_at = nil
-      if phase == "hit" then
-        -- a felt hit right where it stands, 2.01 tiles from the fire it just left
-        local fp = puddle.position
-        local dx, dy = c.position.x - fp.x, c.position.y - fp.y
-        local d = math.sqrt(dx * dx + dy * dy)
-        c.position = { x = fp.x + dx / d * 2.01, y = fp.y + dy / d * 2.01 }
-        damage("acid", { source = puddle })
-        phase = nil
-      elseif cycles < 8 then
-        -- the spitter feeds the same puddle until it reaches the character again
-        puddle.position = { x = c.position.x, y = c.position.y }
-        cycles, phase = cycles + 1, "hit"
+    local k = #event_texts("stepped_out")
+    if k > seen then
+      seen = k
+      if status_of(id) == "pending" and back < n then
+        back = back + 1
+        c.position = { x = 0.5, y = 0.5 } -- back into the same puddle
       end
     end
-    if status_of(id) ~= "pending" then break end
+    if status_of(id) ~= "pending" or seen >= want then break end
   end
-  local st, detail = status_of(id)
-  check(cycles == 8 and seen >= 15, "still, same fire: 8 rounds, a step-out for each fire and hit (" .. cycles .. ", "
-    .. seen .. ")")
-  check(st == "done", "still, same fire: never capped (" .. tostring(detail) .. ")")
+  return seen
 end
 
-do -- (3) a step that ended at the edge, then the runner walks 0.15 back into the same fire: counted
-  reset(0.5, 0.4)
-  local puddle = acid(0.5, 0.5)
-  local id = enqueue({ type = "wait_until", need = 100000 })
-  local seen, armed = 0, true
-  for _ = 1, 6000 do
-    run(1)
-    if armed and dist(c.position, puddle.position) >= 1.25 then
-      engine_blocked, armed = true, false -- the way closes right at the edge: the step ends there
-    end
-    local n = #event_texts("stepped_out")
-    if n > seen then
-      seen, engine_blocked = n, false
-      if status_of(id) == "pending" then
-        c.position = { x = c.position.x, y = c.position.y + 0.15 } -- the runner walks it back in
-        armed = true
-      end
-    end
-    if status_of(id) ~= "pending" then break end
-  end
-  engine_blocked = false
-  local st, detail = status_of(id)
-  check(st == "failed" and has(detail, "stopped after 5 re-entries"),
-    "short walk-back: capped after 5 re-entries (" .. tostring(detail) .. ")")
-  check(seen == 6, "short walk-back: the first step plus 5 re-entries (" .. seen .. ")")
-  check(hazards.standing_in(c) == nil, "short walk-back: outside the fire when it fails")
-end
-
-do -- (3) a runner that walks back into the same puddle: stops after 5 re-entries, outside the fire
+do -- (3) a runner that keeps walking back into the same puddle: fails after the 13th detection, outside the fire
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   local id = enqueue({ type = "wait_until", need = 100000 })
-  local seen = 0
-  for _ = 1, 3000 do
-    run(1)
-    local n = #event_texts("stepped_out")
-    if n > seen then
-      seen = n
-      if status_of(id) == "pending" then
-        game.tick = game.tick + 30
-        c.position = { x = 0.5, y = 0.5 } -- the runner walks it back into the same puddle
-      end
-    end
-    if status_of(id) ~= "pending" then break end
-  end
+  local seen = walk_back(id, 100)
   local st, detail = status_of(id)
-  check(st == "failed" and has(detail, "stopped after 5 re-entries"),
-    "again and again: fails after 5 re-entries (" .. tostring(detail) .. ")")
-  check(seen == 6, "again and again: the first step plus 5 re-entries, the last one walked out too (" .. seen .. ")")
+  check(st == "failed" and has(detail, "standing in spitter acid again and again: stepped out 12 times in")
+    and has(detail, "; stopped (out at"), "again and again: fails after 12 step-outs (" .. tostring(detail) .. ")")
+  check(seen == 13, "again and again: the 13th step-out still happens (" .. seen .. ")")
   check(out_of_acid(c.position) and hazards.standing_in(c) == nil, "again and again: outside the fire when it fails")
+  local last = event_texts("stepped_out")[seen]
+  check(has(last, "stops"), "again and again: the last stepped_out event says the job stops")
+end
+
+do -- (3) the window slides: 12 step-outs, a pause of 61 s, then more: no failure
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "wait_until", need = 100000 })
+  local seen = walk_back(id, 11) -- the first step plus 11 walk-backs: 12
+  check(seen == 12 and status_of(id) == "pending", "window: 12 step-outs, the job goes on (" .. seen .. ")")
+  run(61 * 60)
+  c.position = { x = 0.5, y = 0.5 }
+  seen = walk_back(id, 5)
+  check(seen == 18 and status_of(id) == "pending", "window: 6 more after the pause, still no failure ("
+    .. seen .. ", " .. tostring(select(2, status_of(id))) .. ")")
+  tasks.cancel({ task_id = id })
+  run(2)
+end
+
+do -- (3) cancel or respawn during the window: no crash, the count goes with the job
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local id = enqueue({ type = "wait_until", need = 100000 })
+  walk_back(id, 5)
+  c.position = { x = 0.5, y = 0.5 }
+  run(3) -- a step under way
+  local ok = pcall(tasks.cancel, { task_id = id })
+  run(5)
+  check(ok and status_of(id) == "cancelled", "cancel mid-window: cancelled (" .. tostring(status_of(id)) .. ")")
+  check(c.walking_state == nil or not c.walking_state.walking, "cancel mid-window: the character stands")
+
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  id = enqueue({ type = "wait_until", need = 100000 })
+  walk_back(id, 5)
+  c.position = { x = 0.5, y = 0.5 }
+  run(3)
+  c.unit_number = 2 -- a new body, mid-step
+  local ok2 = pcall(run, 60)
+  check(ok2 and status_of(id) == "pending" and out_of_acid(c.position),
+    "respawn mid-window: the new body steps out, the job goes on (" .. tostring(select(2, status_of(id))) .. ")")
+  tasks.cancel({ task_id = id })
+  run(2)
 end
 
 do -- (5) standing on a rail (no collision with a character): a belt inside its box is not crossed
