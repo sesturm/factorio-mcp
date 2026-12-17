@@ -44,7 +44,8 @@ function M.start(task)
   for _, map in ipairs({ task.fuel or {}, task.ammo or {} }) do
     for key, n in pairs(map) do
       -- handed out from the main inventory only (#64)
-      local have = items.count_main(c, key)
+      local have, unread = items.count_main(c, key)
+      if not have then error(string.format("can't check the %s I carry: %s", key, unread)) end
       if have < n then
         local kept = items.kept_note(c, key)
         error(string.format("I carry %d %s%s, not %d%s", have, key, kept and " in my main inventory" or "", n,
@@ -88,15 +89,14 @@ local function move(c, inv, key, n)
 end
 
 -- why fewer than n went in: the carried amount (and what stays equipped),
--- or no room in the vehicle
+-- or no room in the vehicle; both when both apply
 local function short_note(c, key, put, n, have, no_room)
   if put >= n then return "" end
-  if put < math.min(n, have) then return " (" .. no_room .. ")" end
-  if have < n then
-    local kept = items.kept_note(c, key)
-    return string.format(" (I only had %d%s)", have, kept and ("; " .. kept) or "")
-  end
-  return " (" .. no_room .. ")"
+  local why = {}
+  if put < math.min(n, have) then why[#why + 1] = no_room end
+  local short = items.shortfall_note(c, key, have, n)
+  if short then why[#why + 1] = short end
+  return " (" .. table.concat(why, "; ") .. ")"
 end
 
 local function load_items(c, car, task, sv)
@@ -105,7 +105,11 @@ local function load_items(c, car, task, sv)
     local inv = nil
     pcall(function() inv = car.get_fuel_inventory() end)
     if not inv then sv.loaded = table.concat(parts, ", "); return "the " .. car.name .. " burns no fuel" end
-    local have = items.count_main(c, key)
+    local have, unread = items.count_main(c, key)
+    if not have then
+      sv.loaded = table.concat(parts, ", ")
+      return string.format("can't hand out %s: %s", key, unread)
+    end
     local put = move(c, inv, key, math.min(n, have))
     sv.moved = (sv.moved or 0) + put
     parts[#parts + 1] = string.format("fuel %d %s%s", put, key, short_note(c, key, put, n, have, "no room for more"))
@@ -115,7 +119,11 @@ local function load_items(c, car, task, sv)
     pcall(function() inv = car.get_inventory(defines.inventory.car_ammo) end)
     if not inv then pcall(function() inv = car.get_inventory(defines.inventory.spider_ammo) end) end
     if not inv then sv.loaded = table.concat(parts, ", "); return "the " .. car.name .. " has no ammo slots" end
-    local have = items.count_main(c, key)
+    local have, unread = items.count_main(c, key)
+    if not have then
+      sv.loaded = table.concat(parts, ", ")
+      return string.format("can't hand out %s: %s", key, unread)
+    end
     local put = move(c, inv, key, math.min(n, have))
     sv.moved = (sv.moved or 0) + put
     parts[#parts + 1] = string.format("ammo %d %s%s", put, key, short_note(c, key, put, n, have, "no fitting slot/room"))
@@ -123,6 +131,7 @@ local function load_items(c, car, task, sv)
   sv.loaded = table.concat(parts, ", ")
   return nil
 end
+M.load_items = load_items
 
 local function health(car)
   local hp, max = nil, nil

@@ -110,13 +110,23 @@ function M.main_inventory(c)
   return nil
 end
 
--- How many of `key` the character can hand out (main inventory only).
-function M.count_main(c, key)
-  local main = M.main_inventory(c)
-  if not main then return 0 end
-  local n = 0
-  pcall(function() n = M.count(main, key) end)
+-- Why a hand-out count is missing: an unread inventory is not an empty one.
+M.MAIN_UNREADABLE = "I can't read my main inventory"
+
+-- How many of `key` are in the inventory `inv`, or nil and the reason when
+-- it can't be read or counted (callers refuse or hold, never assume 0).
+function M.count_in(inv, key)
+  if not inv then return nil, M.MAIN_UNREADABLE end
+  local ok, n = pcall(M.count, inv, key)
+  if not ok or type(n) ~= "number" then return nil, M.MAIN_UNREADABLE end
   return n
+end
+
+-- How many of `key` the character can hand out (main inventory only), or
+-- nil and the reason when its main inventory can't be read. 0 means it is
+-- really not there.
+function M.count_main(c, key)
+  return M.count_in(M.main_inventory(c), key)
 end
 
 -- Remove up to `n` of `key` from the main inventory (after they went
@@ -154,6 +164,22 @@ function M.kept_note(c, key)
   if total == 0 then return nil end
   return string.format("%d more %s in my %s and %s not handed out", total, total == 1 and "is" or "are",
     table.concat(where, " and "), total == 1 and "is" or "are")
+end
+
+-- "I only had 20; 10 more are in my ammo slots and are not handed out" when
+-- the main inventory held fewer of `key` than `wanted` (`have` of them), else
+-- nil. Reported alongside any other limit (a full destination), never instead.
+function M.shortfall_note(c, key, have, wanted)
+  if have >= wanted then return nil end
+  local kept = M.kept_note(c, key)
+  return string.format("I only had %d", have) .. (kept and ("; " .. kept) or "")
+end
+
+-- An entity's name for a message; "target" when it has none to read.
+function M.entity_label(e)
+  local ok, name = pcall(function() return e.name end)
+  if ok and type(name) == "string" and name ~= "" then return name end
+  return "target"
 end
 
 -- Move up to `count` of `key` from a character's main inventory into `dst`,

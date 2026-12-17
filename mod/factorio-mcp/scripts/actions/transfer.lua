@@ -179,17 +179,18 @@ function M.insert.tick(task)
 
   -- handed out from the main inventory only: equipped guns, ammo, armor and
   -- trash stay with the character (#64)
+  local label = items.entity_label(e)
   local main = items.main_inventory(c)
   if not main then
     return { status = "failed",
-      detail = "couldn't insert anything into the " .. e.name .. " — I can't read my main inventory" }
+      detail = "couldn't insert anything into the " .. label .. " — " .. items.MAIN_UNREADABLE }
   end
   local moved, problems, total = {}, {}, 0
   for _, it in ipairs(task._items) do
-    local have = items.count(main, it.name)
-    local n = math.min(it.count, have)
+    local have, unread = items.count_in(main, it.name)
+    local n = math.min(it.count, have or 0)
     local inserted = 0
-    if n > 0 then
+    if have and n > 0 then
       if BELTS[e.type] then
         inserted = belt_insert(e, items.spec(it.name, n))
         if inserted > 0 then
@@ -201,17 +202,24 @@ function M.insert.tick(task)
       end
     end
     total = total + inserted
-    local kept = inserted < it.count and n < it.count and items.kept_note(c, it.name) or nil
-    if inserted >= it.count then
+    -- every limit that applied: a full destination and a main-inventory
+    -- shortfall (with what stays equipped) are both named
+    local short = have and inserted < it.count and items.shortfall_note(c, it.name, have, it.count) or nil
+    if not have then
+      problems[#problems + 1] = string.format("%s not inserted (%s)", it.name, unread)
+    elseif inserted >= it.count then
       moved[#moved + 1] = string.format("%d %s", inserted, it.name)
     elseif inserted > 0 then
-      local why = inserted < n and ("the " .. e.name .. " wouldn't take more")
-        or string.format("I only had %d", have) .. (kept and ("; " .. kept) or "")
-      moved[#moved + 1] = string.format("%d of %d %s (%s)", inserted, it.count, it.name, why)
+      local why = {}
+      if inserted < n then why[#why + 1] = "the " .. label .. " wouldn't take more" end
+      if short then why[#why + 1] = short end
+      moved[#moved + 1] = string.format("%d of %d %s (%s)", inserted, it.count, it.name, table.concat(why, "; "))
     elseif have == 0 then
+      local kept = items.kept_note(c, it.name)
       problems[#problems + 1] = "I have no " .. it.name .. (kept and (" in my main inventory (" .. kept .. ")") or "")
     else
-      problems[#problems + 1] = "the " .. e.name .. " wouldn't accept " .. it.name
+      problems[#problems + 1] = "the " .. label .. " wouldn't accept " .. it.name
+        .. (short and (" (" .. short .. ")") or "")
     end
   end
 
@@ -219,13 +227,13 @@ function M.insert.tick(task)
     return {
       status = "failed",
       detail = string.format("couldn't insert anything into the %s — %s",
-        e.name, table.concat(problems, "; ")),
+        label, table.concat(problems, "; ")),
     }
   end
   local extra = #problems > 0 and ("; " .. table.concat(problems, "; ")) or ""
   return {
     status = "done",
-    detail = string.format("inserted %s into the %s%s", table.concat(moved, ", "), e.name, extra),
+    detail = string.format("inserted %s into the %s%s", table.concat(moved, ", "), label, extra),
   }
 end
 

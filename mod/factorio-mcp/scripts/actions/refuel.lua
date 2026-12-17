@@ -108,8 +108,22 @@ function M.tick(task)
       return nil
     end
     rf.warned_empty = false
-    -- handed out from the main inventory only, never the trash slots (#64)
-    local n = math.min(items.count_main(c, fuel), TOP_UP_COUNT)
+    -- handed out from the main inventory only, never the trash slots (#64);
+    -- an unreadable count is not an empty one: hold and say why, once
+    local have, unread = items.count_main(c, fuel)
+    if not have then
+      if not rf.warned_unreadable then
+        rf.warned_unreadable = true
+        local text = string.format("I can't hand out %s: %s. I'll keep trying.", fuel, unread)
+        pcall(chat.say, { text = text })
+        pcall(events.push, "supply_warning", text)
+      end
+      rf.target = nil
+      task._approach = nil
+      return nil
+    end
+    rf.warned_unreadable = nil
+    local n = math.min(have, TOP_UP_COUNT)
     local inserted = 0
     if n > 0 then
       pcall(function() inserted = target.burner.inventory.insert({ name = fuel, count = n }) end)

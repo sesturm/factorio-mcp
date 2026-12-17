@@ -1633,8 +1633,9 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Move items from your inventory into the entity at x,y (walks within reach). "
           "Belt tiles too: the items land on that tile's own lanes, up to 8 per tile. Only your main inventory "
-          "is handed out: equipped gun ammo, guns, armor and trash stay with you, and a shortfall says how many "
-          "of the item are still there.")
+          "is handed out (mod 0.5.0+; older mods may also take from your ammo slots, armor and trash): equipped "
+          "gun ammo, guns, armor and trash stay with you, and a shortfall says how many of the item are still "
+          "there.")
     async def insert_items(x: Coord, y: Coord, items: Items, optional: Annotated[bool, Field(description="true: if this fails, the jobs queued after it still run (e.g. a fuel top-up)")] = False,
                            wait_s: WaitS = None, replace: Replace = False) -> str:
         return await run_job({"type": "insert", "target": {"x": x, "y": y}, "items": items}, wait_s, replace, optional)
@@ -2205,7 +2206,8 @@ def register(app: MCPServer, game: Game) -> None:
                               "vehicle_weapon": vehicle_weapon}, 0, True)
 
     @tool("Service a vehicle (car, tank, locomotive...): fuel and ammo from your main inventory into it (your "
-          "equipped gun ammo, armor and trash are never handed out), and repair it "
+          "equipped gun ammo, armor and trash are never handed out; mod 0.5.0+, older mods may also take from "
+          "your ammo slots), and repair it "
           "with repair packs. Without x, y: the vehicle you sit in, else ours within 10 tiles. Walks within reach; "
           "fuel and ammo also go in from the driver's seat; repairing is done on foot — a driver gets out, repairs "
           "to full (or until the packs run out) and gets back in. A vehicle left below full health (no packs, packs "
@@ -2361,7 +2363,7 @@ def register(app: MCPServer, game: Game) -> None:
         return "\n".join(lines) + "\n" + await run_job(task, wait_s, replace)
 
     @tool("Persistent job: keep burner machines around a point fuelled from your main inventory (never the "
-          "trash slots) until cancelled. "
+          "trash slots; mod 0.5.0+, older mods may also take from the trash) until cancelled. "
           "Replaces your current jobs.")
     async def keep_fueled(x: float | None = None, y: float | None = None, radius: Annotated[float, Field(ge=5, le=40)] = 24,
                           fuel: str | None = None) -> str:
