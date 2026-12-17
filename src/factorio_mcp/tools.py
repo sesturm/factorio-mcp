@@ -571,7 +571,9 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Your character's position, inventory, equipment and jobs, plus what it knows around it: players and other "
           "agent characters in view, resource patches and trees on explored ground, your force's buildings with "
-          "status counts, visible enemies, research, power and top production.")
+          "status counts, visible enemies, research, power and top production. Mod 0.5.0+: damaging ground fire "
+          "(spitter or worm acid, flames) within 8 tiles, enemy puddles only while visible, and a HAZARD line when you "
+          "stand in it.")
     async def look_around(radius: Annotated[float, Field(ge=5, le=150, description="tiles, default 40")] = 40) -> str:
         return fmt.state(await game.call("get_state", {"radius": radius}))
 
@@ -1293,7 +1295,9 @@ def register(app: MCPServer, game: Game) -> None:
         return chat_lines(msgs[-50:]) if msgs else f"No new chat (last id {r.get('last_id')})."
 
     @tool("Events since your last read (or since since_id): your jobs finishing or failing, your character attacked "
-          "or killed, research finished, supply warnings of duties.")
+          "or killed, research finished, supply warnings of duties. Mod 0.5.0+: an attack names the damage type and "
+          "cause (\"taking acid damage from the ground (spitter acid)\", an unseen or unknown cause says so), one "
+          "event per cause every 5 s; a job that stepped out of ground fire reports \"moved out of ...\".")
     async def get_events(since_id: Annotated[int | None, Field(ge=0)] = None) -> str:
         b = await game.bridge()
         r = await b.read_events(since_id)

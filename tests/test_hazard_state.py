@@ -1,0 +1,58 @@
+"""look_around's ground-fire line (#96): a character standing in spitter acid
+gets a HAZARD line, nearby puddles a count with the nearest, and a scan that
+couldn't be read says so instead of staying silent."""
+
+from factorio_mcp.format import state
+
+
+def base(**over):
+    s = {"companion": {"name": "Tim", "position": {"x": 0.5, "y": 0.5}, "health": 120, "inventory": {},
+                       "queue_length": 0},
+         "enemies": {"spawners": 0}}
+    s.update(over)
+    return s
+
+
+def test_standing_in_acid_is_a_hazard_line():
+    text = state(base(hazards={
+        "radius": 8, "count": 3, "nearest_distance": 0,
+        "standing_in": {"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 0.5, "y": 0.5},
+        "fires": [{"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 0.5, "y": 0.5, "distance": 0},
+                  {"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 3, "y": 0.5, "distance": 2.5},
+                  {"name": "acid-splash-fire-worm-small", "label": "worm acid", "x": 5, "y": 0.5, "distance": 4.5}]}))
+    assert "HAZARD: standing in spitter acid at (0.5, 0.5); 3 acid puddles within 8 tiles." in text
+
+
+def test_nearby_puddles_without_standing_in_them():
+    text = state(base(hazards={
+        "radius": 8, "count": 2, "nearest_distance": 2.5,
+        "fires": [{"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 3, "y": 0.5, "distance": 2.5},
+                  {"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 6, "y": 0.5, "distance": 5.5}]}))
+    assert "Acid puddles within 8 tiles: 2 (nearest 2.5 tiles, spitter acid at (3, 0.5))." in text
+    assert "HAZARD" not in text
+
+
+def test_flames_are_ground_fire_not_acid():
+    text = state(base(hazards={
+        "radius": 8, "count": 2, "nearest_distance": 1.5,
+        "fires": [{"name": "fire-flame", "label": "fire", "x": 2, "y": 0.5, "distance": 1.5},
+                  {"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 6, "y": 0.5, "distance": 5.5}]}))
+    assert "Ground fires within 8 tiles: 2 (nearest 1.5 tiles, fire at (2, 0.5))." in text
+
+
+def test_one_puddle_is_singular():
+    text = state(base(hazards={
+        "radius": 8, "count": 1, "nearest_distance": 0,
+        "standing_in": {"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 0.5, "y": 0.5},
+        "fires": [{"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 0.5, "y": 0.5, "distance": 0}]}))
+    assert "HAZARD: standing in spitter acid at (0.5, 0.5); 1 acid puddle within 8 tiles." in text
+
+
+def test_unreadable_scan_is_reported():
+    text = state(base(hazards={"radius": 8, "unreadable": "the ground couldn't be scanned for fire"}))
+    assert "Ground fire within 8 tiles: unknown (the ground couldn't be scanned for fire)." in text
+
+
+def test_no_hazards_no_line():
+    text = state(base())
+    assert "HAZARD" not in text and "puddle" not in text and "Ground fire" not in text

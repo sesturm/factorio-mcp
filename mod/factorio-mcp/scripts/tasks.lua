@@ -18,6 +18,7 @@ local build_plan = require("scripts.actions.build_plan")
 local deconstruct = require("scripts.actions.deconstruct")
 local fight = require("scripts.actions.fight")
 local configure = require("scripts.actions.configure")
+local step_out = require("scripts.actions.step_out")
 
 local M = {}
 
@@ -364,6 +365,19 @@ local function step_lane(name, l)
       finish(task, "failed", clean(err))
       return
     end
+  end
+
+  -- Standing in ground fire (spitter acid): step out before the job acts
+  -- (#96); the runner waits while the character walks clear.
+  local gok, guard = pcall(step_out.guard, task, companion.get())
+  if not gok then
+    finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard))
+    return
+  elseif guard == "hold" then
+    return
+  elseif type(guard) == "table" then
+    finish(task, guard.status, guard.detail)
+    return
   end
 
   local ok, result = pcall(runners[task.type].tick, task)

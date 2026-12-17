@@ -1,0 +1,286 @@
+-- Step out of ground fire before a job acts (#96). A character placing
+-- turrets, inserting ammo, waiting or on defend duty doesn't move by itself,
+-- so it used to stand in spitter acid until it died. tasks.lua calls
+-- M.guard right before every runner tick (rule A.1: checked at the moment of
+-- action); movement jobs (walk_to, drive_to, follow_player) and drivers are
+-- left alone. While the character stands in a fire, the runner is held and
+-- the character walks (normal walking, no teleport) to the nearest tile that
+--   * has no fire within hazards.CLEAR_RADIUS,
+--   * is known ground a character can stand on (no water, nothing solid),
+--   * isn't covered by one of our own entities (belts and ghosts included),
+--   * is no closer to the nearest visible enemy than where it stands, and
+--     has no more visible enemies around it,
+-- preferring tiles that keep the job's target within reach. The step is
+-- bounded (STEP_TICKS from the first sight of the fire); without a tile, or
+-- when the step doesn't finish in time, the job fails with the reason. The
+-- runner resumes where it left off once the character is out.
+local hazards = require("scripts.hazards")
+local walk = require("scripts.actions.walk")
+local vision = require("scripts.vision")
+local events = require("scripts.events")
+local companion = require("scripts.companion")
+
+local M = {}
+
+M.SEARCH_RADIUS = 8
+M.STEP_TICKS = 5 * 60
+local ARRIVE_WITHIN = 0.3
+local MAX_UNREAD_TICKS = 3      -- an unreadable ground check holds this often, then the job fails
+local ENEMY_RADIUS = 40         -- the nearest visible enemy is looked for this far out
+local CROWD_RADIUS = 12         -- "more enemies around": counted this far from a tile
+local ENEMY_TYPES = { "unit", "unit-spawner", "turret", "spider-unit", "segmented-unit" }
+-- jobs that move the character themselves
+M.EXEMPT = { walk_to = true, drive_to = true, follow_player = true }
+-- our things that are no footprint to keep off (they move, or are no building)
+local NOT_FOOTPRINT = { character = true, ["character-corpse"] = true, fire = true, sticker = true, stream = true,
+  projectile = true, ["construction-robot"] = true, ["logistic-robot"] = true, ["combat-robot"] = true,
+  ["item-entity"] = true, ["smoke-with-trigger"] = true }
+
+local function dist_sq(a, b)
+  local dx, dy = a.x - b.x, a.y - b.y
+  return dx * dx + dy * dy
+end
+
+local function failed(detail) return { status = "failed", detail = detail } end
+
+local function body_id(c)
+  local id
+  pcall(function() id = c.unit_number end)
+  return id
+end
+
+-- The job's map target, if it has one ({x, y} in position, target or center).
+local function job_target(task)
+  for _, k in ipairs({ "position", "target", "center" }) do
+    local t = task[k]
+    if type(t) == "table" and type(t.x) == "number" and type(t.y) == "number" then return t end
+  end
+  return nil
+end
+
+-- Visible enemies around pos, or nil and why they couldn't be read.
+local function visible_enemies(c, pos)
+  local ok, list = pcall(function()
+    return c.surface.find_entities_filtered({ position = pos, radius = ENEMY_RADIUS + M.SEARCH_RADIUS,
+      force = "enemy", type = ENEMY_TYPES })
+  end)
+  if not ok or type(list) ~= "table" then return nil, "the enemies around couldn't be read" end
+  local ok2, seen = pcall(vision.filter_visible, list, c.surface, c.force)
+  if not ok2 or type(seen) ~= "table" then return nil, "the enemies around couldn't be checked for visibility" end
+  local out = {}
+  for _, e in ipairs(seen) do
+    local okp, p = pcall(function() return e.position end)
+    if not okp or type(p) ~= "table" then return nil, "an enemy's position couldn't be read" end
+    out[#out + 1] = { x = p.x, y = p.y }
+  end
+  return out
+end
+
+local function crowd(enemies, pos)
+  local n, r2 = 0, CROWD_RADIUS * CROWD_RADIUS
+  for _, p in ipairs(enemies) do
+    if dist_sq(p, pos) <= r2 then n = n + 1 end
+  end
+  return n
+end
+
+local function nearest(enemies, pos)
+  local best, best_d
+  for _, p in ipairs(enemies) do
+    local d = dist_sq(p, pos)
+    if not best_d or d < best_d then best, best_d = p, d end
+  end
+  return best
+end
+
+-- Is one of our own entities (not a character, robot or fire) on the tile?
+-- An unreadable scan counts as occupied (fail safe).
+local function own_footprint(c, pos)
+  local h = 0.25
+  local ok, list = pcall(function()
+    return c.surface.find_entities_filtered({ area = { { pos.x - h, pos.y - h }, { pos.x + h, pos.y + h } },
+      force = c.force })
+  end)
+  if not ok or type(list) ~= "table" then return true end
+  for _, e in ipairs(list) do
+    local okt, t = pcall(function() return e.type end)
+    if not okt then return true end
+    if e ~= c and not NOT_FOOTPRINT[t] then return true end
+  end
+  return false
+end
+
+local function standable(c, pos)
+  local ok, fits = pcall(function()
+    return c.surface.can_place_entity({ name = "character", position = pos, force = c.force })
+  end)
+  return ok and fits == true
+end
+
+-- a fire within CLEAR_RADIUS of a tile reaches it (fire_at adds the margin
+-- to IN_RADIUS, the radius that counts as standing in a fire)
+local CLEAR_MARGIN = hazards.CLEAR_RADIUS - hazards.IN_RADIUS
+
+-- Every check a tile must pass, against the situation right now. `from` is
+-- where the character stood in the fire, `enemies` the visible enemies, so
+-- the direction and crowd rules compare with that.
+local function tile_ok(c, pos, fires, enemies, from, why)
+  if hazards.fire_at(fires, pos, CLEAR_MARGIN) then why.fire = why.fire + 1 return false end
+  local foe = nearest(enemies, from)
+  if foe and dist_sq(pos, foe) < dist_sq(from, foe) then why.enemy = why.enemy + 1 return false end
+  if crowd(enemies, pos) > crowd(enemies, from) then why.enemy = why.enemy + 1 return false end
+  local okk, known = pcall(vision.is_known, c.surface, c.force, pos)
+  if not (okk and known) then why.unknown = why.unknown + 1 return false end
+  if not standable(c, pos) then why.blocked = why.blocked + 1 return false end
+  if own_footprint(c, pos) then why.ours = why.ours + 1 return false end
+  return true
+end
+
+local function no_tile_text(why)
+  local parts = {}
+  for _, k in ipairs({ "fire", "enemy", "unknown", "blocked", "ours" }) do
+    if why[k] > 0 then
+      parts[#parts + 1] = why[k] .. " " .. ({ fire = "near fire", enemy = "toward or among enemies",
+        unknown = "unexplored", blocked = "water or blocked", ours = "our buildings" })[k]
+    end
+  end
+  return "no safe tile within " .. M.SEARCH_RADIUS .. " tiles" .. (#parts > 0 and (" (" .. table.concat(parts, ", ")
+    .. ")") or "")
+end
+
+-- The tile to step to, or nil and why. Tile centres within SEARCH_RADIUS,
+-- those keeping the job target in reach first, then the nearest.
+function M.safe_spot(task, c)
+  local pos = c.position
+  local fires, fwhy = hazards.fires(c, pos, M.SEARCH_RADIUS + hazards.CLEAR_RADIUS + 1)
+  if not fires then return nil, fwhy end
+  local enemies, ewhy = visible_enemies(c, pos)
+  if not enemies then return nil, ewhy end
+  local target = job_target(task)
+  local reach
+  pcall(function() reach = c.reach_distance end)
+  local cx, cy = math.floor(pos.x) + 0.5, math.floor(pos.y) + 0.5
+  local r = M.SEARCH_RADIUS
+  local cands = {}
+  for dx = -r, r do
+    for dy = -r, r do
+      local p = { x = cx + dx, y = cy + dy }
+      local d2 = dist_sq(p, pos)
+      if d2 <= r * r then
+        local in_reach = target and type(reach) == "number" and dist_sq(p, target) <= (reach - 0.5) ^ 2 or false
+        cands[#cands + 1] = { p = p, d2 = d2, reach = in_reach }
+      end
+    end
+  end
+  table.sort(cands, function(a, b)
+    if a.reach ~= b.reach then return a.reach end
+    return a.d2 < b.d2
+  end)
+  local why = { fire = 0, enemy = 0, unknown = 0, blocked = 0, ours = 0 }
+  for _, cand in ipairs(cands) do
+    if tile_ok(c, cand.p, fires, enemies, pos, why) then return cand.p end
+  end
+  return nil, no_tile_text(why)
+end
+
+-- The chosen tile is still good right now (re-checked every tick of the step).
+local function still_ok(c, s)
+  local fires = hazards.fires(c, s.spot, hazards.CLEAR_RADIUS + 2)
+  if not fires then return false end
+  local enemies = visible_enemies(c, c.position)
+  if not enemies then return false end
+  local why = { fire = 0, enemy = 0, unknown = 0, blocked = 0, ours = 0 }
+  return tile_ok(c, s.spot, fires, enemies, s.from, why)
+end
+
+local function plan(task, c, label, deadline)
+  local here = { x = c.position.x, y = c.position.y }
+  local spot, why = M.safe_spot(task, c)
+  if not spot then
+    task._hazard = nil
+    return failed(string.format("standing in %s at (%.1f, %.1f); %s", label, here.x, here.y, why))
+  end
+  local s = { label = label, spot = spot, from = here, walk = {}, deadline = deadline or game.tick + M.STEP_TICKS,
+    body = body_id(c) }
+  task._hazard = s
+  walk.begin(s.walk, c, spot, ARRIVE_WITHIN)
+  return nil
+end
+
+local function done(task, c, s)
+  task._hazard = nil
+  c.walking_state = { walking = false }
+  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) goes on",
+    companion.context(), s.label, c.position.x, c.position.y, tostring(task.id), tostring(task.type)),
+    { companion = companion.context(), job_id = task.id })
+  return nil
+end
+
+-- Returns nil (run the job's tick), "hold" (the character is stepping out;
+-- skip the runner this tick) or {status = "failed", detail = ...}.
+function M.guard(task, c)
+  if M.EXEMPT[task.type] then return nil end
+  if not (c and c.valid) then return nil end
+  local driving = false
+  pcall(function() driving = c.vehicle ~= nil end)
+  if driving then
+    task._hazard = nil
+    return nil
+  end
+  local s = task._hazard
+  -- a new body (death and respawn) starts over
+  if s and s.body ~= body_id(c) then
+    task._hazard, s = nil, nil
+  end
+
+  local fire, why = hazards.standing_in(c)
+  if why then
+    task._hazard_unread = (task._hazard_unread or 0) + 1
+    if task._hazard_unread >= MAX_UNREAD_TICKS then
+      return failed("couldn't check the ground under me for acid or fire: " .. why)
+    end
+    c.walking_state = { walking = false }
+    return "hold"
+  end
+  task._hazard_unread = nil
+
+  if not s then
+    if not fire then return nil end
+    local f = plan(task, c, hazards.label(fire.name))
+    if f then return f end
+    s = task._hazard
+  end
+
+  if game.tick > s.deadline then
+    if not fire then return done(task, c, s) end
+    task._hazard = nil
+    return failed(string.format("standing in %s at (%.1f, %.1f); couldn't walk out to (%.1f, %.1f) within %d s",
+      s.label, c.position.x, c.position.y, s.spot.x, s.spot.y, M.STEP_TICKS / 60))
+  end
+
+  -- the tile may have caught acid, or an enemy moved: pick again (same bound)
+  if not still_ok(c, s) then
+    if not fire then return done(task, c, s) end -- out already: no new tile needed
+    local f = plan(task, c, hazards.label(fire.name), s.deadline)
+    if f then return f end
+    s = task._hazard
+  end
+
+  local r = walk.step(s.walk, c, task.id)
+  if r == "arrived" then
+    local again, awhy = hazards.standing_in(c)
+    if awhy then return "hold" end -- unknown: the next tick's check counts it (bounded)
+    if not again then return done(task, c, s) end
+    local f = plan(task, c, hazards.label(again.name), s.deadline)
+    if f then return f end
+    return "hold"
+  elseif type(r) == "table" then
+    if not fire then return done(task, c, s) end
+    task._hazard = nil
+    return failed(string.format("standing in %s at (%.1f, %.1f); couldn't walk out: %s", s.label,
+      c.position.x, c.position.y, tostring(r.failed)))
+  end
+  return "hold"
+end
+
+return M

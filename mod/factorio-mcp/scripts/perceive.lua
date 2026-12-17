@@ -8,6 +8,7 @@ local tasks = require("scripts.tasks")
 local vision = require("scripts.vision")
 local items = require("scripts.items")
 local power_watch = require("scripts.power_watch")
+local hazards = require("scripts.hazards")
 
 local M = {}
 
@@ -353,6 +354,11 @@ function M.get_state(params)
   end
   if nearest_d then enemies.nearest_distance = round_dist(nearest_d) end
   out.enemies = enemies
+  -- Damaging ground fire (spitter acid, flames) within 8 tiles of the
+  -- character and whether it stands in one (#96); enemy puddles only while
+  -- visible. Not enemies: they never count above.
+  local hz = hazards.scan(c)
+  if hz.unreadable or hz.count > 0 then out.hazards = hz end
   out.explored_chunks = vision.explored_count(surface, force)
 
   local current = force.current_research

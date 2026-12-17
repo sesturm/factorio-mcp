@@ -5,11 +5,13 @@
 -- follow it. Each instance only sees events for its own character plus
 -- force-wide ones (no companion field).
 local companion = require("scripts.companion")
+local vision = require("scripts.vision")
+local hazards = require("scripts.hazards")
 
 local M = {}
 
 local MAX_EVENTS = 100
-local ATTACK_THROTTLE_TICKS = 300 -- one "attacked" event per 5s
+local ATTACK_THROTTLE_TICKS = 300 -- one "attacked" event per character and cause per 5s
 local COMBAT_WINDOW_TICKS = 300 -- 5s aggregation window for force-entity damage
 local COMBAT_LISTED = 5 -- entities named per "under attack" event
 local COMBAT_KINDS = { attacked = true, died = true, under_attack = true, destroyed = true }
@@ -103,6 +105,56 @@ local function record_combat_damage(entity)
   }
 end
 
+-- What hurt a character, for the "attacked" event (#96): the damage type
+-- and where it came from. Ground fire (spitter acid, flames) is named as the
+-- ground; an attacker is named only while the force can see it (fog of war);
+-- anything unreadable is "unknown", never "no danger" (rule A.2). Returns the
+-- damage type text, the cause text, the throttle key and whether it was the
+-- ground.
+local function readable(e)
+  local ok, v = pcall(function() return e ~= nil and e.valid end)
+  return ok and v == true
+end
+
+local function fire_label(e)
+  local ok, t, n = pcall(function() return e.type, e.name end)
+  if ok and t == "fire" then return hazards.label(n) end
+  return nil
+end
+
+local function describe_damage(entity, event)
+  local kind
+  pcall(function() kind = event.damage_type and event.damage_type.name end)
+  if type(kind) ~= "string" then kind = nil end
+  local source, cause = event.source, event.cause
+  for _, e in ipairs({ source, cause }) do
+    if readable(e) then
+      local label = fire_label(e)
+      if label then return kind, "the ground (" .. label .. ")", "ground:" .. label, true end
+    end
+  end
+  -- no fire named as the source (the puddle's spitter died, say): acid or
+  -- fire damage while standing in a fire is that fire
+  if kind == "acid" or kind == "fire" then
+    local f = hazards.standing_in(entity)
+    if f then
+      local label = hazards.label(f.name)
+      return kind, "the ground (" .. label .. ")", "ground:" .. label, true
+    end
+  end
+  for _, e in ipairs({ cause, source }) do
+    if readable(e) then
+      local ok, seen = pcall(vision.filter_perceivable, { e }, entity.surface, entity.force)
+      if ok and type(seen) == "table" and seen[1] ~= nil then
+        local name = tostring(e.name)
+        return kind, name, "by:" .. name, false
+      end
+      return kind, "something out of sight", "unseen", false
+    end
+  end
+  return kind, nil, "unknown", false
+end
+
 function M.on_entity_damaged(event)
   local entity = event.entity
   if not (entity and entity.valid) then return end
@@ -110,18 +162,35 @@ function M.on_entity_damaged(event)
   if name then
     local now = game.tick
     local ev = buffer()
+    local kind, from, key, ground = describe_damage(entity, event)
+    -- one throttle per character AND cause: a melee hit must not hide the
+    -- acid the character stands in (an older save kept one tick per character)
     ev.last_attack_tick_by = ev.last_attack_tick_by or {}
-    local last = ev.last_attack_tick_by[name]
+    local by = ev.last_attack_tick_by[name]
+    if type(by) ~= "table" then
+      by = {}
+      ev.last_attack_tick_by[name] = by
+    end
+    key = (kind or "?") .. "|" .. key
+    local last = by[key]
     if last and now - last < ATTACK_THROTTLE_TICKS then
       return
     end
-    ev.last_attack_tick_by[name] = now
-    M.push("attacked", string.format(
-      "%s is being attacked: health %d/%s at (%.1f, %.1f).",
-      name,
-      math.floor(entity.health or 0),
-      tostring(math.floor(entity.max_health or 250)),
-      entity.position.x, entity.position.y), { companion = name })
+    -- forget causes whose window has passed (the table stays small)
+    for k, t in pairs(by) do
+      if now - t >= ATTACK_THROTTLE_TICKS then by[k] = nil end
+    end
+    by[key] = now
+    local health = string.format("health %d/%s at (%.1f, %.1f).", math.floor(entity.health or 0),
+      tostring(math.floor(entity.max_health or 250)), entity.position.x, entity.position.y)
+    local text
+    if ground then
+      text = string.format("%s is taking %s damage from %s: %s", name, kind or "unknown", from, health)
+    else
+      text = string.format("%s is being attacked: %s damage from %s: %s", name, kind or "unknown",
+        from or "an unknown cause", health)
+    end
+    M.push("attacked", text, { companion = name, damage_type = kind or "unknown", cause = from or "unknown" })
     return
   end
   if not on_our_force(entity) then return end

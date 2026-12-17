@@ -58,6 +58,9 @@ Model of the world:
   show as '?' in scan_area. Enemies are only reported while visible. Walk goals must be explored or within the
   exploration radius of your character.
 - get_events / wait_for_events report your jobs finishing or failing, attacks on your character, research finished.
+- Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
+  drive_to or follow_player) whose character stands in one first walks to a safe tile nearby, never toward a visible
+  enemy, then goes on; it fails with the reason when there is none or the step takes over 5 s (mod 0.5.0+).
 """
 
 # FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a
