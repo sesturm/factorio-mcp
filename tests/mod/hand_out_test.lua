@@ -327,5 +327,35 @@ do
     "keep_fueled: an unreadable count holds and says why (" .. tostring(pushed[1]) .. ")")
 end
 
+-- keep_fueled: listing the main inventory to pick a fuel can fail too; that
+-- holds and warns once like a failed count, it does not end the duty
+do
+  character()
+  main.insert({ name = "coal", count = 2 })
+  main.get_contents = function() error("inventory not readable") end
+  local fuel = inventory()
+  local drill = { valid = true, name = "burner-mining-drill", type = "mining-drill", position = { x = 2, y = 0 },
+    burner = { inventory = fuel, fuel_categories = { chemical = true } } }
+  c.surface.find_entities_filtered = function() return { drill } end
+  local refuel = require("scripts.actions.refuel")
+  local task = { radius = 10 }
+  pushed = {}
+  refuel.start(task)
+  local results, errors = {}, {}
+  for i = 1, 4 do
+    game.tick = game.tick + 1000
+    local ok, r = pcall(refuel.tick, task)
+    if not ok then errors[#errors + 1] = tostring(r) end
+    results[#results + 1] = r
+  end
+  local warned = 0
+  for _, t in ipairs(pushed) do if has(t, "can't read my main inventory") then warned = warned + 1 end end
+  local still_running = #errors == 0
+  for _, r in ipairs(results) do if r ~= nil then still_running = false end end
+  check(still_running and warned == 1 and fuel.get_item_count("coal") == 0,
+    "keep_fueled: an unreadable inventory listing holds and warns once (errors " .. tostring(errors[1])
+    .. ", warnings " .. warned .. ")")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)
