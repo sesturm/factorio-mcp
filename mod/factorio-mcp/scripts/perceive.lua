@@ -358,7 +358,7 @@ function M.get_state(params)
   -- character and whether it stands in one (#96); enemy puddles only while
   -- visible. Not enemies: they never count above.
   local hz = hazards.scan(c)
-  if hz.unreadable or hz.count > 0 then out.hazards = hz end
+  if hz.unreadable or hz.count > 0 or hz.standing_in then out.hazards = hz end
   out.explored_chunks = vision.explored_count(surface, force)
 
   local current = force.current_research

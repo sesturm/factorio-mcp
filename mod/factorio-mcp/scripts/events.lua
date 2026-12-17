@@ -130,16 +130,11 @@ local function describe_damage(entity, event)
   for _, e in ipairs({ source, cause }) do
     if readable(e) then
       local label = fire_label(e)
-      if label then return kind, "the ground (" .. label .. ")", "ground:" .. label, true end
-    end
-  end
-  -- no fire named as the source (the puddle's spitter died, say): acid or
-  -- fire damage while standing in a fire is that fire
-  if kind == "acid" or kind == "fire" then
-    local f = hazards.standing_in(entity)
-    if f then
-      local label = hazards.label(f.name)
-      return kind, "the ground (" .. label .. ")", "ground:" .. label, true
+      if label then
+        -- where it burns (the step-out guard reads it; recorded before the throttle)
+        pcall(hazards.record_hit, entity, e.name)
+        return kind, "the ground (" .. label .. ")", "ground:" .. label, true
+      end
     end
   end
   for _, e in ipairs({ cause, source }) do
@@ -150,6 +145,15 @@ local function describe_damage(entity, event)
         return kind, name, "by:" .. name, false
       end
       return kind, "something out of sight", "unseen", false
+    end
+  end
+  -- nothing named at all: acid or fire damage while standing in a fire is
+  -- that fire
+  if kind == "acid" or kind == "fire" then
+    local f = hazards.standing_in(entity)
+    if f then
+      local label = hazards.label(f.name)
+      return kind, "the ground (" .. label .. ")", "ground:" .. label, true
     end
   end
   return kind, nil, "unknown", false

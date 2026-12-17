@@ -73,10 +73,16 @@ surface.find_entities_filtered = function(f)
   end
   return out
 end
--- a character fits unless the tile is water or a solid entity covers it
+-- a character fits unless the tile is water or a solid entity covers it;
+-- like the game, a character body (also the one asking) is in the way too
 surface.can_place_entity = function(spec)
   local p = spec.position
   if water(p) then return false end
+  for _, e in ipairs(world) do
+    if e.valid and e.type == "character" and math.abs(e.position.x - p.x) < 0.4 and math.abs(e.position.y - p.y) < 0.4 then
+      return false
+    end
+  end
   for _, e in ipairs(world) do
     if e.valid and e.solid then
       local bb = box_of(e)
@@ -113,6 +119,7 @@ local function reset(x, y)
   water = function() return false end
   scan_breaks = false
   storage.events = { list = {}, next_id = 1 }
+  storage.hazard_hits = nil
   c = { valid = true, name = "character", type = "character", force = pf, surface = surface,
     position = { x = x or 0.5, y = y or 0.5 }, reach_distance = 10, health = 200, max_health = 250,
     unit_number = 1, char_name = "Tim" }
@@ -299,6 +306,11 @@ do -- get_state carries the hazards; a puddle is no enemy
   c.get_main_inventory = function() return {} end
   st = perceive.get_state({ radius = 40 })
   check(st.hazards == nil, "get_state: no hazards field without fire")
+  -- felt, with no puddle in the scan at all: still reported
+  hazards.record_hit(c, "acid-splash-fire-spitter-small")
+  st = perceive.get_state({ radius = 40 })
+  check(st.hazards and st.hazards.standing_in and st.hazards.standing_in.felt and st.hazards.count == 0,
+    "get_state: a felt hit is reported even with no puddle in the scan")
 end
 
 -- ================================================================ 2. damage events
@@ -376,6 +388,67 @@ do -- an old storage layout (one tick per character) is taken over
   check(#event_texts("attacked") == 1, "event: old throttle layout doesn't break the handler")
 end
 
+-- ================================================================ 2b. felt fire
+-- Measured live: spits that land near a puddle feed it, so one fire entity
+-- burns 2+ tiles from its centre. A hit by a fire counts where it landed.
+do
+  reset(0.5, 0.5)
+  storage.events.last_attack_tick_by = nil
+  storage.hazard_hits = nil
+  local puddle = acid(2.6, 0.5) -- 2.1 tiles away: not "in" it by position
+  check(hazards.standing_in(c) == nil, "felt: a puddle 2.1 tiles away alone doesn't count")
+  damage("acid", { source = puddle })
+  local f = hazards.standing_in(c)
+  check(f and f.felt and hazards.label(f.name) == "spitter acid", "felt: a fire hit right here counts as standing in it")
+  local hz = hazards.scan(c)
+  check(hz.standing_in and hz.standing_in.felt and hz.standing_in.label == "spitter acid",
+    "felt: get_state's standing_in says so")
+  -- the hit is kept through the throttle: a second hit within 5 s still records
+  c.position = { x = 0.5, y = 3.5 }
+  damage("acid", { source = puddle })
+  check(#event_texts("attacked") == 1 and hazards.hit_at(c, c.position) ~= nil,
+    "felt: hits are recorded even while the event is throttled")
+  game.tick = game.tick + hazards.HIT_TICKS + 1
+  check(hazards.standing_in(c) == nil, "felt: an old hit no longer counts")
+  c.position = { x = 5.5, y = 5.5 }
+  game.tick = game.tick - hazards.HIT_TICKS - 1
+  check(hazards.standing_in(c) == nil, "felt: a hit somewhere else doesn't count here")
+end
+
+do -- a visible attacker is named even while the character stands in acid
+  reset(0.5, 0.5)
+  storage.events.last_attack_tick_by = nil
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 10.5, y = 0.5 } })
+  damage("acid", { cause = spitter })
+  local t = event_texts("attacked")
+  check(#t == 1 and has(t[1], "acid damage from small-spitter"), "event: a spit is the spitter's, not the ground's ('"
+    .. tostring(t[1]) .. "')")
+end
+
+do -- the guard steps out of felt fire, away from where it hit
+  reset(0.5, 0.5)
+  storage.hazard_hits = nil
+  local puddle = acid(2.6, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 14.5, y = 0.5 } })
+  local id
+  damage("acid", { source = puddle })
+  walk_targets = {}
+  id = tasks.enqueue({ task = { type = "wait_until", need = 20 } }).task_id
+  for _ = 1, 90 do
+    -- the puddle keeps burning here while the character stays
+    if dist(c.position, { x = 0.5, y = 0.5 }) < 1 then damage("acid", { source = puddle }) end
+    run(1)
+  end
+  local spot = walk_targets[1]
+  check(spot ~= nil, "felt: the guard stepped out of felt acid")
+  check(spot and dist(spot, { x = 0.5, y = 0.5 }) > 2 and dist(spot, puddle.position) > 2,
+    "felt: the tile is clear of the puddle and of where it hit")
+  check(spot and dist(spot, spitter.position) >= dist({ x = 0.5, y = 0.5 }, spitter.position),
+    "felt: not toward the spitter")
+  check(status_of(id) == "done", "felt: the job finished after the step")
+end
+
 -- ================================================================ 3. stepping out
 local function enqueue(task)
   return tasks.enqueue({ task = task }).task_id
@@ -386,6 +459,7 @@ do -- an insert job in acid steps out, away from the visible spitter, then finis
   walk_blocked = false
   acid(0.5, 0.5)
   local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 } })
+  walk_targets = {}
   local id = enqueue({ type = "insert", target = { x = 2.5, y = 3.5 }, need = 1 })
   local held = 0
   for _ = 1, 60 do
@@ -402,6 +476,9 @@ do -- an insert job in acid steps out, away from the visible spitter, then finis
   local t = event_texts("stepped_out")
   check(#t == 1 and has(t[1], "moved out of spitter acid to"), "step-out: an event reports it")
   check(held <= 60, "step-out: done within one second (" .. held .. " ticks)")
+  -- live: the re-check saw the character's own body on the tile as "blocked"
+  -- and sent it on, tile after tile
+  check(#walk_targets == 1, "step-out: one tile, no wandering on (" .. #walk_targets .. " tiles)")
 end
 
 do -- a place job and the defend service step out too; walk_to doesn't
@@ -508,6 +585,30 @@ do -- the target tile gets acid while walking: a new tile within the same bound
   run(90)
   check(#walk_targets >= 2 and status_of(id) == "done" and not in_any_fire(c.position),
     "re-check: acid on the chosen tile picks another one")
+end
+
+do -- out of the fire but the tile went bad on the way: a new tile, not "done" wherever it stands
+  -- (live: a character declared out mid-walk stood on a belt that carried it off)
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  walk_targets = {}
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local n = 0
+  repeat run(1) n = n + 1 until dist(c.position, { x = 0.5, y = 0.5 }) > 1.3 or n > 60
+  local first = walk_targets[1]
+  check(first and dist(c.position, first) > 0.3, "re-plan: out of the fire, still walking to the tile")
+  if first then
+    -- acid just beyond the tile (within its 2-tile margin, out of the character's reach)
+    local dx, dy = first.x - c.position.x, first.y - c.position.y
+    local d = math.sqrt(dx * dx + dy * dy)
+    acid(first.x + dx / d * 1.8, first.y + dy / d * 1.8)
+    check(hazards.standing_in(c) == nil, "re-plan: the character itself is out of the fire")
+  end
+  run(120)
+  local last = walk_targets[#walk_targets]
+  check(#walk_targets >= 2 and status_of(id) == "done", "re-plan: a new tile once the old one caught acid")
+  check(last and dist(c.position, last) <= 0.3, "re-plan: the step ends on the new tile, not mid-way")
+  check(dist(c.position, { x = 0.5, y = 0.5 }) <= 8, "re-plan: stays within 8 tiles of where the step began")
 end
 
 do -- an unreadable ground scan holds the runner and then fails with the reason

@@ -3,9 +3,12 @@
 -- so it used to stand in spitter acid until it died. tasks.lua calls
 -- M.guard right before every runner tick (rule A.1: checked at the moment of
 -- action); movement jobs (walk_to, drive_to, follow_player) and drivers are
--- left alone. While the character stands in a fire, the runner is held and
--- the character walks (normal walking, no teleport) to the nearest tile that
---   * has no fire within hazards.CLEAR_RADIUS,
+-- left alone. While the character stands in a fire (a fire reaching its
+-- position, or a fire hit felt right there: hazards.standing_in), the runner
+-- is held and the character walks (normal walking, no teleport) to the
+-- nearest tile that
+--   * has no fire, and no place where fire hit it lately, within
+--     hazards.CLEAR_RADIUS,
 --   * is known ground a character can stand on (no water, nothing solid),
 --   * isn't covered by one of our own entities (belts and ghosts included),
 --   * is no closer to the nearest visible enemy than where it stands, and
@@ -42,6 +45,11 @@ local function dist_sq(a, b)
 end
 
 local function failed(detail) return { status = "failed", detail = detail } end
+
+-- drop a step's pending path request (a late answer is then not kept for nobody)
+local function forget(s)
+  if s and s.walk then pcall(walk.forget, s.walk) end
+end
 
 local function body_id(c)
   local id
@@ -124,14 +132,38 @@ local CLEAR_MARGIN = hazards.CLEAR_RADIUS - hazards.IN_RADIUS
 -- Every check a tile must pass, against the situation right now. `from` is
 -- where the character stood in the fire, `enemies` the visible enemies, so
 -- the direction and crowd rules compare with that.
-local function tile_ok(c, pos, fires, enemies, from, why)
-  if hazards.fire_at(fires, pos, CLEAR_MARGIN) then why.fire = why.fire + 1 return false end
+local function near_hit(hits, pos)
+  local r2 = hazards.CLEAR_RADIUS * hazards.CLEAR_RADIUS
+  for _, h in ipairs(hits) do
+    if (h.x - pos.x) ^ 2 + (h.y - pos.y) ^ 2 <= r2 then return true end
+  end
+  return false
+end
+
+-- `walking_to`: the tile is the one the character is walking to; once its
+-- body overlaps the tile, can_place_entity refuses it for that body alone
+-- (measured live: the re-check then sent it on to the next tile, tile after
+-- tile). Nothing new can be built there while the body stands on it, and
+-- tiles don't change, so the standability check is skipped then.
+local function on_tile(c, pos)
+  local p = c.position
+  return math.abs(p.x - pos.x) < 0.45 and math.abs(p.y - pos.y) < 0.45
+end
+
+local function tile_ok(c, pos, fires, hits, enemies, from, why, walking_to)
+  if hazards.fire_at(fires, pos, CLEAR_MARGIN) or near_hit(hits, pos) then
+    why.fire = why.fire + 1
+    return false
+  end
   local foe = nearest(enemies, from)
   if foe and dist_sq(pos, foe) < dist_sq(from, foe) then why.enemy = why.enemy + 1 return false end
   if crowd(enemies, pos) > crowd(enemies, from) then why.enemy = why.enemy + 1 return false end
   local okk, known = pcall(vision.is_known, c.surface, c.force, pos)
   if not (okk and known) then why.unknown = why.unknown + 1 return false end
-  if not standable(c, pos) then why.blocked = why.blocked + 1 return false end
+  if not (walking_to and on_tile(c, pos)) and not standable(c, pos) then
+    why.blocked = why.blocked + 1
+    return false
+  end
   if own_footprint(c, pos) then why.ours = why.ours + 1 return false end
   return true
 end
@@ -148,10 +180,12 @@ local function no_tile_text(why)
     .. ")") or "")
 end
 
--- The tile to step to, or nil and why. Tile centres within SEARCH_RADIUS,
--- those keeping the job target in reach first, then the nearest.
-function M.safe_spot(task, c)
+-- The tile to step to, or nil and why. Tile centres within SEARCH_RADIUS of
+-- the character and of `origin` (where the step began: a re-plan doesn't
+-- wander off), those keeping the job target in reach first, then the nearest.
+function M.safe_spot(task, c, origin)
   local pos = c.position
+  origin = origin or pos
   local fires, fwhy = hazards.fires(c, pos, M.SEARCH_RADIUS + hazards.CLEAR_RADIUS + 1)
   if not fires then return nil, fwhy end
   local enemies, ewhy = visible_enemies(c, pos)
@@ -166,7 +200,7 @@ function M.safe_spot(task, c)
     for dy = -r, r do
       local p = { x = cx + dx, y = cy + dy }
       local d2 = dist_sq(p, pos)
-      if d2 <= r * r then
+      if d2 <= r * r and dist_sq(p, origin) <= r * r then
         local in_reach = target and type(reach) == "number" and dist_sq(p, target) <= (reach - 0.5) ^ 2 or false
         cands[#cands + 1] = { p = p, d2 = d2, reach = in_reach }
       end
@@ -177,37 +211,49 @@ function M.safe_spot(task, c)
     return a.d2 < b.d2
   end)
   local why = { fire = 0, enemy = 0, unknown = 0, blocked = 0, ours = 0 }
+  local hits = hazards.recent_hits(c)
   for _, cand in ipairs(cands) do
-    if tile_ok(c, cand.p, fires, enemies, pos, why) then return cand.p end
+    if tile_ok(c, cand.p, fires, hits, enemies, pos, why) then return cand.p end
   end
   return nil, no_tile_text(why)
 end
 
--- The chosen tile is still good right now (re-checked every tick of the step).
+-- The chosen tile is still good right now (re-checked every tick of the
+-- step), against the enemies as they stand now: still no closer to the
+-- nearest of them than where the step began, and no more of them around.
 local function still_ok(c, s)
   local fires = hazards.fires(c, s.spot, hazards.CLEAR_RADIUS + 2)
   if not fires then return false end
   local enemies = visible_enemies(c, c.position)
   if not enemies then return false end
   local why = { fire = 0, enemy = 0, unknown = 0, blocked = 0, ours = 0 }
-  return tile_ok(c, s.spot, fires, enemies, s.from, why)
+  return tile_ok(c, s.spot, fires, hazards.recent_hits(c), enemies, s.origin, why, true)
 end
 
-local function plan(task, c, label, deadline)
-  local here = { x = c.position.x, y = c.position.y }
-  local spot, why = M.safe_spot(task, c)
+local function plan(task, c, label, deadline, origin)
+  origin = origin or { x = c.position.x, y = c.position.y }
+  local spot, why = M.safe_spot(task, c, origin)
   if not spot then
+    forget(task._hazard)
     task._hazard = nil
-    return failed(string.format("standing in %s at (%.1f, %.1f); %s", label, here.x, here.y, why))
+    return failed(string.format("standing in %s at (%.1f, %.1f); %s", label, c.position.x, c.position.y, why))
   end
-  local s = { label = label, spot = spot, from = here, walk = {}, deadline = deadline or game.tick + M.STEP_TICKS,
-    body = body_id(c) }
+  local old = task._hazard
+  if old and old.spot.x == spot.x and old.spot.y == spot.y then
+    -- the same tile again: keep walking there (a restart would ask for a new path every tick)
+    old.label = label
+    return nil
+  end
+  forget(old)
+  local s = { label = label, spot = spot, walk = {}, deadline = deadline or game.tick + M.STEP_TICKS,
+    body = body_id(c), origin = origin }
   task._hazard = s
   walk.begin(s.walk, c, spot, ARRIVE_WITHIN)
   return nil
 end
 
 local function done(task, c, s)
+  forget(s)
   task._hazard = nil
   c.walking_state = { walking = false }
   pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) goes on",
@@ -253,16 +299,22 @@ function M.guard(task, c)
 
   if game.tick > s.deadline then
     if not fire then return done(task, c, s) end
+    forget(s)
     task._hazard = nil
     return failed(string.format("standing in %s at (%.1f, %.1f); couldn't walk out to (%.1f, %.1f) within %d s",
       s.label, c.position.x, c.position.y, s.spot.x, s.spot.y, M.STEP_TICKS / 60))
   end
 
-  -- the tile may have caught acid, or an enemy moved: pick again (same bound)
+  -- the tile may have caught acid, or an enemy moved: pick again from here
+  -- (same bound). Also when the character is already out of the fire: where
+  -- it stands now may be a belt it crossed (measured live: one declared out
+  -- on a belt rode it back toward the spitter)
   if not still_ok(c, s) then
-    if not fire then return done(task, c, s) end -- out already: no new tile needed
-    local f = plan(task, c, hazards.label(fire.name), s.deadline)
-    if f then return f end
+    local f = plan(task, c, s.label, s.deadline, s.origin)
+    if f then
+      if not fire then return done(task, c, s) end -- out, and no better tile: the job goes on
+      return f
+    end
     s = task._hazard
   end
 
@@ -271,7 +323,7 @@ function M.guard(task, c)
     local again, awhy = hazards.standing_in(c)
     if awhy then return "hold" end -- unknown: the next tick's check counts it (bounded)
     if not again then return done(task, c, s) end
-    local f = plan(task, c, hazards.label(again.name), s.deadline)
+    local f = plan(task, c, hazards.label(again.name), s.deadline, s.origin)
     if f then return f end
     return "hold"
   elseif type(r) == "table" then

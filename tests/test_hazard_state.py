@@ -56,3 +56,12 @@ def test_unreadable_scan_is_reported():
 def test_no_hazards_no_line():
     text = state(base())
     assert "HAZARD" not in text and "puddle" not in text and "Ground fire" not in text
+
+
+def test_felt_fire_without_a_puddle_centre_nearby():
+    text = state(base(hazards={
+        "radius": 8, "count": 0, "fires": [],
+        "standing_in": {"name": "acid-splash-fire-spitter-small", "label": "spitter acid", "x": 0.5, "y": 0.5,
+                        "felt": True}}))
+    assert "HAZARD: taking spitter acid damage where you stand (0.5, 0.5)." in text
+    assert "0 ground fires" not in text
