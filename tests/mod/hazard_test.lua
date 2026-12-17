@@ -1021,6 +1021,42 @@ do -- (3) the runner moved on, then a fresh puddle lands there: no re-entry eith
   check(st == "done", "moved, then fresh puddles: no cap (" .. tostring(detail) .. ")")
 end
 
+do -- (3) standing still while the same fire keeps reaching it, and a felt hit 2.01 tiles off it: never capped
+  reset(0.5, 0.5)
+  local puddle = acid(0.5, 0.5)
+  local id = enqueue({ type = "defend_area", center = { x = 0.5, y = 0.5 }, need = 20 * 60 })
+  local seen, cycles, next_at, phase = 0, 0, nil, nil
+  for _ = 1, 40 * 60 do
+    run(1)
+    local n = #event_texts("stepped_out")
+    if n > seen then
+      seen = n
+      next_at = game.tick + 60
+    end
+    if next_at and game.tick >= next_at then
+      next_at = nil
+      if phase == "hit" then
+        -- a felt hit right where it stands, 2.01 tiles from the fire it just left
+        local fp = puddle.position
+        local dx, dy = c.position.x - fp.x, c.position.y - fp.y
+        local d = math.sqrt(dx * dx + dy * dy)
+        c.position = { x = fp.x + dx / d * 2.01, y = fp.y + dy / d * 2.01 }
+        damage("acid", { source = puddle })
+        phase = nil
+      elseif cycles < 8 then
+        -- the spitter feeds the same puddle until it reaches the character again
+        puddle.position = { x = c.position.x, y = c.position.y }
+        cycles, phase = cycles + 1, "hit"
+      end
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  local st, detail = status_of(id)
+  check(cycles == 8 and seen >= 15, "still, same fire: 8 rounds, a step-out for each fire and hit (" .. cycles .. ", "
+    .. seen .. ")")
+  check(st == "done", "still, same fire: never capped (" .. tostring(detail) .. ")")
+end
+
 do -- (3) a runner that walks back into the same puddle: stops after 5 re-entries, outside the fire
   reset(0.5, 0.5)
   acid(0.5, 0.5)
@@ -1063,6 +1099,68 @@ do -- (5) standing on a rail (no collision with a character): a belt inside its 
     if math.abs(moves[i].x - belt.position.x) < 0.7 then crossed = true end
   end
   check(not crossed, "rail: the belt inside the rail's box is not crossed")
+end
+
+do -- (2) on a straight rail (no collision with a character): it steps out; a belt along the line still blocks
+  local function on_rail(with_belt)
+    reset(0.5, 0.5)
+    acid(0.5, 0.5)
+    ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 0.5 },
+      bounding_box = { left_top = { x = -0.5, y = -0.5 }, right_bottom = { x = 1.5, y = 1.5 } },
+      prototype = { collision_mask = { layers = { rail = true } } } })
+    local belt = with_belt and ent({ name = "transport-belt", type = "transport-belt", force = pf,
+      position = { x = 2.5, y = 0.5 }, half = 0.5 })
+    water = function(p) return math.abs(p.y - 0.5) > 1e-6 end -- only along the line
+    local m0 = #moves + 1
+    local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+    run_until_done(id)
+    local east, west, crossed = false, false, false
+    for i = m0, #moves do
+      if moves[i].x > 0.6 then east = true end
+      if moves[i].x < 0.4 then west = true end
+      if belt and math.abs(moves[i].x - belt.position.x) < 0.7 then crossed = true end
+    end
+    return status_of(id), east, west, crossed
+  end
+  local st, east, west = on_rail(false)
+  check(st == "done" and out_of_acid(c.position) and east and not west,
+    "rail: it steps out along its rail (east first) (" .. tostring(st) .. ")")
+  local st2, east2, west2, crossed2 = on_rail(true)
+  check(st2 == "done" and out_of_acid(c.position) and west2 and not east2 and not crossed2,
+    "rail: a belt along the line still blocks that way, it goes the other (" .. tostring(st2) .. ")")
+end
+
+do -- (3) a fresh puddle first seen mid-step keeps its distance at first sight, not the origin's
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local O = { x = 0.5, y = 0.5 }
+  local foot, fresh
+  water = function(p)
+    if not foot then return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) end
+    -- then only south-east from where it stood
+    return not (math.abs((p.x - foot.x) - (p.y - foot.y)) < 1e-6 and p.x >= foot.x - 1e-6)
+  end
+  local m0
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  for _ = 1, 400 do
+    run(1)
+    if not foot and c.position.y <= -0.5 then
+      foot = { x = c.position.x, y = c.position.y }
+      -- 0.9 from the origin, 1.8 from here, on the far side of the origin
+      local d = O.y - foot.y
+      local b = (1.8 ^ 2 - 0.9 ^ 2 - d * d) / (2 * d)
+      local a = math.sqrt(0.9 ^ 2 - b * b)
+      fresh = acid(O.x + a, O.y + b)
+      m0 = #moves + 1
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  check(fresh ~= nil, "fresh puddle: it landed mid-step")
+  check(math.abs(dist(foot, fresh.position) - 1.8) < 1e-6 and math.abs(dist(O, fresh.position) - 0.9) < 1e-6,
+    "fresh puddle: 1.8 from here, 0.9 from the origin")
+  check(closest_to(fresh.position, m0) >= 1.8 - 0.25 - 0.01, "fresh puddle: never more than 0.25 closer than at "
+    .. "first sight (" .. string.format("%.2f", closest_to(fresh.position, m0)) .. ")")
 end
 
 do -- (6) new picks don't add up the tolerance toward the fire the character started in

@@ -20,6 +20,8 @@
 --     character is stuck in at the start (one that collides with a
 --     character) only the room check is skipped, and only that building is
 --     no footprint (the target lies outside it, so the segment leaves it);
+--     our own entities it stands on at the start without colliding (a
+--     rail) are no footprint either, only those very ones;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -31,7 +33,9 @@
 --   * fire: the fires the character stands in (at the origin or now), and
 --     the hits around it, may be crossed only moving away from them: the
 --     distance to their centre never drops more than ENEMY_SLACK below the
---     one at first sight in the step (fixed, so new picks can't add it up);
+--     one at first sight in the step (fixed, so new picks can't add it up;
+--     the origin's for those there when the step began, the one from where
+--     it stood for a fire that landed later);
 --     every other fire and hit keeps CLEAR_RADIUS.
 -- The nearest candidate wins, ties going to the one farther from the
 -- nearest enemy. Every tick of the step the rest of the segment (from where
@@ -43,12 +47,11 @@
 -- Bounded: no candidate, too many picks or not out within STEP_TICKS of the
 -- first sight of the fire fails the job with the acid reason and the
 -- refusals per kind. A job whose runner keeps taking the character back
--- into fire ends too: a step-out counts as a re-entry when the fire it now
--- stands in is one it already stepped out of in this job, or when it moved
--- more than REENTRY_MOVE since the last step-out ended into a fire that was
+-- into fire ends too: a step-out counts as a re-entry only when it moved
+-- more than REENTRY_MOVE since the last step-out ended (the runner took it
+-- there) and the fire is one it already stepped out of in this job or was
 -- already there then (KNOWN_RADIUS around the end; unreadable counts as
--- there). A fresh puddle landing on a character that stands still never
--- counts. At the MAX_REENTRIES-th re-entry within REENTRY_WINDOW_TICKS the
+-- there). Standing still never counts, whatever lands or spreads. At the MAX_REENTRIES-th re-entry within REENTRY_WINDOW_TICKS the
 -- character still steps out by the rules above, and only then the job
 -- fails; it never ends standing in fire. A body, ground, enemies or fire that can't be read
 -- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason;
@@ -178,13 +181,25 @@ local function look(c, s)
   local enemies, ewhy = enemies_around(c, here)
   if not enemies then return nil, ewhy end
   -- the fires and hits the character is in are left only moving away from
-  -- them; each one's distance at first sight in this step (the origin for
-  -- those it started in) is kept as the fixed reference, so new picks can't
-  -- add up the tolerance
+  -- them; each one's distance at first sight in this step is kept as the
+  -- fixed reference, so new picks can't add up the tolerance: for those there
+  -- when the step began the origin's (or here, if nearer), for one that
+  -- landed later the distance from where the character stood then
   s.ref = s.ref or {}
+  if not s.at_start then
+    -- the fires and hits there when the step began (its first look)
+    s.at_start = {}
+    for _, f in ipairs(fires) do
+      local fp = fire_pos(f)
+      if fp then s.at_start[fp.x .. "," .. fp.y] = true end
+    end
+    for _, h in ipairs(hazards.recent_hits(c)) do s.at_start[h.x .. "," .. h.y] = true end
+  end
   local function own_entry(centre)
     local k = centre.x .. "," .. centre.y
-    if not s.ref[k] then s.ref[k] = math.min(dist(here, centre), dist(s.origin, centre)) end
+    if not s.ref[k] then
+      s.ref[k] = s.at_start[k] and math.min(dist(here, centre), dist(s.origin, centre)) or dist(here, centre)
+    end
     return { x = centre.x, y = centre.y, ref = s.ref[k] }
   end
   local own, other = {}, {}
@@ -265,11 +280,33 @@ local function stuck_in(c, p)
   return out
 end
 
+local FOOT_HALF = CHAR_HALF - 0.05
+
+-- Our own entities under the character at p (the step's start) that it
+-- doesn't collide with (rails, say): leaving them is no footprint, but only
+-- these very entities; an unreadable scan ignores none but `stuck`.
+local function under(c, p, stuck)
+  local out = {}
+  local ok, list = pcall(function()
+    return c.surface.find_entities_filtered({ area = { { p.x - FOOT_HALF, p.y - FOOT_HALF },
+      { p.x + FOOT_HALF, p.y + FOOT_HALF } }, force = c.force })
+  end)
+  if not ok or type(list) ~= "table" then return stuck end
+  for _, st in ipairs(stuck) do out[#out + 1] = st end
+  for _, e in ipairs(list) do
+    local okt, t = pcall(function() return e.type end)
+    local okb, b = pcall(function() return e.bounding_box end)
+    if okt and okb and e ~= c and not NOT_FOOTPRINT[t] and type(b) == "table" and b.left_top then
+      out[#out + 1] = { entity = e, box = b }
+    end
+  end
+  return out
+end
+
 -- Is one of our own entities (not a character, robot or fire) under a
 -- character at p? Only a real overlap counts (a building the character is
 -- flush against is beside it, not under it). An unreadable scan counts as
 -- occupied (fail safe).
-local FOOT_HALF = CHAR_HALF - 0.05
 local function own_footprint(c, p, ignore)
   local ok, list = pcall(function()
     return c.surface.find_entities_filtered({ area = { { p.x - FOOT_HALF, p.y - FOOT_HALF },
@@ -344,7 +381,7 @@ local function refusal(c, s, v, from, dx, dy, len)
       if in_box(st.box, p) then inside = true break end
     end
     if not by_body and not inside and not standable(c, p) then return "blocked" end
-    if not by_body and own_footprint(c, p, s.stuck) then return "blocked" end
+    if not by_body and own_footprint(c, p, s.under or s.stuck) then return "blocked" end
   end
   return nil
 end
@@ -530,25 +567,23 @@ function M.stop(task)
   task._hazard_unread_scan, task._hazard_unread_route = nil, nil
 end
 
--- Is the fire just found under the character a re-entry? The same fire it
--- already stepped out of in this job (a felt hit within HIT_NEAR of one's
--- reach), or it moved more than REENTRY_MOVE since the last step-out ended
--- and the fire was there then. A place that can't be read counts as known.
+-- Is the fire just found under the character a re-entry? Only when it moved
+-- more than REENTRY_MOVE since the last step-out ended (the runner took it
+-- there), and the fire is one it already stepped out of in this job or one
+-- that was there when that step-out ended (a felt hit: within HIT_NEAR of
+-- such a fire's reach). A place that can't be read counts as known.
 local function is_felt(fire) return type(fire) == "table" and rawget(fire, "felt") == true end
 
 local function is_reentry(task, fire, origin)
   local last = task._hazard_last
   if not last then return false end
-  local p = fire_pos(fire)
-  local left = task._hazard_left or {}
-  local r = is_felt(fire) and (hazards.IN_RADIUS + hazards.HIT_NEAR) or SAME_FIRE
-  if p then
-    if near_any(left, p, r) then return true end
-  end
+  -- only the runner moving it counts: standing still, nothing is a re-entry
   local moved = (origin.x - last.x) ^ 2 + (origin.y - last.y) ^ 2 > REENTRY_MOVE * REENTRY_MOVE
   if not moved then return false end
+  local p = fire_pos(fire)
   if not p or not last.known then return true end
-  return near_any(last.known, p, r)
+  local r = is_felt(fire) and (hazards.IN_RADIUS + hazards.HIT_NEAR) or SAME_FIRE
+  return near_any(task._hazard_left or {}, p, r) or near_any(last.known, p, r)
 end
 
 -- Counts a re-entry; returns {count, seconds} once MAX_REENTRIES are reached
@@ -614,6 +649,7 @@ function M.guard(task, c)
       deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
     -- the runner taking it back into fire again and again: this step-out
     -- still happens, then the job ends with the reason (A.3)
+    s.under = under(c, origin, s.stuck)
     s.cap = count_reentry(task, c, fire, origin)
     remember_left(task, c, fire, origin)
     task._hazard = s
