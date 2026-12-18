@@ -292,11 +292,12 @@ M.insert_items = insert_items
 
 -- --------------------------------------------------------------- progress
 
-local function summary(task)
+-- `queued`: the crafts may still be in the queue (an ending job cancels them)
+local function summary(task, queued)
   local s = string.format("placed %d/%d", task._placed, #task.steps)
   if task._auto_crafted > 0 then
-    s = s .. string.format(" (prepared %d missing building item%s)",
-      task._auto_crafted, task._auto_crafted == 1 and "" or "s")
+    s = s .. string.format(queued and " (queued %d missing building item%s (cancelled with the job))"
+      or " (prepared %d missing building item%s)", task._auto_crafted, task._auto_crafted == 1 and "" or "s")
   end
   local f = task._failures
   if #f > 0 then
@@ -320,7 +321,9 @@ function M.progress(task)
   local cleared = type(task._cleared) == "number" and task._cleared or 0
   local prepared = type(task._auto_crafted) == "number" and task._auto_crafted or 0
   if task._placed == 0 and #task._failures == 0 and cleared == 0 and prepared == 0 then return nil end
-  local s = summary(task)
+  -- still waiting for its crafts: they are queued, and M.stop cancels them
+  -- when the guard ends the job
+  local s = summary(task, task._waiting_for_crafts == true)
   if cleared > 0 then s = s .. string.format("; cleared %d trees/rocks in the way", cleared) end
   return s
 end

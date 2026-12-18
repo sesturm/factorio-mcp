@@ -46,8 +46,15 @@ check(task._waiting_for_crafts == true and task._auto_crafted == 3,
 
 -- progress: what was placed so far, read-only (the step-out guard ends a job without its tick)
 local p0 = build_plan.progress(task)
-check(type(p0) == "string" and p0:find("placed 0/4", 1, true) ~= nil and p0:find("prepared 3", 1, true) ~= nil,
-  "build_plan: the preparation is progress before the first placement (" .. tostring(p0) .. ")")
+check(type(p0) == "string" and p0:find("placed 0/4", 1, true) ~= nil
+  and p0:find("queued 3 missing building items (cancelled with the job)", 1, true) ~= nil
+  and p0:find("prepared", 1, true) == nil,
+  "build_plan: crafts still queued are named queued, not prepared (" .. tostring(p0) .. ")")
+task._waiting_for_crafts = false
+local pd = build_plan.progress(task)
+check(type(pd) == "string" and pd:find("prepared 3", 1, true) ~= nil and pd:find("queued", 1, true) == nil,
+  "build_plan: crafts done are prepared (" .. tostring(pd) .. ")")
+task._waiting_for_crafts = true
 task._cleared = 2
 local pc = build_plan.progress(task)
 check(type(pc) == "string" and pc:find("cleared 2 trees/rocks", 1, true) ~= nil,
