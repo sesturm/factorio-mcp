@@ -21,9 +21,9 @@
 --     character is stuck in at the start (one that collides with a
 --     character) only the room check is skipped, and only that building is
 --     no footprint (the target lies outside it, so the segment leaves it);
---     our own entities it stands on at the start without colliding (a
---     rail), or when a direction is picked or the way re-checked (a belt
---     that carried it), are no footprint either, only those very ones;
+--     our own entities whose box holds the character's centre right now (a
+--     point query, at every check: the rail or belt it stands on) are no
+--     footprint either, only those very ones;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -32,9 +32,10 @@
 --     0.25 (an accepted tolerance) to the nearest enemy or to any whose
 --     range reaches the origin, and none in the range of one whose range
 --     doesn't (prototype range, capped at RANGE_CAP, plus RANGE_MARGIN; an
---     unreadable range counts as RANGE_CAP, spawners 0); an enemy that came
---     closer to where the character stands than that allows (it ran up) may
---     only not be approached any further from there;
+--     unreadable range counts as RANGE_CAP, spawners 0); enemies count where
+--     they are now, measured from the fixed origin (one that runs up lowers
+--     its own floor; the character drifting, say on a belt, changes nothing:
+--     past a floor every way is refused and the step fails);
 --   * fire: the fires the character stands in (at the origin or now), and
 --     the hits around it, may be crossed only moving away from them: the
 --     distance to their centre never drops more than ENEMY_SLACK below the
@@ -284,20 +285,19 @@ end
 
 local FOOT_HALF = CHAR_HALF - 0.05
 
--- Our own entities under the character at p (the step's start) that it
--- doesn't collide with (rails, say): leaving them is no footprint, but only
--- these very entities; an unreadable scan ignores none but `stuck`.
-local function under(c, p, stuck)
+-- Our own entities whose box holds the character's centre right now (a
+-- point query: one it only touches with its feet is not among them), plus
+-- `stuck`. Leaving them is no footprint, only these very ones; an
+-- unreadable scan exempts nothing more.
+local function under_centre(c, stuck)
   local out = {}
-  local ok, list = pcall(function()
-    return c.surface.find_entities_filtered({ area = { { p.x - FOOT_HALF, p.y - FOOT_HALF },
-      { p.x + FOOT_HALF, p.y + FOOT_HALF } }, force = c.force })
-  end)
-  if not ok or type(list) ~= "table" then return stuck end
   for _, st in ipairs(stuck) do out[#out + 1] = st end
+  local ok, list = pcall(function()
+    return c.surface.find_entities_filtered({ position = c.position, force = c.force })
+  end)
+  if not ok or type(list) ~= "table" then return out end
   for _, e in ipairs(list) do
     local okt, t = pcall(function() return e.type end)
-    -- only the entity counts here (own_footprint skips it); no box needed
     if okt and e ~= c and not NOT_FOOTPRINT[t] then out[#out + 1] = { entity = e } end
   end
   return out
@@ -351,21 +351,12 @@ end
 -- tiles: nil when it passes, else the kind of refusal (fire, enemy, blocked,
 -- unknown).
 local function refusal(c, s, v, from, dx, dy, len)
+  -- enemies where they are now, measured from the fixed origin: one that
+  -- runs up lowers its own floor, the character drifting changes nothing
   local foe, foe_d = nearest(v.enemies, s.origin)
-  -- the floors, strictly against the origin; an enemy that came closer to
-  -- where the character stands now than that allows (it ran up) may only
-  -- not be approached any further from here
-  local foe_floor = foe and math.min(foe_d - ENEMY_SLACK, dist(from, foe) - 1e-6)
-  local floors = {}
-  for i, e in ipairs(v.enemies) do
-    local r, d_o, d_f = e.range + RANGE_MARGIN, dist(s.origin, e), dist(from, e)
-    if d_o > r then
-      -- out of its range at the origin: never into it (or, already in it, never deeper)
-      floors[i] = d_f > r and { min = r, strict = true } or { min = d_f - 1e-6 }
-    else
-      floors[i] = { min = math.min(d_o - ENEMY_SLACK, d_f - 1e-6) }
-    end
-  end
+  -- our own entities under the character's centre right now (a point
+  -- query), and a building it was stuck in at the origin, are no footprint
+  local exempt = under_centre(c, s.stuck)
   local n = math.max(1, math.ceil(len / SAMPLE - 1e-9))
   local prev = from
   for i = 1, n do
@@ -374,10 +365,14 @@ local function refusal(c, s, v, from, dx, dy, len)
     -- enemies, over the whole way (the nearest point of each piece between
     -- samples): never closer to the nearest one, nor to any whose range
     -- reaches the origin; never into a range that doesn't
-    if foe and seg_dist(prev, p, foe) < foe_floor then return "enemy" end
-    for k, e in ipairs(v.enemies) do
-      local d, f = seg_dist(prev, p, e), floors[k]
-      if (f.strict and d <= f.min) or (not f.strict and d < f.min) then return "enemy" end
+    if foe and seg_dist(prev, p, foe) < foe_d - ENEMY_SLACK then return "enemy" end
+    for _, e in ipairs(v.enemies) do
+      local r, d_o, d = e.range + RANGE_MARGIN, dist(s.origin, e), seg_dist(prev, p, e)
+      if d_o > r then
+        if d <= r then return "enemy" end
+      elseif d < d_o - ENEMY_SLACK then
+        return "enemy"
+      end
     end
     prev = p
     -- fire: the ones the character is in only moving away, the others kept off
@@ -404,7 +399,7 @@ local function refusal(c, s, v, from, dx, dy, len)
     end
     if not by_body and not inside and not standable(c, p) then return "blocked" end
     -- our entities: always checked, the body is no exemption here
-    if own_footprint(c, p, s.ignore or s.under or s.stuck) then return "blocked" end
+    if own_footprint(c, p, exempt) then return "blocked" end
   end
   return nil
 end
@@ -491,8 +486,6 @@ local function repick(task, c, s, v, fire)
       M.MAX_REPICKS))
   end
   s.picks = s.picks + 1
-  -- what it stands on now is no footprint either (a belt may have carried it)
-  s.ignore = under(c, c.position, s.under or s.stuck)
   local p, why = pick(c, s, v)
   if not p then
     if not fire then return true, done(task, c, s) end -- already out: the step ends where it stands
@@ -517,14 +510,6 @@ local function left_of(c, s)
 end
 
 -- One tick of a step under way. `fire` is what the character stands in now.
--- The rest of the way fails its check, also with what the character
--- stands on now exempt (rescanned only then).
-local function recheck_fails(c, s, v)
-  if not refusal(c, s, v, v.here, s.dx, s.dy, left_of(c, s)) then return false end
-  s.ignore = under(c, c.position, s.under or s.stuck)
-  return refusal(c, s, v, v.here, s.dx, s.dy, left_of(c, s)) ~= nil
-end
-
 local function step(task, c, s, fire)
   if game.tick > s.deadline then
     if not fire then return done(task, c, s) end
@@ -549,7 +534,7 @@ local function step(task, c, s, fire)
       if not again then return done(task, c, s) end
       local stop, value = repick(task, c, s, v, again)
       if stop then return value end
-    elseif s.still >= STUCK_TICKS or recheck_fails(c, s, v) then
+    elseif s.still >= STUCK_TICKS or refusal(c, s, v, v.here, s.dx, s.dy, left_of(c, s)) then
       local stop, value = repick(task, c, s, v, fire)
       if stop then return value end
     end
@@ -628,7 +613,6 @@ function M.guard(task, c)
     local origin = { x = c.position.x, y = c.position.y }
     s = { label = hazards.label(fire.name), origin = origin, started = game.tick,
       deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
-    s.under = under(c, origin, s.stuck)
     -- one step-out too many in the window: this one still happens, then the
     -- job ends with the reason (A.3)
     s.cap = count_step(task)

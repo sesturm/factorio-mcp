@@ -61,7 +61,11 @@ surface.find_entities_filtered = function(f)
   local out = {}
   for _, e in ipairs(world) do
     local ok = e.valid
-    if ok and f.position then
+    if ok and f.position and not f.radius then
+      local bb = box_of(e)
+      ok = f.position.x >= bb.left_top.x and f.position.x <= bb.right_bottom.x
+        and f.position.y >= bb.left_top.y and f.position.y <= bb.right_bottom.y
+    elseif ok and f.position then
       local bb = box_of(e)
       -- the engine matches a radius search against the entity's box
       local nx = math.max(bb.left_top.x, math.min(f.position.x, bb.right_bottom.x))
@@ -1280,10 +1284,10 @@ do -- (CR2) a biter runs up mid-step: the character can still walk away from it
   for _ = 1, 400 do
     run(1)
     if not ran and #moves > 0 and dist(c.position, { x = 0.5, y = 0.5 }) >= 0.3 then
-      -- right in front of it now, 1 tile ahead on its way: closer than at the origin by more than 0.25
+      -- right beside it now, 1 tile off its way (its floor, from the origin, drops with it)
       local o = { x = 0.5, y = 0.5 }
       local dd = dist(c.position, o)
-      biter.position = { x = c.position.x + (c.position.x - o.x) / dd, y = c.position.y + (c.position.y - o.y) / dd }
+      biter.position = { x = c.position.x - (c.position.y - o.y) / dd, y = c.position.y + (c.position.x - o.x) / dd }
       ran, d_run, m0 = true, 1.0, #moves + 1
     end
     if status_of(id) ~= "pending" then break end
@@ -1291,10 +1295,76 @@ do -- (CR2) a biter runs up mid-step: the character can still walk away from it
   if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
   local st, detail = status_of(id)
   check(ran, "biter runs up: it came mid-step")
-  check(dist({ x = 0.5, y = 0.5 }, biter.position) - d_run > 0.25, "biter runs up: closer than at the origin")
+  check(dist({ x = 0.5, y = 0.5 }, biter.position) <= 1.25, "biter runs up: well within its range of the origin")
   check(st == "done" and out_of_acid(c.position), "biter runs up: it still walks out (" .. tostring(detail) .. ")")
-  check(closest_to(biter.position, m0) >= d_run - 1e-6, "biter runs up: never closer to it than when it came ("
+  check(closest_to(biter.position, m0) >= dist({ x = 0.5, y = 0.5 }, biter.position) - 0.25 - 1e-6,
+    "biter runs up: never closer to it than the origin allows ("
     .. string.format("%.3f", closest_to(biter.position, m0)) .. ")")
+end
+
+do -- (CR3) carried toward a biter that stands still: the drift is no new floor, the step refuses
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 0.5, y = -4.5 },
+    prototype = { attack_parameters = { range = 1 } } })
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local carried, d_c, m0 = false, nil, nil
+  for _ = 1, 400 do
+    run(1)
+    if not carried and #moves > 0 then
+      c.position = { x = 0.5, y = 0.2 } -- carried toward the biter: 0.3 closer than the origin
+      carried, d_c, m0 = true, dist({ x = 0.5, y = 0.2 }, biter.position), #moves + 1
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  local st, detail = status_of(id)
+  check(carried and dist({ x = 0.5, y = 0.5 }, biter.position) - d_c > 0.25, "drift: carried closer than allowed")
+  check(st == "failed" and has(detail, "no safe straight way out") and has(detail, "enemy 8"),
+    "drift: the step refuses every way (" .. tostring(detail) .. ")")
+  check(#moves < m0, "drift: it doesn't walk on from there")
+end
+
+do -- (CR3) standing at x=1.9 on belt B, belt C at x 2..3: C is never crossed
+  reset(1.9, 0.5)
+  acid(1.9, 0.5)
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 1.5, y = 0.5 }, half = 0.5 })
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 2.5, y = 0.5 }, half = 0.5 })
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 end -- only along the line
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local on_c = false
+  for i = m0, #moves do
+    if moves[i].x + 0.15 > 2 and moves[i].x - 0.15 < 3 then on_c = true end
+  end
+  check(not on_c, "belt C beside: never crossed")
+end
+
+do -- (CR3) a belt the character left is not walked onto again
+  reset(0.5, 0.5)
+  acid(-0.5, 0.5) -- 1 tile west: in it
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = 0.5 }, half = 0.5 })
+  local foot
+  water = function(p)
+    if not foot then return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) end -- north first
+    return not (math.abs((p.x - foot.x) - (p.y - foot.y)) < 1e-6 and p.x >= foot.x - 1e-6) -- then only south-east
+  end
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  local m0
+  for _ = 1, 400 do
+    run(1)
+    if not foot and c.position.y < -0.05 then foot = { x = c.position.x, y = c.position.y }; m0 = #moves + 1 end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  check(foot ~= nil, "left belt: it got off it")
+  local back = false
+  for i = m0 or (#moves + 1), #moves do
+    local p = moves[i]
+    if p.x + 0.15 > 0 and p.x - 0.15 < 1 and p.y + 0.15 > 0 and p.y - 0.15 < 1 then back = true end
+  end
+  check(not back, "left belt: never walked onto it again")
 end
 
 do -- (CR2) carried onto the next belt tile mid-step: it still steps out; a belt farther on still blocks
