@@ -278,6 +278,7 @@ local function note_attack(name, cause, health, now)
   local text = attack_text(name, cause, health)
   local d = dropped_counts()
   local more = 0
+  if type(d[name]) == "table" then d[name][key] = nil end -- this event names it
   for _ in pairs(type(d[name]) == "table" and d[name] or {}) do more = more + 1 end
   d[name] = nil
   if more > 0 then

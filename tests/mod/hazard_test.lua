@@ -1290,6 +1290,23 @@ do -- (CR17) the dropped-cause note counts distinct causes, not hits; ground eve
   check(last.kind == "attacked" and last.ground == true, "ground: the event carries ground = true")
 end
 
+do -- (CR20) the dropped cause reported itself later is not counted in its own "+N more"
+  reset(0.5, 0.5)
+  for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "medium-spitter" }) do
+    local e = ent({ name = n, type = "unit", force = ef, position = { x = 2.5 + i, y = 0.5 } })
+    game.tick = game.tick + 1
+    damage("physical", { cause = e })
+  end
+  local big = ent({ name = "big-biter", type = "unit", force = ef, position = { x = 8.5, y = 0.5 } })
+  game.tick = game.tick + 1
+  damage("physical", { cause = big })
+  game.tick = game.tick + 300
+  damage("physical", { cause = big })
+  local t = event_texts("attacked")
+  check(has(t[#t], "big-biter") and not has(t[#t], "more cause"),
+    "dropped: the dropped cause, reported later, is not counted as +1 itself ('" .. tostring(t[#t]) .. "')")
+end
+
 local function flood(n)
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
   local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 2.5, y = 0.5 } })
