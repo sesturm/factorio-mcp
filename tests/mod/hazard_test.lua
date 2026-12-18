@@ -295,7 +295,7 @@ local function status_of(id)
 end
 local function event_texts(kind)
   local out = {}
-  for _, e in ipairs(storage.events.list) do if e.kind == kind then out[#out + 1] = e.text end end
+  for _, e in ipairs(events.all()) do if e.kind == kind then out[#out + 1] = e.text end end
   return out
 end
 local function dist(a, b) return math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2) end
@@ -1237,25 +1237,6 @@ do -- (CR) a guard failure keeps the runner's progress in the detail
   check(not has(d2, "before that"), "progress: a runner without a report adds nothing (" .. tostring(d2) .. ")")
 end
 
-do -- (CR16) attacked events never push a job result out of the shared ring
-  reset(0.5, 0.5)
-  events.push("job_failed", "Anna's job #7 failed", { companion = "Anna" })
-  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
-  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 2.5, y = 0.5 } })
-  for _ = 1, 80 do
-    game.tick = game.tick + 300
-    damage("physical", { cause = biter })
-    damage("acid", { cause = spitter })
-  end
-  local kept, attacked = false, 0
-  for _, e in ipairs(storage.events.list) do
-    if e.kind == "job_failed" then kept = true end
-    if e.kind == "attacked" then attacked = attacked + 1 end
-  end
-  check(kept, "ring: another character's job_failed survives 160 attacked events")
-  check(attacked <= 50, "ring: attacked events fill at most half of it (" .. attacked .. ")")
-end
-
 do -- (CR16) the cause cap never hides ground acid; dropped attackers are counted on the next event
   reset(0.5, 0.5)
   for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "medium-spitter" }) do
@@ -1285,24 +1266,6 @@ do -- (CR16) the cause cap never hides ground acid; dropped attackers are counte
   check(#t == 7 and not has(t[7], "more cause"), "cap: the count is reset after it was reported")
 end
 
-do -- (CR17) the ring: Tim's attacker flood never evicts Anna's ground event
-  reset(0.5, 0.5)
-  events.push("attacked", "Anna is taking acid damage from the ground (spitter acid): health 100/250.",
-    { companion = "Anna", ground = true })
-  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
-  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 2.5, y = 0.5 } })
-  for _ = 1, 80 do
-    game.tick = game.tick + 300
-    damage("physical", { cause = biter })
-    damage("acid", { cause = spitter })
-  end
-  local kept = false
-  for _, e in ipairs(storage.events.list) do
-    if e.kind == "attacked" and e.companion == "Anna" and e.ground then kept = true end
-  end
-  check(kept, "ring: Anna's ground event survives Tim's attacker flood")
-end
-
 do -- (CR17) the dropped-cause note counts distinct causes, not hits; ground events say so
   reset(0.5, 0.5)
   for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "medium-spitter" }) do
@@ -1322,62 +1285,74 @@ do -- (CR17) the dropped-cause note counts distinct causes, not hits; ground eve
   check(has(t[#t], "+1 more cause not reported"), "dropped: one attacker hitting 10 times is +1 ('" .. tostring(t[#t]) .. "')")
   local puddle = acid(0.5, 0.5)
   damage("acid", { source = puddle })
-  local last = storage.events.list[#storage.events.list]
+  local all = events.all()
+  local last = all[#all]
   check(last.kind == "attacked" and last.ground == true, "ground: the event carries ground = true")
 end
 
-do -- (CR18) full ring: a new ground push never evicts a job result while lower classes are there
-  reset(0.5, 0.5)
-  storage.events.list = {}
-  events.push("job_failed", "Anna's job #7 failed", { companion = "Anna" })
-  for i = 1, 49 do
-    events.push("attacked", "ground " .. i, { companion = (i % 2 == 0) and "Anna" or "Bernd", ground = true })
+local function flood(n)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 2.5, y = 0.5 } })
+  for _ = 1, n do
+    game.tick = game.tick + 300
+    damage("physical", { cause = biter })
+    damage("acid", { cause = spitter })
   end
-  for i = 1, 50 do events.push("destroyed", "destroyed " .. i) end
-  check(#storage.events.list == 100, "full ring: set up (" .. #storage.events.list .. ")")
+end
+
+do -- (CR19) 150 job results never block acid: attacked events have their own ring
+  reset(0.5, 0.5)
+  for i = 1, 150 do events.push("job_done", "job #" .. i .. " done", { companion = "Tim" }) end
   local puddle = acid(0.5, 0.5)
   damage("acid", { source = puddle })
-  local job, mine = false, false
-  for _, e in ipairs(storage.events.list) do
-    if e.kind == "job_failed" then job = true end
-    if e.kind == "attacked" and e.companion == "Tim" then mine = true end
-  end
-  check(job and mine and #storage.events.list == 100, "full ring: Tim's ground event in, the job_failed kept")
+  local t = event_texts("attacked")
+  check(#t == 1 and has(t[1], "acid damage from the ground"), "rings: acid reported after 150 job results")
+  check(#storage.events.list == 100, "rings: the main ring is plain FIFO at 100 (" .. #storage.events.list .. ")")
 end
 
-do -- (CR18) an attacker push at the cap with only ground events there is dropped
+do -- (CR19) Tim's flood never evicts Anna's attacked events nor any main-ring event
   reset(0.5, 0.5)
-  storage.events.list = {}
-  for i = 1, 50 do events.push("attacked", "ground " .. i, { companion = "Anna", ground = true }) end
-  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
-  damage("physical", { cause = biter })
-  local ground, attacker = 0, 0
-  for _, e in ipairs(storage.events.list) do
-    if e.kind == "attacked" then
-      if e.ground then ground = ground + 1 else attacker = attacker + 1 end
-    end
+  events.push("attacked", "Anna ground", { companion = "Anna", ground = true })
+  events.push("attacked", "Anna biter", { companion = "Anna" })
+  events.push("job_failed", "Anna's job #7 failed", { companion = "Anna" })
+  events.push("optional_job_failed", "Tim's optional job #8 failed", { companion = "Tim" })
+  for i = 1, 5 do events.push("destroyed", "destroyed " .. i) end
+  flood(80)
+  local seen, tim = {}, 0
+  for _, e in ipairs(events.all()) do
+    seen[e.text] = true
+    if e.kind == "attacked" and e.companion == "Tim" then tim = tim + 1 end
   end
-  check(ground == 50 and attacker == 0, "cap: the attacker push is dropped, the ground events stay ("
-    .. ground .. ", " .. attacker .. ")")
+  check(seen["Anna ground"] and seen["Anna biter"], "rings: Anna's attacked events survive Tim's flood")
+  check(seen["Anna's job #7 failed"] and seen["Tim's optional job #8 failed"] and seen["destroyed 5"],
+    "rings: job results, optional_job_failed and other events survive the flood")
+  check(tim == 30, "rings: Tim's ring holds 30 (" .. tim .. ")")
 end
 
-do -- (CR18) four characters' ground events never take more than half the ring
+do -- (CR19) a full ring evicts its own oldest attacker event before a ground one
   reset(0.5, 0.5)
-  storage.events.list = {}
-  events.push("job_failed", "Rudi's job #3 failed", { companion = "Rudi" })
-  local most = 0
-  for i = 1, 300 do
-    -- the fourth one joins only once the cap is reached
-    local who = i > 150 and ({ "Anna", "Bernd", "Rudi", "Tim" })[i % 4 + 1] or ({ "Anna", "Bernd", "Rudi" })[i % 3 + 1]
-    events.push("attacked", "ground " .. i, { companion = who, ground = true })
-    if i % 7 == 0 then events.push("destroyed", "destroyed " .. i) end
-    local n = 0
-    for _, e in ipairs(storage.events.list) do if e.kind == "attacked" then n = n + 1 end end
-    if n > most then most = n end
-  end
-  local job = false
-  for _, e in ipairs(storage.events.list) do if e.kind == "job_failed" then job = true end end
-  check(most <= 50 and job, "cap: attacked events stay at or below 50 (" .. most .. "), the job_failed kept")
+  local puddle = acid(0.5, 0.5)
+  damage("acid", { source = puddle })
+  for _, ent_ in ipairs(world) do if ent_.type == "fire" then ent_.valid = false end end
+  flood(40)
+  local ground = false
+  for _, e in ipairs(events.all()) do if e.kind == "attacked" and e.ground then ground = true end end
+  check(ground, "rings: the ground event outlives 80 newer attacker events")
+end
+
+do -- (CR19) get_events since_id: both stores, in id order
+  reset(0.5, 0.5)
+  events.push("job_done", "a", { companion = "Tim" })
+  events.push("attacked", "b", { companion = "Tim" })
+  events.push("destroyed", "c")
+  events.push("attacked", "d", { companion = "Anna" })
+  events.push("job_done", "e", { companion = "Tim" })
+  local r = events.get({ since_id = 1 })
+  local texts = {}
+  for _, e in ipairs(r.events) do texts[#texts + 1] = e.text end
+  check(table.concat(texts, ",") == "b,c,e" and r.last_id == 5, "get: both stores, in id order, only mine ("
+    .. table.concat(texts, ",") .. ")")
+  storage.cursors = nil
 end
 
 do -- (CR) retiring a companion drops its throttle table: a new body of that name is reported at once
@@ -1392,9 +1367,10 @@ do -- (CR) retiring a companion drops its throttle table: a new body of that nam
   real.retire()
   real.set_context(nil)
   check(storage.events.attack_by_cause and storage.events.attack_by_cause.Tim == nil, "retire: the throttle table is gone")
+  check(storage.events.attacked_by == nil or storage.events.attacked_by.Tim == nil, "retire: the attacked ring is gone")
   game.tick = game.tick + 10
   damage("physical", { cause = biter })
-  check(#event_texts("attacked") == 2, "retire: the new body's first hit is reported")
+  check(#event_texts("attacked") == 1, "retire: the new body's first hit is reported (the old ring is gone)")
 end
 
 do -- (CR2) a biter runs up mid-step: the character can still walk away from it

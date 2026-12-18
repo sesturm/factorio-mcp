@@ -344,6 +344,7 @@ function M.retire()
   local ev = storage.events
   if type(ev) == "table" and type(ev.attack_by_cause) == "table" then ev.attack_by_cause[name] = nil end
   if type(ev) == "table" and type(ev.attack_dropped) == "table" then ev.attack_dropped[name] = nil end
+  if type(ev) == "table" and type(ev.attacked_by) == "table" then ev.attacked_by[name] = nil end
   return { retired = name }
 end
 

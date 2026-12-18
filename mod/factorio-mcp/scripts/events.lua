@@ -1,6 +1,7 @@
 -- Event log: things that happen while nobody asked (job finished/failed, a
 -- character attacked or killed, our buildings damaged or destroyed, research
--- finished, duty supply warnings). A ring buffer read with cursors
+-- finished, duty supply warnings). A ring buffer (plus one ring per
+-- companion for "attacked", merged by id) read with cursors
 -- (since_id) — reads never consume, so any number of MCP instances can
 -- follow it. Each instance only sees events for its own character plus
 -- force-wide ones (no companion field).
@@ -11,7 +12,8 @@ local hazards = require("scripts.hazards")
 local M = {}
 
 local MAX_EVENTS = 100
-local ATTACK_THROTTLE_TICKS = 300 -- at most one "attacked" event per character per 5s, naming every cause
+local MAX_ATTACKED = 30 -- "attacked" events kept per companion, in its own ring
+local ATTACK_THROTTLE_TICKS = 300 -- at most one "attacked" event per character and cause per 5s
 local COMBAT_WINDOW_TICKS = 300 -- 5s aggregation window for force-entity damage
 local COMBAT_LISTED = 5 -- entities named per "under attack" event
 local COMBAT_KINDS = { attacked = true, died = true, under_attack = true, destroyed = true }
@@ -22,58 +24,21 @@ local function buffer()
   return storage.events
 end
 
--- One priority for the ring (a higher class number is kept for less long):
--- 1 job results and deaths, 2 ground attacks, 3 other events, 4 attacker
--- attacks.
-local function ring_class(x)
-  local kind = tostring(x.kind)
-  if kind:sub(1, 4) == "job_" or kind == "died" then return 1 end
-  if kind == "attacked" then return x.ground and 2 or 4 end
-  return 3
-end
-
--- The event to make room with, among those `only` accepts (all when nil):
--- from the lowest-priority class present, the oldest of the same companion
--- if it has one, else the oldest. Returns its index and class.
-local function victim(list, who, only)
-  local worst, own, any = 0, nil, nil
-  for i, x in ipairs(list) do
-    if not only or only(x) then
-      local c = ring_class(x)
-      if c > worst then worst, own, any = c, nil, nil end
-      if c == worst then
-        any = any or i
-        if x.companion == who then own = own or i end
-      end
-    end
+-- "attacked" events live in one ring per companion (attacked_by[name],
+-- MAX_ATTACKED each), apart from the main ring: a flood of attacks never
+-- pushes out a job result or another character's events, and a pile of job
+-- results never blocks an attack. A full companion ring drops its oldest
+-- attacker event, else its oldest event; a push always succeeds. Both
+-- stores share the id counter; readers merge them by id (M.all). An older
+-- mod sees only the main ring.
+local function attacked_ring(ev, name)
+  if type(ev.attacked_by) ~= "table" then ev.attacked_by = {} end
+  local ring = ev.attacked_by[name]
+  if type(ring) ~= "table" then
+    ring = {}
+    ev.attacked_by[name] = ring
   end
-  if not any then return nil end
-  return own or any, worst
-end
-
-local function is_attacked(x) return x.kind == "attacked" end
-
--- Makes room for e, or says it is dropped (false): the victim of a full
--- ring, and of the attacked cap (attacked events at half the ring) for an
--- attacked event, is never more important than e itself.
-local function make_room(list, e)
-  local cls = ring_class(e)
-  if e.kind == "attacked" then
-    local n = 0
-    for _, x in ipairs(list) do if x.kind == "attacked" then n = n + 1 end end
-    if n >= MAX_EVENTS / 2 then
-      local i, c = victim(list, e.companion, is_attacked)
-      if c < cls then return false end
-      table.remove(list, i)
-    end
-  end
-  -- (a loop: a ring left longer by an older version shrinks back)
-  while #list >= MAX_EVENTS do
-    local i, c = victim(list, e.companion)
-    if c < cls then return false end
-    table.remove(list, i)
-  end
-  return true
+  return ring
 end
 
 function M.push(kind, text, extra)
@@ -82,10 +47,39 @@ function M.push(kind, text, extra)
   if extra then
     for k, v in pairs(extra) do e[k] = v end
   end
-  -- dropped: the ring keeps what matters more (the id is not used)
-  if not make_room(ev.list, e) then return end
   ev.next_id = ev.next_id + 1
+  if kind == "attacked" and e.companion ~= nil then
+    local ring = attacked_ring(ev, e.companion)
+    while #ring >= MAX_ATTACKED do
+      local victim = 1
+      for i, x in ipairs(ring) do
+        if not x.ground then victim = i break end
+      end
+      table.remove(ring, victim)
+    end
+    ring[#ring + 1] = e
+    return
+  end
   ev.list[#ev.list + 1] = e
+  while #ev.list > MAX_EVENTS do
+    table.remove(ev.list, 1)
+  end
+end
+
+-- Every event in both stores, by id (oldest first).
+function M.all()
+  local ev = buffer()
+  local out = {}
+  for _, e in ipairs(ev.list) do out[#out + 1] = e end
+  if type(ev.attacked_by) == "table" then
+    for _, ring in pairs(ev.attacked_by) do
+      if type(ring) == "table" then
+        for _, e in ipairs(ring) do out[#out + 1] = e end
+      end
+    end
+  end
+  table.sort(out, function(a, b) return a.id < b.id end)
+  return out
 end
 
 function M.get(params)
@@ -95,7 +89,7 @@ function M.get(params)
   local since = tonumber(params.since_id) or (cur and cur.events) or 0
   local ev = buffer()
   local out = {}
-  for _, e in ipairs(ev.list) do
+  for _, e in ipairs(M.all()) do
     if e.id > since and (e.companion == nil or e.companion == me) then
       out[#out + 1] = e
     end
@@ -339,7 +333,7 @@ end
 function M.recent(ticks)
   local cutoff = game.tick - (tonumber(ticks) or 0)
   local out = {}
-  for _, e in ipairs(buffer().list) do
+  for _, e in ipairs(M.all()) do
     if e.tick >= cutoff and COMBAT_KINDS[e.kind] then
       out[#out + 1] = { tick = e.tick, kind = e.kind, text = e.text }
     end

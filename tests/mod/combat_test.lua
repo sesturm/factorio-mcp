@@ -160,7 +160,7 @@ check(cl[2].names[2].name == "small-biter" and cl[2].names[2].count == 6 and cl[
 events.on_entity_damaged({ entity = wallA })
 events.on_entity_damaged({ entity = turretC })
 local fed = 0
-for _, e in ipairs(storage.events.list) do
+for _, e in ipairs(events.all()) do
   if e.kind == "under_attack" then fed = fed + 1 end
 end
 check(fed == 0, "events: damage inside the window does not push yet")
@@ -168,7 +168,7 @@ game.tick = game.tick + 300
 events.flush_combat()
 fed = 0
 local last = nil
-for _, e in ipairs(storage.events.list) do
+for _, e in ipairs(events.all()) do
   if e.kind == "under_attack" then fed, last = fed + 1, e end
 end
 check(fed == 1, "events: the window flushes as ONE under_attack event")
@@ -179,7 +179,7 @@ check(has(last.text, "2 of our entities"), "events: the event counts our damaged
 -- events: a death pushes immediately, with the cause -------------------------
 events.on_entity_died({ entity = turretC, cause = ent { name = "behemoth-biter", type = "unit", force = ef } })
 local died = nil
-for _, e in ipairs(storage.events.list) do
+for _, e in ipairs(events.all()) do
   if e.kind == "destroyed" then died = e end
 end
 check(died ~= nil and has(died.text, "our gun-turret at (101.0, 98.0) was destroyed by behemoth-biter"),
@@ -190,21 +190,21 @@ local me = ent { name = "character", char_name = "tester", type = "character", h
 events.on_entity_damaged({ entity = me })
 events.on_entity_damaged({ entity = me })
 local attacked = 0
-for _, e in ipairs(storage.events.list) do
+for _, e in ipairs(events.all()) do
   if e.kind == "attacked" then attacked = attacked + 1 end
 end
 check(attacked == 1, "events: character damage stays throttled to one event per window")
 local personal = nil
-for _, e in ipairs(storage.events.list) do
+for _, e in ipairs(events.all()) do
   if e.kind == "attacked" then personal = e end
 end
 check(personal ~= nil and personal.companion == "tester" and has(personal.text, "tester is being attacked"),
   "events: the personal attack event is companion-scoped")
 
 -- events: enemy-force damage is ignored ----------------------------------------
-local before = #storage.events.list
+local before = #events.all()
 events.on_entity_damaged({ entity = enemies[1] })
-check(#storage.events.list == before, "events: damage to enemy entities pushes nothing")
+check(#events.all() == before, "events: damage to enemy entities pushes nothing")
 
 -- events.recent filters kinds and ticks ----------------------------------------
 game.tick = game.tick + 100
