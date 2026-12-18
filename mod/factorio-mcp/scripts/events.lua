@@ -22,29 +22,58 @@ local function buffer()
   return storage.events
 end
 
--- Making room for an attacked event (ring full, or attacked events already
--- half of it), by priority: job results and deaths, then ground attacks,
--- then other events, then attacker attacks are kept longest. So the oldest
--- attacker attack of the same companion goes first, then the oldest
--- attacker attack of anyone, then the oldest ground attack of the same
--- companion, and only with the ring full the oldest event. Returns the
--- index to remove, or nil.
-local function attacked_victim(list, who)
-  local n, own_attacker, any_attacker, own_ground = 0, nil, nil, nil
+-- One priority for the ring (a higher class number is kept for less long):
+-- 1 job results and deaths, 2 ground attacks, 3 other events, 4 attacker
+-- attacks.
+local function ring_class(x)
+  local kind = tostring(x.kind)
+  if kind:sub(1, 4) == "job_" or kind == "died" then return 1 end
+  if kind == "attacked" then return x.ground and 2 or 4 end
+  return 3
+end
+
+-- The event to make room with, among those `only` accepts (all when nil):
+-- from the lowest-priority class present, the oldest of the same companion
+-- if it has one, else the oldest. Returns its index and class.
+local function victim(list, who, only)
+  local worst, own, any = 0, nil, nil
   for i, x in ipairs(list) do
-    if x.kind == "attacked" then
-      n = n + 1
-      if x.ground then
-        if x.companion == who then own_ground = own_ground or i end
-      else
-        any_attacker = any_attacker or i
-        if x.companion == who then own_attacker = own_attacker or i end
+    if not only or only(x) then
+      local c = ring_class(x)
+      if c > worst then worst, own, any = c, nil, nil end
+      if c == worst then
+        any = any or i
+        if x.companion == who then own = own or i end
       end
     end
   end
-  local full = #list >= MAX_EVENTS
-  if not (full or n >= MAX_EVENTS / 2) then return nil end
-  return own_attacker or any_attacker or own_ground or (full and 1 or nil)
+  if not any then return nil end
+  return own or any, worst
+end
+
+local function is_attacked(x) return x.kind == "attacked" end
+
+-- Makes room for e, or says it is dropped (false): the victim of a full
+-- ring, and of the attacked cap (attacked events at half the ring) for an
+-- attacked event, is never more important than e itself.
+local function make_room(list, e)
+  local cls = ring_class(e)
+  if e.kind == "attacked" then
+    local n = 0
+    for _, x in ipairs(list) do if x.kind == "attacked" then n = n + 1 end end
+    if n >= MAX_EVENTS / 2 then
+      local i, c = victim(list, e.companion, is_attacked)
+      if c < cls then return false end
+      table.remove(list, i)
+    end
+  end
+  -- (a loop: a ring left longer by an older version shrinks back)
+  while #list >= MAX_EVENTS do
+    local i, c = victim(list, e.companion)
+    if c < cls then return false end
+    table.remove(list, i)
+  end
+  return true
 end
 
 function M.push(kind, text, extra)
@@ -53,15 +82,10 @@ function M.push(kind, text, extra)
   if extra then
     for k, v in pairs(extra) do e[k] = v end
   end
+  -- dropped: the ring keeps what matters more (the id is not used)
+  if not make_room(ev.list, e) then return end
   ev.next_id = ev.next_id + 1
-  if kind == "attacked" then
-    local victim = attacked_victim(ev.list, e.companion)
-    if victim then table.remove(ev.list, victim) end
-  end
   ev.list[#ev.list + 1] = e
-  if #ev.list > MAX_EVENTS then
-    table.remove(ev.list, 1)
-  end
 end
 
 function M.get(params)

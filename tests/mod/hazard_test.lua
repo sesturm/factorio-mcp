@@ -1326,6 +1326,60 @@ do -- (CR17) the dropped-cause note counts distinct causes, not hits; ground eve
   check(last.kind == "attacked" and last.ground == true, "ground: the event carries ground = true")
 end
 
+do -- (CR18) full ring: a new ground push never evicts a job result while lower classes are there
+  reset(0.5, 0.5)
+  storage.events.list = {}
+  events.push("job_failed", "Anna's job #7 failed", { companion = "Anna" })
+  for i = 1, 49 do
+    events.push("attacked", "ground " .. i, { companion = (i % 2 == 0) and "Anna" or "Bernd", ground = true })
+  end
+  for i = 1, 50 do events.push("destroyed", "destroyed " .. i) end
+  check(#storage.events.list == 100, "full ring: set up (" .. #storage.events.list .. ")")
+  local puddle = acid(0.5, 0.5)
+  damage("acid", { source = puddle })
+  local job, mine = false, false
+  for _, e in ipairs(storage.events.list) do
+    if e.kind == "job_failed" then job = true end
+    if e.kind == "attacked" and e.companion == "Tim" then mine = true end
+  end
+  check(job and mine and #storage.events.list == 100, "full ring: Tim's ground event in, the job_failed kept")
+end
+
+do -- (CR18) an attacker push at the cap with only ground events there is dropped
+  reset(0.5, 0.5)
+  storage.events.list = {}
+  for i = 1, 50 do events.push("attacked", "ground " .. i, { companion = "Anna", ground = true }) end
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  damage("physical", { cause = biter })
+  local ground, attacker = 0, 0
+  for _, e in ipairs(storage.events.list) do
+    if e.kind == "attacked" then
+      if e.ground then ground = ground + 1 else attacker = attacker + 1 end
+    end
+  end
+  check(ground == 50 and attacker == 0, "cap: the attacker push is dropped, the ground events stay ("
+    .. ground .. ", " .. attacker .. ")")
+end
+
+do -- (CR18) four characters' ground events never take more than half the ring
+  reset(0.5, 0.5)
+  storage.events.list = {}
+  events.push("job_failed", "Rudi's job #3 failed", { companion = "Rudi" })
+  local most = 0
+  for i = 1, 300 do
+    -- the fourth one joins only once the cap is reached
+    local who = i > 150 and ({ "Anna", "Bernd", "Rudi", "Tim" })[i % 4 + 1] or ({ "Anna", "Bernd", "Rudi" })[i % 3 + 1]
+    events.push("attacked", "ground " .. i, { companion = who, ground = true })
+    if i % 7 == 0 then events.push("destroyed", "destroyed " .. i) end
+    local n = 0
+    for _, e in ipairs(storage.events.list) do if e.kind == "attacked" then n = n + 1 end end
+    if n > most then most = n end
+  end
+  local job = false
+  for _, e in ipairs(storage.events.list) do if e.kind == "job_failed" then job = true end end
+  check(most <= 50 and job, "cap: attacked events stay at or below 50 (" .. most .. "), the job_failed kept")
+end
+
 do -- (CR) retiring a companion drops its throttle table: a new body of that name is reported at once
   reset(0.5, 0.5)
   local stub = package.loaded["scripts.companion"]
