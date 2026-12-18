@@ -140,10 +140,6 @@ local function acid(x, y, o)
     position = { x = x, y = y }, half = 0.5 })
 end
 
--- trains: { speed, carriages = { {position} } }
-trains = {}
-game.train_manager = { get_trains = function() return trains end }
-
 local c
 local function reset(x, y)
   world = {}
@@ -155,7 +151,6 @@ local function reset(x, y)
   perceive_breaks = false
   body_gone = false
   engine_blocked = false
-  trains = {}
   storage.events = { list = {}, next_id = 1 }
   storage.hazard_hits = nil
   c = { valid = true, name = "character", type = "character", force = pf, surface = surface,
@@ -1421,18 +1416,27 @@ do -- (CR6) an inserter on the character's tile collides: never exempt, never cr
   check(ins.valid, "inserter on the tile: still there")
 end
 
-do -- (CR7) on a curved rail whose box doesn't hold the tile's centre: rails are walkable, it steps out across
+do -- (CR7) standing on a curved rail (its box doesn't hold the tile's centre): it can leave it
   reset(0.5, 0.5)
   acid(0.5, 0.5)
-  ent({ name = "curved-rail-b", type = "curved-rail-b", force = pf, position = { x = 2.5, y = 0.5 },
+  local rail = ent({ name = "curved-rail-b", type = "curved-rail-b", force = pf, position = { x = 2.5, y = 0.5 },
     bounding_box = { left_top = { x = 0.55, y = -1.5 }, right_bottom = { x = 4.5, y = 2.5 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
-  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end -- only east, along the rail
+  local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
   local st, detail = status_of(id)
-  check(st == "done" and out_of_acid(c.position), "curved rail: it steps out across the rail (" .. tostring(detail)
-    .. ")")
+  check(st == "done" and out_of_acid(c.position), "curved rail: it leaves it (" .. tostring(detail) .. ")")
+  local closer = false
+  local last = dist({ x = 0.5, y = 0.5 }, rail.position)
+  for k = m0, #moves do
+    local p = moves[k]
+    if p.x + 0.15 > 0.55 and p.y + 0.15 > -1.5 and p.y - 0.15 < 2.5 then
+      if dist(p, rail.position) < last - 1e-9 then closer = true end
+      last = dist(p, rail.position)
+    end
+  end
+  check(not closer, "curved rail: only away from it while on it")
 end
 
 do -- (CR8) a lane splitter blocks like any belt
@@ -1449,90 +1453,85 @@ do -- (CR8) a lane splitter blocks like any belt
   check(not on, "lane splitter: never crossed")
 end
 
--- a straight rail across the only free way (east), and maybe a train
-local function rail_crossing(train, x0)
+-- a straight rail (a real 2x2 box) across the only free way (east)
+local function rail_crossing(x0)
   x0 = x0 or 0.5
   reset(x0, 0.5)
   acid(x0, 0.5)
-  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.0, y = 0.5 },
-    bounding_box = { left_top = { x = 1.5, y = -0.5 }, right_bottom = { x = 2.5, y = 1.5 } },
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.5, y = 1.0 },
+    bounding_box = { left_top = { x = 1.5, y = 0.0 }, right_bottom = { x = 3.5, y = 2.0 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
-  if train then trains = { train } end
   water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < x0 - 1e-6 end
   local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
-  local crossed = false
-  for i = m0, #moves do if moves[i].x - 0.15 > 1.6 then crossed = true end end
-  return status_of(id), select(2, status_of(id)), crossed
+  local on = false
+  for k = m0, #moves do if moves[k].x + 0.15 > 1.5 then on = true end end
+  return status_of(id), select(2, status_of(id)), on
 end
-local function car(x, y) return { valid = true, position = { x = x, y = y } } end
 
-do -- (CR8) a moving train 30 tiles off: the rail isn't crossed
-  local st, detail, crossed = rail_crossing({ speed = 0.5, manual_mode = true, carriages = { car(2.0, -29.5) } })
-  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "moving train: the rail is refused ("
+do -- (CR10) a rail on the only free line: never crossed, whatever trains do
+  local st, detail, on = rail_crossing()
+  check(st == "failed" and has(detail, "no safe straight way out") and not on, "rail on the line: refused ("
     .. tostring(detail) .. ")")
 end
 
-do -- (CR9) grazing the rail at x=1.4 (its box 1.5..2.5), a train moving: east through it is refused
-  local st, detail, crossed = rail_crossing({ speed = 0.5, manual_mode = true, carriages = { car(2.0, -29.5) } }, 1.4)
-  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "graze: refused (" .. tostring(detail) .. ")")
-end
-
-do -- (CR9) an automatic train stopped 2 tiles from the crossing: it may start any tick, refused
-  local st, detail, crossed = rail_crossing({ speed = 0, manual_mode = false, carriages = { car(2.0, -1.5) } })
-  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "automatic train: refused (" .. tostring(detail)
-    .. ")")
-end
-
-do -- (CR9) a manual train parked: the rail is walkable
-  local st, detail, crossed = rail_crossing({ speed = 0, manual_mode = true, carriages = { car(2.0, -1.5) } })
-  check(st == "done" and crossed, "parked manual train: it crosses the rail (" .. tostring(detail) .. ")")
-end
-
-do -- (CR8) trains can't be read: the rail is refused (A.2)
-  local orig = game.train_manager.get_trains
-  game.train_manager.get_trains = function() error("trains unreadable") end
-  local st, detail, crossed = rail_crossing(nil)
-  game.train_manager.get_trains = orig
-  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "unreadable trains: the rail is refused ("
-    .. tostring(detail) .. ")")
-end
-
-do -- (CR9) standing on a rail with a train moving: it lifts its feet off to the side, never along the track
-  reset(0.5, 0.5)
-  acid(0.5, 0.5)
-  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 0.5 },
-    bounding_box = { left_top = { x = -1.5, y = 0.1 }, right_bottom = { x = 2.5, y = 0.9 } },
+do -- (CR10) a diagonal step past a rail's corner: refused
+  reset(0.75, 0.75)
+  acid(0.75, 0.75)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.0, y = 2.0 },
+    bounding_box = { left_top = { x = 1.0, y = 1.0 }, right_bottom = { x = 3.0, y = 3.0 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
-  trains = { { speed = 0.5, manual_mode = true, carriages = { car(30.5, 0.5) } } }
+  local o = { x = 0.75, y = 0.75 }
+  water = function(p) return not (math.abs((p.x - o.x) - (p.y - o.y)) < 1e-6 and p.x >= o.x - 1e-6) end
   local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
   local st, detail = status_of(id)
-  check(st == "done" and out_of_acid(c.position), "on a rail, train moving: it steps off (" .. tostring(detail) .. ")")
-  local along = false
-  for i = m0, #moves do
-    local p = moves[i]
-    -- its feet leave the rail within its first step (samples are 0.5 apart)
-    if dist(p, { x = 0.5, y = 0.5 }) > 0.75 and p.y + 0.15 > 0.1 and p.y - 0.15 < 0.9 then
-      along = true
-    end
+  local on = false
+  for k = m0, #moves do
+    local p = moves[k]
+    if p.x + 0.15 > 1.0 and p.y + 0.15 > 1.0 then on = true end
   end
-  check(not along, "on a rail, train moving: off the track within its first step, never along it")
+  check(st == "failed" and not on, "rail corner: the diagonal past it is refused (" .. tostring(detail) .. ")")
 end
 
-do -- (CR6) a rail reaching in from the neighbour tile: rails are walkable, it steps out across
+do -- (CR10) in the middle of a 2x2 straight rail of a track: it steps off sideways, never along the track
+  reset(1.0, 1.0)
+  acid(1.0, 1.0)
+  for _, x in ipairs({ -1.0, 1.0, 3.0 }) do
+    ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = x, y = 1.0 },
+      bounding_box = { left_top = { x = x - 1, y = 0.0 }, right_bottom = { x = x + 1, y = 2.0 } },
+      prototype = { collision_mask = { layers = { rail = true } } } })
+  end
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  check(st == "done" and out_of_acid(c.position) and (c.position.y < 0 or c.position.y > 2),
+    "2x2 rail: it steps off sideways (" .. tostring(detail) .. ")")
+  local along = false
+  for k = m0, #moves do
+    local p = moves[k]
+    if p.y + 0.15 > 0 and p.y - 0.15 < 2 and (p.x + 0.15 > 2 or p.x - 0.15 < 0) then along = true end
+  end
+  check(not along, "2x2 rail: never onto the next rail of the track")
+end
+
+do -- (CR6) a rail reaching in from the neighbour tile, across the only free way: refused
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 1.8, y = 0.5 },
     bounding_box = { left_top = { x = 0.8, y = -0.5 }, right_bottom = { x = 2.8, y = 1.5 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
   water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end -- only east
+  local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
   local st, detail = status_of(id)
-  check(st == "done" and c.position.x > 2.8, "neighbour rail: walked across it (" .. tostring(detail) .. ")")
+  local on = false
+  for k = m0, #moves do if moves[k].x + 0.15 > 0.8 then on = true end end
+  check(st == "failed" and not on, "neighbour rail: not entered (" .. tostring(detail) .. ")")
 end
 
 do -- (CR3) standing at x=1.9 on belt B, belt C at x 2..3: C is never crossed
