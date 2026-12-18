@@ -1535,6 +1535,60 @@ do -- (CR11) near the centre of a long curved rail, the first fire-free point al
     .. c.position.x .. ")")
 end
 
+do -- (CR12) on a 2x2 rail, only the diagonal free: the ray goes on past the point that still touches the rail
+  reset(0.5, 0.5)
+  acid(0.0, 1.0)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 0.5 },
+    bounding_box = { left_top = { x = -0.5, y = -0.5 }, right_bottom = { x = 1.5, y = 1.5 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  local o = { x = 0.5, y = 0.5 }
+  water = function(p) return not (math.abs((p.x - o.x) + (p.y - o.y)) < 1e-6 and p.x >= o.x - 1e-6) end -- only NE
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  local D = 1 / math.sqrt(2)
+  local p2 = { x = 0.5 + 2 * D, y = 0.5 - 2 * D }
+  check(st == "done" and dist(c.position, p2) < 0.3, "2x2 rail diagonal: out to the 2.0 point (" .. tostring(detail)
+    .. ", at " .. string.format("%.2f, %.2f", c.position.x, c.position.y) .. ")")
+end
+
+do -- (CR12) a target just past the rail's edge: the character never finishes on the rail
+  reset(0.5, 0.5)
+  acid(0.5, 1.05)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 1.0 },
+    bounding_box = { left_top = { x = -5.0, y = -0.84 }, right_bottom = { x = 5.0, y = 1.0 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  water = function(p) return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) end -- only north
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  check(st == "done" and c.position.y + 0.15 < -0.84, "rail edge: it finishes off the rail (" .. tostring(detail)
+    .. ", y " .. string.format("%.2f", c.position.y) .. ")")
+end
+
+do -- (CR12) out of the fire but still on its rail when every way closes: not done, it fails saying so
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 1.0 },
+    bounding_box = { left_top = { x = -5.0, y = -4.0 }, right_bottom = { x = 5.0, y = 1.0 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  local closed = false
+  water = function(p)
+    if closed then return true end
+    return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) -- only north
+  end
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  for _ = 1, 400 do
+    run(1)
+    if not closed and c.position.y <= -1.0 then closed = true end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  local st, detail = status_of(id)
+  check(closed and st == "failed" and has(detail, "stopped on a rail"), "on its rail, way closed: fails saying so ("
+    .. tostring(st) .. ", " .. tostring(detail) .. ")")
+end
+
 do -- (CR6) a rail reaching in from the neighbour tile, across the only free way: refused
   reset(0.5, 0.5)
   acid(0.5, 0.5)

@@ -13,8 +13,10 @@
 -- hazards.standing_in), the runner is held and, for each direction, the
 -- first point along the ray RAY_MIN..RAY_MAX tiles out (every RAY_STEP) that
 -- is out of fire (no fire and no recorded hit within hazards.CLEAR_RADIUS)
--- is a candidate. A candidate counts only when the whole straight segment
--- from the character to it, sampled every SAMPLE tiles, passes:
+-- and whose way passes is the candidate (a way refused only because its
+-- target touches a rail goes on along the ray). A way passes when the whole
+-- straight segment from the character to it, sampled every SAMPLE tiles,
+-- passes:
 --   * fit: known ground a character can stand on (the body's own spot
 --     exempt), none of our own buildings that collide with a character on
 --     it, and no belt (belts block because they carry a character; other
@@ -28,7 +30,9 @@
 --   * rails: never crossed or entered (trains kill, whether one comes can't
 --     be told cheaply); a rail the character stands on now may only be left
 --     (each sample touching it farther from its position than the last),
---     and the target touches no rail at all, so every step ends off the track;
+--     and the target touches no rail at all (with room for stopping a tick
+--     short), so every step ends off the track; out of fire but on a rail,
+--     a new way is picked, and with none the job fails;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -385,11 +389,19 @@ local RAIL_TYPES = { "straight-rail", "curved-rail-a", "curved-rail-b", "half-di
   "legacy-curved-rail", "elevated-straight-rail", "elevated-curved-rail-a", "elevated-curved-rail-b",
   "elevated-half-diagonal-rail", "rail-ramp" }
 
--- The rails under a character at p: a list, or nil when they can't be read.
-local function rails_at(c, p)
+local function speed(c)
+  local ok, v = pcall(function() return c.character_running_speed end)
+  if ok and type(v) == "number" and v > 0 then return v end
+  return 0.15
+end
+
+-- The rails under a character at p (within `half` of it, FOOT_HALF by
+-- default): a list, or nil when they can't be read.
+local function rails_at(c, p, half)
+  half = half or FOOT_HALF
   local ok, list = pcall(function()
-    return c.surface.find_entities_filtered({ area = { { p.x - FOOT_HALF, p.y - FOOT_HALF },
-      { p.x + FOOT_HALF, p.y + FOOT_HALF } }, type = RAIL_TYPES })
+    return c.surface.find_entities_filtered({ area = { { p.x - half, p.y - half },
+      { p.x + half, p.y + half } }, type = RAIL_TYPES })
   end)
   if not ok or type(list) ~= "table" then return nil end
   return list
@@ -467,10 +479,15 @@ local function refusal(c, s, v, from, dx, dy, len)
     -- our entities: always checked, the body is no exemption here
     if own_footprint(c, p, exempt) then return "blocked" end
     -- rails: never entered; the ones it stands on only left, and the way
-    -- ends off every rail
+    -- ends off every rail, with room for stopping up to a tick short of
+    -- the target (the only refusal a longer way along the ray may not share)
     local rails = rails_at(c, p)
     if not rails then return "unknown" end
-    if i == n and #rails > 0 then return "blocked" end
+    if i == n then
+      local around = rails_at(c, p, FOOT_HALF + speed(c))
+      if not around then return "unknown" end
+      if #around > 0 then return "blocked", true end
+    end
     for _, r in ipairs(rails) do
       local own = false
       for _, o in ipairs(own_rails) do
@@ -493,13 +510,20 @@ local function pick(c, s, v)
   local best, best_len, best_foe
   local steps = math.floor((M.RAY_MAX - M.RAY_MIN) / M.RAY_STEP + 1e-9)
   for _, d in ipairs(DIRECTIONS) do
-    local target, len
+    -- the first point along the ray that is out of fire and whose way
+    -- passes; a way refused only at its end (the target on a rail) goes on
+    -- along the ray, any other refusal holds for every longer way too
+    local target, len, refused = nil, nil, "fire"
     for k = 0, steps do
       local l = M.RAY_MIN + k * M.RAY_STEP
       local p = { x = here.x + d[2] * l, y = here.y + d[3] * l }
-      if out_of_fire(v, p) then target, len = p, l break end
+      if out_of_fire(v, p) then
+        local r, at_end = refusal(c, s, v, here, d[2], d[3], l)
+        if not r then target, len, refused = p, l, nil break end
+        refused = r
+        if not at_end then break end
+      end
     end
-    local refused = target and refusal(c, s, v, here, d[2], d[3], len) or (not target and "fire")
     if refused then
       why[refused] = why[refused] + 1
     else
@@ -550,6 +574,22 @@ local function done(task, c, s)
   return nil
 end
 
+-- Is the character on a rail (or can't that be read)?
+local function on_rail(c)
+  local r = rails_at(c, c.position)
+  return r == nil or #r > 0
+end
+
+-- Out of the fire: done, unless it still stands on a rail; then the job
+-- fails with that (it never ends a step on the track).
+local function finish_out(task, c, s)
+  if not on_rail(c) then return done(task, c, s) end
+  task._hazard = nil
+  stand(c)
+  return failed(string.format("out of %s, but stopped on a rail at (%.1f, %.1f): no safe straight way off it",
+    s.label, c.position.x, c.position.y))
+end
+
 local function fail_step(task, c, s, text)
   task._hazard = nil
   stand(c)
@@ -562,26 +602,20 @@ end
 local function repick(task, c, s, v, fire)
   stand(c)
   if s.picks > M.MAX_REPICKS then
-    if not fire then return true, done(task, c, s) end
+    if not fire then return true, finish_out(task, c, s) end
     return true, fail_step(task, c, s, string.format("couldn't walk out: the way kept closing (%d new picks)",
       M.MAX_REPICKS))
   end
   s.picks = s.picks + 1
   local p, why = pick(c, s, v)
   if not p then
-    if not fire then return true, done(task, c, s) end -- already out: the step ends where it stands
+    if not fire then return true, finish_out(task, c, s) end -- already out: the step ends where it stands
     return true, fail_step(task, c, s, string.format("no safe straight way out within %s tiles (fire %d, enemy %d, "
       .. "blocked %d, unknown %d)", tostring(M.RAY_MAX), why.fire, why.enemy, why.blocked, why.unknown))
   end
   s.dir, s.dx, s.dy, s.target = p.dir, p.dx, p.dy, p.target
   s.last, s.still = { x = c.position.x, y = c.position.y }, 0
   return false
-end
-
-local function speed(c)
-  local ok, v = pcall(function() return c.character_running_speed end)
-  if ok and type(v) == "number" and v > 0 then return v end
-  return 0.15
 end
 
 -- What is left of the way: along the chosen direction, up to the target.
@@ -593,7 +627,7 @@ end
 -- One tick of a step under way. `fire` is what the character stands in now.
 local function step(task, c, s, fire)
   if game.tick > s.deadline then
-    if not fire then return done(task, c, s) end
+    if not fire then return finish_out(task, c, s) end
     return fail_step(task, c, s, string.format("couldn't walk out within %d s", M.STEP_TICKS / 60))
   end
   local v, vwhy = look(c, s)
@@ -612,7 +646,8 @@ local function step(task, c, s, fire)
       stand(c)
       local again, awhy = hazards.standing_in(c)
       if awhy then return "hold" end -- unknown: the next tick's ground check counts it (bounded)
-      if not again then return done(task, c, s) end
+      if not again and not on_rail(c) then return done(task, c, s) end
+      -- still in fire, or out of it but on a rail: a new way from here
       local stop, value = repick(task, c, s, v, again)
       if stop then return value end
     elseif s.still >= STUCK_TICKS or refusal(c, s, v, v.here, s.dx, s.dy, left_of(c, s)) then
