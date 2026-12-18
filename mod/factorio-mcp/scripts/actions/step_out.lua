@@ -25,10 +25,9 @@
 --     own belt on the character's current tile (checked every time) is
 --     exempt, any other belt blocks, including one on a tile it has left
 --     (belt types: scripts/belt_types.lua);
---   * trains: a way touching a rail (any kind, any force) other than the
---     ones it stands on is refused while a moving train has a carriage
---     within TRAIN_NEAR tiles of the way (trains that can't be read count
---     as moving);
+--   * trains: with a train near the way that moves or runs automatic (or
+--     trains that can't be read), no sample may touch a rail, except within
+--     the body's reach of where it stands now (it lifts its feet off one);
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -377,9 +376,12 @@ local function seg_dist(a, b, e)
   return dist({ x = a.x + vx * t, y = a.y + vy * t }, e)
 end
 
--- Rails are walkable, but trains kill: a way that touches a rail (any kind,
--- any force) is refused while a moving train has a carriage within
--- TRAIN_NEAR tiles of it; trains that can't be read count as moving (A.2).
+-- Rails are walkable, but trains kill. Train danger: a train with a carriage
+-- within TRAIN_NEAR tiles of the way that moves, or runs in automatic mode
+-- (it can start any tick); trains that can't be read are a danger (A.2).
+-- With danger, no sample of the way may touch a rail (any kind, any force)
+-- except within the body's reach of where the character stands now: it can
+-- lift its feet off a rail, never cross one or walk along it.
 local RAIL_TYPES = { "straight-rail", "curved-rail-a", "curved-rail-b", "half-diagonal-rail", "legacy-straight-rail",
   "legacy-curved-rail", "elevated-straight-rail", "elevated-curved-rail-a", "elevated-curved-rail-b",
   "elevated-half-diagonal-rail", "rail-ramp" }
@@ -395,11 +397,12 @@ local function rails_at(c, p)
   return list
 end
 
--- Is a moving train near the segment a-b? true also when trains can't be read.
-local function train_near(c, a, b)
-  local ok, near = pcall(function()
+-- Train danger for the segment a-b (see above); true also when trains
+-- can't be read.
+local function train_danger(c, a, b)
+  local ok, danger = pcall(function()
     for _, t in ipairs(game.train_manager.get_trains({ surface = c.surface })) do
-      if t.speed ~= 0 then
+      if t.speed ~= 0 or t.manual_mode == false then
         for _, car in ipairs(t.carriages) do
           if seg_dist(a, b, car.position) <= TRAIN_NEAR then return true end
         end
@@ -407,7 +410,7 @@ local function train_near(c, a, b)
     end
     return false
   end)
-  return not ok or near ~= false
+  return not ok or danger ~= false
 end
 
 -- The straight segment from `from` along unit vector (dx, dy) for `len`
@@ -439,10 +442,9 @@ local function refusal(c, s, v, from, dx, dy, len)
   -- our own entities on the tile of the character's centre right now, and a
   -- building it was stuck in at the origin, are no footprint
   local exempt = under_centre(c, s.stuck)
-  -- rails it stands on now may be left; whether a train is near, read once
-  local own_rails = {}
-  for _, r in ipairs(rails_at(c, from) or {}) do own_rails[r] = true end
+  -- train danger, read once (when a rail is touched)
   local train
+  local now = c.position
   local n = math.max(1, math.ceil(len / SAMPLE - 1e-9))
   local prev = from
   for i = 1, n do
@@ -481,14 +483,15 @@ local function refusal(c, s, v, from, dx, dy, len)
     if not by_body and not inside and not standable(c, p) then return "blocked" end
     -- our entities: always checked, the body is no exemption here
     if own_footprint(c, p, exempt) then return "blocked" end
-    -- rails: walkable, unless a train is coming
-    local rails = rails_at(c, p)
-    if not rails then return "unknown" end
-    for _, r in ipairs(rails) do
-      if not own_rails[r] then
-        if train == nil then train = train_near(c, from, { x = from.x + dx * len, y = from.y + dy * len }) end
+    -- rails: walkable, unless a train is a danger; within the body's reach
+    -- of where it stands now it may lift its feet off one
+    local near_body = math.abs(p.x - now.x) < 2 * CHAR_HALF + 0.05 and math.abs(p.y - now.y) < 2 * CHAR_HALF + 0.05
+    if not near_body then
+      local rails = rails_at(c, p)
+      if not rails then return "unknown" end
+      if #rails > 0 then
+        if train == nil then train = train_danger(c, from, { x = from.x + dx * len, y = from.y + dy * len }) end
         if train then return "train" end
-        break
       end
     end
   end

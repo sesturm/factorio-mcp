@@ -54,6 +54,21 @@ local function box_of(e)
     right_bottom = { x = e.position.x + h, y = e.position.y + h } }
 end
 
+-- Like the game, every find hands out a fresh wrapper of each entity: equal
+-- (==) to another wrapper of it, but never the same table key.
+local wrapped = setmetatable({}, { __mode = "k" })
+local function unwrap(x) return wrapped[x] or x end
+local wrap_meta = {
+  __index = function(w, k) return wrapped[w][k] end,
+  __newindex = function(w, k, v) wrapped[w][k] = v end,
+  __eq = function(a, b) return unwrap(a) == unwrap(b) end,
+}
+local function wrap(e)
+  local w = setmetatable({}, wrap_meta)
+  wrapped[w] = e
+  return w
+end
+
 local surface = { index = 1, name = "nauvis" }
 surface.find_entities_filtered = function(f)
   if scan_breaks then error("scan broke") end
@@ -79,7 +94,7 @@ surface.find_entities_filtered = function(f)
     end
     if ok and f.force then ok = e.force == force_of(f.force) end
     if ok then ok = in_types(e.type, f.type) end
-    if ok then out[#out + 1] = e end
+    if ok then out[#out + 1] = wrap(e) end
   end
   return out
 end
@@ -1435,31 +1450,44 @@ do -- (CR8) a lane splitter blocks like any belt
 end
 
 -- a straight rail across the only free way (east), and maybe a train
-local function rail_crossing(train)
-  reset(0.5, 0.5)
-  acid(0.5, 0.5)
+local function rail_crossing(train, x0)
+  x0 = x0 or 0.5
+  reset(x0, 0.5)
+  acid(x0, 0.5)
   ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.0, y = 0.5 },
     bounding_box = { left_top = { x = 1.5, y = -0.5 }, right_bottom = { x = 2.5, y = 1.5 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
   if train then trains = { train } end
-  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < x0 - 1e-6 end
   local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
   local crossed = false
-  for i = m0, #moves do if moves[i].x + 0.15 > 1.5 then crossed = true end end
+  for i = m0, #moves do if moves[i].x - 0.15 > 1.6 then crossed = true end end
   return status_of(id), select(2, status_of(id)), crossed
 end
+local function car(x, y) return { valid = true, position = { x = x, y = y } } end
 
 do -- (CR8) a moving train 30 tiles off: the rail isn't crossed
-  local st, detail, crossed = rail_crossing({ speed = 0.5, carriages = { { valid = true, position = { x = 2.0, y = -29.5 } } } })
-  check(st == "failed" and has(detail, "train 1") and not crossed, "moving train: the rail is refused ("
+  local st, detail, crossed = rail_crossing({ speed = 0.5, manual_mode = true, carriages = { car(2.0, -29.5) } })
+  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "moving train: the rail is refused ("
     .. tostring(detail) .. ")")
 end
 
-do -- (CR8) the train stands: the rail is walkable
-  local st, detail, crossed = rail_crossing({ speed = 0, carriages = { { valid = true, position = { x = 2.0, y = -29.5 } } } })
-  check(st == "done" and crossed, "stopped train: it crosses the rail (" .. tostring(detail) .. ")")
+do -- (CR9) grazing the rail at x=1.4 (its box 1.5..2.5), a train moving: east through it is refused
+  local st, detail, crossed = rail_crossing({ speed = 0.5, manual_mode = true, carriages = { car(2.0, -29.5) } }, 1.4)
+  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "graze: refused (" .. tostring(detail) .. ")")
+end
+
+do -- (CR9) an automatic train stopped 2 tiles from the crossing: it may start any tick, refused
+  local st, detail, crossed = rail_crossing({ speed = 0, manual_mode = false, carriages = { car(2.0, -1.5) } })
+  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "automatic train: refused (" .. tostring(detail)
+    .. ")")
+end
+
+do -- (CR9) a manual train parked: the rail is walkable
+  local st, detail, crossed = rail_crossing({ speed = 0, manual_mode = true, carriages = { car(2.0, -1.5) } })
+  check(st == "done" and crossed, "parked manual train: it crosses the rail (" .. tostring(detail) .. ")")
 end
 
 do -- (CR8) trains can't be read: the rail is refused (A.2)
@@ -1467,21 +1495,31 @@ do -- (CR8) trains can't be read: the rail is refused (A.2)
   game.train_manager.get_trains = function() error("trains unreadable") end
   local st, detail, crossed = rail_crossing(nil)
   game.train_manager.get_trains = orig
-  check(st == "failed" and has(detail, "train 1") and not crossed, "unreadable trains: the rail is refused ("
+  check(st == "failed" and (detail or ""):find("train [1-9]") ~= nil and not crossed, "unreadable trains: the rail is refused ("
     .. tostring(detail) .. ")")
 end
 
-do -- (CR8) standing on a rail with a train coming: it may still step off that rail
+do -- (CR9) standing on a rail with a train moving: it lifts its feet off to the side, never along the track
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 0.5 },
-    bounding_box = { left_top = { x = -0.5, y = -0.5 }, right_bottom = { x = 1.5, y = 1.5 } },
+    bounding_box = { left_top = { x = -1.5, y = 0.1 }, right_bottom = { x = 2.5, y = 0.9 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
-  trains = { { speed = 0.5, carriages = { { valid = true, position = { x = 0.5, y = -29.5 } } } } }
+  trains = { { speed = 0.5, manual_mode = true, carriages = { car(30.5, 0.5) } } }
+  local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
   local st, detail = status_of(id)
-  check(st == "done" and out_of_acid(c.position), "on a rail, train coming: it steps off (" .. tostring(detail) .. ")")
+  check(st == "done" and out_of_acid(c.position), "on a rail, train moving: it steps off (" .. tostring(detail) .. ")")
+  local along = false
+  for i = m0, #moves do
+    local p = moves[i]
+    -- its feet leave the rail within its first step (samples are 0.5 apart)
+    if dist(p, { x = 0.5, y = 0.5 }) > 0.75 and p.y + 0.15 > 0.1 and p.y - 0.15 < 0.9 then
+      along = true
+    end
+  end
+  check(not along, "on a rail, train moving: off the track within its first step, never along it")
 end
 
 do -- (CR6) a rail reaching in from the neighbour tile: rails are walkable, it steps out across
