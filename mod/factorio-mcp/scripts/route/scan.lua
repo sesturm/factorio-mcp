@@ -10,17 +10,17 @@
 local vision = require("scripts.vision")
 local compat = require("scripts.compat")
 local companion = require("scripts.companion")
+local belt_types = require("scripts.belt_types")
 
 local M = {}
 
 local UNIT = { [0] = { 0, -1 }, [1] = { 1, 0 }, [2] = { 0, 1 }, [3] = { -1, 0 } }
-local BELT_TYPES = { "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1", "linked-belt" }
+local BELT_TYPES = belt_types.LIST
 M.BELT_TYPES = BELT_TYPES
 
 local function d4(dir16) return math.floor((dir16 or 0) / 4) % 4 end
 
-local BELT_TYPE_SET = {}
-for _, t in ipairs(BELT_TYPES) do BELT_TYPE_SET[t] = true end
+local BELT_TYPE_SET = belt_types.SET
 
 -- Belts that are coming but not built yet: the active and queued build_plan /
 -- place jobs of every character of `force` whose body is on `surface` (#16).

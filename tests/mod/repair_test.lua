@@ -237,6 +237,27 @@ do -- acceptance: damaged turret at x,y + packs -> full health, packs consumed
   check(not has(r.detail, "PARTIAL"), "repair x,y: complete repair is not marked partial")
 end
 
+do -- progress: what was healed so far, read-only (the step-out guard ends a job without its tick)
+  local main = packs(10)
+  character(main, 40, 0)
+  approached = {}
+  local turret = entity({ name = "gun-turret", type = "ammo-turret", x = 0.5, y = 0.5, health = 100, max = 400 })
+  local task = { target = { x = 0.5, y = 0.5 } }
+  local seen_before, p1
+  local r = run(task, 5000, function(i)
+    if i == 1 then seen_before = job.progress(task) or false end
+    if turret.health > 100 and turret.health < 400 and not p1 then
+      local before = task._rp.entries[1].state
+      p1 = job.progress(task)
+      check(task._rp.entries[1].state == before, "progress: the entries are only read")
+    end
+  end)
+  check(seen_before == false, "progress: nothing before the first heal (" .. tostring(seen_before) .. ")")
+  check(has(p1, "gun-turret@(0.5, 0.5) 100→") and has(p1, "still damaged 1"), "progress: names what was healed ("
+    .. tostring(p1) .. ")")
+  check(r and r.status == "done" and turret.health == 400, "progress: the job itself goes on unchanged")
+end
+
 do -- acceptance: no packs -> failed with a clear message
   character(inventory({}), 0, 0)
   local turret = entity({ name = "gun-turret", type = "ammo-turret", x = 0.5, y = 0.5, health = 100, max = 400 })

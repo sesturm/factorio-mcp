@@ -44,6 +44,33 @@ check(crafted["transport-belt"] == 1 and crafted["burner-mining-drill"] == 1,
 check(task._waiting_for_crafts == true and task._auto_crafted == 3,
   "build_plan: construction waits for its preparation queue (3 items prepared)")
 
+-- progress: what was placed so far, read-only (the step-out guard ends a job without its tick)
+local p0 = build_plan.progress(task)
+check(type(p0) == "string" and p0:find("placed 0/4", 1, true) ~= nil
+  and p0:find("3 building items were queued for crafting to cover missing ones (state unknown when the job ended)", 1, true) ~= nil
+  and p0:find("cancelled", 1, true) == nil
+  and p0:find("prepared", 1, true) == nil,
+  "build_plan: crafts still queued are named queued, not prepared (" .. tostring(p0) .. ")")
+task._waiting_for_crafts = false
+local pd = build_plan.progress(task)
+check(type(pd) == "string" and pd:find("prepared 3", 1, true) ~= nil and pd:find("queued", 1, true) == nil,
+  "build_plan: crafts done are prepared (" .. tostring(pd) .. ")")
+task._waiting_for_crafts = true
+task._cleared = 2
+local pc = build_plan.progress(task)
+check(type(pc) == "string" and pc:find("cleared 2 trees/rocks", 1, true) ~= nil,
+  "build_plan: cleared obstacles count with nothing placed yet (" .. tostring(pc) .. ")")
+task._cleared = nil
+task._placed = 2
+local p1 = build_plan.progress(task)
+check(type(p1) == "string" and p1:find("placed 2/4", 1, true) ~= nil and task._placed == 2,
+  "build_plan: progress names what was placed (" .. tostring(p1) .. ")")
+task._placed = 0
+do -- nothing prepared, cleared or placed: no progress
+  local bare = { steps = task.steps, _placed = 0, _failures = {}, _auto_crafted = 0 }
+  check(build_plan.progress(bare) == nil, "build_plan: no progress before anything happened")
+end
+
 crafted = {}
 character.crafting_queue_size = 0
 build_plan.start({ auto_craft = false, steps = {

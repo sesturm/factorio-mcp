@@ -339,6 +339,12 @@ function M.retire()
   bindings()[name] = nil
   if storage.cursors then storage.cursors[name] = nil end
   if storage.scan_letters then storage.scan_letters[name] = nil end
+  -- the per-cause attack throttle (events.lua) belongs to this body: a new
+  -- character of the same name starts without it
+  local ev = storage.events
+  if type(ev) == "table" and type(ev.attack_by_cause) == "table" then ev.attack_by_cause[name] = nil end
+  if type(ev) == "table" and type(ev.attack_dropped) == "table" then ev.attack_dropped[name] = nil end
+  if type(ev) == "table" and type(ev.attacked_by) == "table" then ev.attacked_by[name] = nil end
   return { retired = name }
 end
 

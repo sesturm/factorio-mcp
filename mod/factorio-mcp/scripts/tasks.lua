@@ -18,6 +18,7 @@ local build_plan = require("scripts.actions.build_plan")
 local deconstruct = require("scripts.actions.deconstruct")
 local fight = require("scripts.actions.fight")
 local configure = require("scripts.actions.configure")
+local step_out = require("scripts.actions.step_out")
 
 local M = {}
 
@@ -100,6 +101,8 @@ local function finish(task, status, detail)
     local r = runners[task.type]
     if r and r.stop then pcall(r.stop, task) end
   end
+  -- a step out of ground fire under way drops its path request (#96)
+  if task._hazard then pcall(step_out.stop, task) end
   record(task, status, detail)
   local l = lane(task.companion or companion.DEFAULT)
   if l.active and l.active.id == task.id then
@@ -364,6 +367,27 @@ local function step_lane(name, l)
       finish(task, "failed", clean(err))
       return
     end
+  end
+
+  -- Standing in ground fire (spitter acid): step out before the job acts
+  -- (#96); the runner waits while the character walks clear.
+  local gok, guard = pcall(step_out.guard, task, companion.get())
+  if not gok then
+    finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard))
+    return
+  elseif guard == "hold" then
+    return
+  elseif type(guard) == "table" then
+    -- the runner's tick is skipped: say what it already did, when it can
+    -- tell without acting (a read-only progress(task), see distribute)
+    local detail = guard.detail
+    local r = runners[task.type]
+    if r and r.progress then
+      local okp, done = pcall(r.progress, task)
+      if okp and type(done) == "string" and done ~= "" then detail = detail .. "; before that: " .. done end
+    end
+    finish(task, guard.status, detail)
+    return
   end
 
   local ok, result = pcall(runners[task.type].tick, task)
