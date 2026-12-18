@@ -1097,7 +1097,7 @@ do -- (5) standing on a rail (no collision with a character): a belt inside its 
   check(not crossed, "rail: the belt inside the rail's box is not crossed")
 end
 
-do -- (2) on a straight rail (no collision with a character): it steps out; a belt along the line still blocks
+do -- (2) on a straight rail (rails never block, they don't carry): it steps out; a belt along the line still blocks
   local function on_rail(with_belt)
     reset(0.5, 0.5)
     acid(0.5, 0.5)
@@ -1401,21 +1401,31 @@ do -- (CR6) an inserter on the character's tile collides: never exempt, never cr
   check(ins.valid, "inserter on the tile: still there")
 end
 
-do -- (CR6) a rail whose centre is on the neighbour tile is no exemption, even if its box reaches in
+do -- (CR7) on a curved rail whose box doesn't hold the tile's centre: rails are walkable, it steps out across
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "curved-rail-b", type = "curved-rail-b", force = pf, position = { x = 2.5, y = 0.5 },
+    bounding_box = { left_top = { x = 0.55, y = -1.5 }, right_bottom = { x = 4.5, y = 2.5 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end -- only east, along the rail
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  check(st == "done" and out_of_acid(c.position), "curved rail: it steps out across the rail (" .. tostring(detail)
+    .. ")")
+end
+
+do -- (CR6) a rail reaching in from the neighbour tile: rails are walkable, it steps out across
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 1.8, y = 0.5 },
     bounding_box = { left_top = { x = 0.8, y = -0.5 }, right_bottom = { x = 2.8, y = 1.5 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
   water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end -- only east
-  local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
   run_until_done(id)
-  local on = false
-  for i = m0, #moves do
-    if moves[i].x + 0.15 > 0.8 then on = true end
-  end
-  check(not on, "neighbour rail: not walked onto")
+  local st, detail = status_of(id)
+  check(st == "done" and c.position.x > 2.8, "neighbour rail: walked across it (" .. tostring(detail) .. ")")
 end
 
 do -- (CR3) standing at x=1.9 on belt B, belt C at x 2..3: C is never crossed

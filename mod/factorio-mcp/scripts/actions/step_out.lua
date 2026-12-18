@@ -16,14 +16,14 @@
 -- is a candidate. A candidate counts only when the whole straight segment
 -- from the character to it, sampled every SAMPLE tiles, passes:
 --   * fit: known ground a character can stand on (the body's own spot
---     exempt), none of our own entities on it (belts too: they carry a
---     character; checked right next to the body as well); inside a building the
---     character is stuck in at the start (one that collides with a
---     character) only the room check is skipped, and only that building is
---     no footprint (the target lies outside it, so the segment leaves it);
---     the own non-colliding entity on the character's current tile (the
---     belt or rail it stands on, checked every time) is exempt; any other
---     one blocks, including one on a tile it has left;
+--     exempt), none of our own buildings that collide with a character on
+--     it, and no belt (belts block because they carry a character; rails
+--     and other non-colliding entities are walkable), checked right next to
+--     the body as well; inside a building the character is stuck in at the
+--     start only the room check is skipped, and only that building is no
+--     footprint (the target lies outside it, so the segment leaves it); the
+--     own belt on the character's current tile (checked every time) is
+--     exempt, any other belt blocks, including one on a tile it has left;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -287,15 +287,18 @@ end
 
 local FOOT_HALF = CHAR_HALF - 0.05
 
--- The own non-colliding entity on the character's current tile (the belt or
--- rail it stands on), plus `stuck`: leaving them is no footprint, any other
--- own entity blocks, also one on a tile it has left. "On the tile": found
--- in the tile inset by TILE_INSET (a belt's box is only +-0.4, so the gap
--- between two belts still belongs to one tile), not colliding with a
--- character (an inserter or pole there is exempt only through stuck_in),
--- and its box holding the tile's centre or its position on the tile (a rail
--- that only reaches in from the next tile is not). An unreadable scan
--- exempts nothing more.
+-- Belts block a way although a character could walk on them, because they
+-- carry it; rails and other own entities that don't collide with a
+-- character are walkable.
+local BELT_TYPES = { ["transport-belt"] = true, ["underground-belt"] = true, splitter = true,
+  ["linked-belt"] = true, loader = true, ["loader-1x1"] = true }
+
+-- The own belt on the character's current tile, plus `stuck`: leaving them
+-- is no footprint; any other belt blocks, also one on a tile it has left.
+-- "On the tile": found in the tile inset by TILE_INSET (a belt's box is
+-- only +-0.4, so the gap between two belts still belongs to one tile), and
+-- its box holding the tile's centre or its position on the tile (belts are
+-- axis-aligned). An unreadable scan exempts nothing more.
 local TILE_INSET = 0.01
 local function under_centre(c, stuck)
   local out = {}
@@ -318,15 +321,15 @@ local function under_centre(c, stuck)
   end
   for _, e in ipairs(list) do
     local okt, t = pcall(function() return e.type end)
-    if okt and e ~= c and not NOT_FOOTPRINT[t] and not collides(e) and on_tile(e) then
+    if okt and e ~= c and BELT_TYPES[t] and on_tile(e) then
       out[#out + 1] = { entity = e }
     end
   end
   return out
 end
 
--- Is one of our own entities (not a character, robot or fire) under a
--- character at p? Only a real overlap counts (a building the character is
+-- Is one of our own entities that blocks (one colliding with a character,
+-- or a belt; not a character, robot or fire) under a character at p? Only a real overlap counts (a building the character is
 -- flush against is beside it, not under it). An unreadable scan counts as
 -- occupied (fail safe).
 local function own_footprint(c, p, ignore)
@@ -342,7 +345,7 @@ local function own_footprint(c, p, ignore)
     for _, st in ipairs(ignore or {}) do
       if st.entity == e then skip = true break end
     end
-    if e ~= c and not NOT_FOOTPRINT[t] and not skip then return true end
+    if e ~= c and not NOT_FOOTPRINT[t] and not skip and (BELT_TYPES[t] or collides(e)) then return true end
   end
   return false
 end
