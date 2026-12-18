@@ -60,7 +60,7 @@ Model of the world:
 - get_events / wait_for_events report your jobs finishing or failing, attacks on your character, research finished.
   Attacks (mod 0.5.0+): at most one event per cause (damage type and cause) per 5 s, a new cause at once; at most
   4 attacker causes per 5 s, more are counted as "+N more causes not reported" on your next attack event; ground
-  acid and fire are never dropped. Result footers always show every job line and your own events; the rest fills up to 20 lines (ground attacks,
+  acid and fire are exempt from that cap. Result footers always show every job line and your own events; the rest fills up to 20 lines (ground attacks,
   then other events, then attacks) and the header says what was left out.
 - Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
   drive_to, or follow_player while it walks) whose character stands in one first walks straight to a safe spot
