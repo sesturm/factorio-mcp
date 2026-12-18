@@ -21,9 +21,9 @@
 --     character is stuck in at the start (one that collides with a
 --     character) only the room check is skipped, and only that building is
 --     no footprint (the target lies outside it, so the segment leaves it);
---     our own entities whose box holds the character's centre right now (a
---     point query, at every check: the rail or belt it stands on) are no
---     footprint either, only those very ones;
+--     our own entities on the tile that holds the character's centre right
+--     now (checked every time: the rail or belt it stands on, also in the
+--     gap between two belts) are no footprint either, only those very ones;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -287,15 +287,19 @@ end
 
 local FOOT_HALF = CHAR_HALF - 0.05
 
--- Our own entities whose box holds the character's centre right now (a
--- point query: one it only touches with its feet is not among them), plus
--- `stuck`. Leaving them is no footprint, only these very ones; an
--- unreadable scan exempts nothing more.
+-- Our own entities on the tile that holds the character's centre right now
+-- (the tile inset by TILE_INSET: a belt's box is only +-0.4, so the gap
+-- between two belts still belongs to one tile, and a neighbour tile's belt
+-- is never among them), plus `stuck`. Leaving them is no footprint, only
+-- these very ones; an unreadable scan exempts nothing more.
+local TILE_INSET = 0.01
 local function under_centre(c, stuck)
   local out = {}
   for _, st in ipairs(stuck) do out[#out + 1] = st end
   local ok, list = pcall(function()
-    return c.surface.find_entities_filtered({ position = c.position, force = c.force })
+    local tx, ty = math.floor(c.position.x), math.floor(c.position.y)
+    return c.surface.find_entities_filtered({ area = { { tx + TILE_INSET, ty + TILE_INSET },
+      { tx + 1 - TILE_INSET, ty + 1 - TILE_INSET } }, force = c.force })
   end)
   if not ok or type(list) ~= "table" then return out end
   for _, e in ipairs(list) do
@@ -375,8 +379,8 @@ local function refusal(c, s, v, from, dx, dy, len)
     if d_o > r then rules[k] = rule(e, r, true) else rules[k] = rule(e, d_o - ENEMY_SLACK) end
   end
   local function breaks(d, ru) return (ru.strict and d <= ru.min) or (not ru.strict and d < ru.min) end
-  -- our own entities under the character's centre right now (a point
-  -- query), and a building it was stuck in at the origin, are no footprint
+  -- our own entities on the tile of the character's centre right now, and a
+  -- building it was stuck in at the origin, are no footprint
   local exempt = under_centre(c, s.stuck)
   local n = math.max(1, math.ceil(len / SAMPLE - 1e-9))
   local prev = from

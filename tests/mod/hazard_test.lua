@@ -687,7 +687,7 @@ do -- unknown ground, water and our own buildings are never crossed nor targets
   local chest = ent({ name = "steel-chest", type = "container", force = pf, position = { x = 2.5, y = 2.5 }, half = 0.5,
     solid = true })
   local belt = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = 3 },
-    half = 0.5 })
+    half = 0.4 })
   local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
   check(run_until_done(id) == "done", "step-out: a way out with unknown, water and own buildings around")
@@ -1080,7 +1080,7 @@ do -- (5) standing on a rail (no collision with a character): a belt inside its 
     bounding_box = { left_top = { x = -1.5, y = -1.5 }, right_bottom = { x = 4.5, y = 2.5 } },
     prototype = { collision_mask = { layers = { rail = true } } } })
   local belt = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 2.5, y = 0.5 },
-    half = 0.5 })
+    half = 0.4 })
   water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end
   local m0, b0 = #moves + 1, bumps
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
@@ -1101,7 +1101,7 @@ do -- (2) on a straight rail (no collision with a character): it steps out; a be
       bounding_box = { left_top = { x = -0.5, y = -0.5 }, right_bottom = { x = 1.5, y = 1.5 } },
       prototype = { collision_mask = { layers = { rail = true } } } })
     local belt = with_belt and ent({ name = "transport-belt", type = "transport-belt", force = pf,
-      position = { x = 2.5, y = 0.5 }, half = 0.5 })
+      position = { x = 2.5, y = 0.5 }, half = 0.4 })
     water = function(p) return math.abs(p.y - 0.5) > 1e-6 end -- only along the line
     local m0 = #moves + 1
     local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
@@ -1173,7 +1173,7 @@ do -- (CR) a belt right next to the body on a diagonal is a footprint too
   reset(-0.25, -0.35)
   acid(-0.25, -0.35)
   local belt = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = -0.5 },
-    half = 0.5 })
+    half = 0.4 })
   local o = { x = -0.25, y = -0.35 }
   water = function(p) -- only south-east
     return not (math.abs((p.x - o.x) - (p.y - o.y)) < 1e-6 and p.x >= o.x - 1e-6)
@@ -1358,11 +1358,29 @@ do -- (CR4) after a drift, a way that dips even a little toward the enemy is ref
   check(closest_to(biter.position, m0) >= d_c - 1e-6, "dip: never closer after the drift")
 end
 
+do -- (CR5) carried into the gap between two belts (real belt boxes are +-0.4): it still steps out
+  reset(2.0, 0.5)
+  acid(2.0, 0.5)
+  local b1 = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 1.5, y = 0.5 }, half = 0.4 })
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 2.5, y = 0.5 }, half = 0.4 })
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  check(st == "done" and out_of_acid(c.position), "belt gap: it steps out (" .. tostring(detail) .. ")")
+  local on_b1 = false
+  for i = m0, #moves do
+    local p = moves[i]
+    if p.x + 0.15 > 1.1 and p.x - 0.15 < 1.9 and p.y + 0.15 > 0.1 and p.y - 0.15 < 0.9 then on_b1 = true end
+  end
+  check(not on_b1, "belt gap: never onto the belt of the other tile")
+end
+
 do -- (CR3) standing at x=1.9 on belt B, belt C at x 2..3: C is never crossed
   reset(1.9, 0.5)
   acid(1.9, 0.5)
-  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 1.5, y = 0.5 }, half = 0.5 })
-  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 2.5, y = 0.5 }, half = 0.5 })
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 1.5, y = 0.5 }, half = 0.4 })
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 2.5, y = 0.5 }, half = 0.4 })
   water = function(p) return math.abs(p.y - 0.5) > 1e-6 end -- only along the line
   local m0 = #moves + 1
   local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
@@ -1377,7 +1395,7 @@ end
 do -- (CR3) a belt the character left is not walked onto again
   reset(0.5, 0.5)
   acid(-0.5, 0.5) -- 1 tile west: in it
-  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = 0.5 }, half = 0.5 })
+  ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = 0.5 }, half = 0.4 })
   local foot
   water = function(p)
     if not foot then return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) end -- north first
@@ -1404,10 +1422,10 @@ do -- (CR2) carried onto the next belt tile mid-step: it still steps out; a belt
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   for _, x in ipairs({ 0.5, 1.5, 2.5 }) do
-    ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = x, y = 0.5 }, half = 0.5 })
+    ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = x, y = 0.5 }, half = 0.4 })
   end
   local far = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = -1.5 },
-    half = 0.5 })
+    half = 0.4 })
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
   local carried, m0 = false, nil
   for _ = 1, 400 do
