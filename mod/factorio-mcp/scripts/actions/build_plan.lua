@@ -300,10 +300,10 @@ local function summary(task, queued)
   if task._auto_crafted > 0 then
     local n, plural = task._auto_crafted, task._auto_crafted ~= 1
     if queued then
-      s = s .. string.format(" (%d missing building item%s %s queued for crafting (state unknown when the job "
-        .. "ended))", n, plural and "s" or "", plural and "were" or "was")
+      s = s .. string.format(" (%d building item%s %s queued for crafting to cover missing ones (state unknown when "
+        .. "the job ended))", n, plural and "s" or "", plural and "were" or "was")
     else
-      s = s .. string.format(" (prepared %d missing building item%s)", n, plural and "s" or "")
+      s = s .. string.format(" (prepared %d building item%s for missing ones)", n, plural and "s" or "")
     end
   end
   local f = task._failures
