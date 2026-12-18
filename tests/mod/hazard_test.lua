@@ -125,6 +125,10 @@ local function acid(x, y, o)
     position = { x = x, y = y }, half = 0.5 })
 end
 
+-- trains: { speed, carriages = { {position} } }
+trains = {}
+game.train_manager = { get_trains = function() return trains end }
+
 local c
 local function reset(x, y)
   world = {}
@@ -136,6 +140,7 @@ local function reset(x, y)
   perceive_breaks = false
   body_gone = false
   engine_blocked = false
+  trains = {}
   storage.events = { list = {}, next_id = 1 }
   storage.hazard_hits = nil
   c = { valid = true, name = "character", type = "character", force = pf, surface = surface,
@@ -1413,6 +1418,70 @@ do -- (CR7) on a curved rail whose box doesn't hold the tile's centre: rails are
   local st, detail = status_of(id)
   check(st == "done" and out_of_acid(c.position), "curved rail: it steps out across the rail (" .. tostring(detail)
     .. ")")
+end
+
+do -- (CR8) a lane splitter blocks like any belt
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "lane-splitter", type = "lane-splitter", force = pf, position = { x = 1.5, y = 0.5 }, half = 0.4,
+    prototype = { collision_mask = { layers = { transport_belt = true, item = true } } } })
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end -- only east
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local on = false
+  for i = m0, #moves do if moves[i].x + 0.15 > 1.1 then on = true end end
+  check(not on, "lane splitter: never crossed")
+end
+
+-- a straight rail across the only free way (east), and maybe a train
+local function rail_crossing(train)
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.0, y = 0.5 },
+    bounding_box = { left_top = { x = 1.5, y = -0.5 }, right_bottom = { x = 2.5, y = 1.5 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  if train then trains = { train } end
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local crossed = false
+  for i = m0, #moves do if moves[i].x + 0.15 > 1.5 then crossed = true end end
+  return status_of(id), select(2, status_of(id)), crossed
+end
+
+do -- (CR8) a moving train 30 tiles off: the rail isn't crossed
+  local st, detail, crossed = rail_crossing({ speed = 0.5, carriages = { { valid = true, position = { x = 2.0, y = -29.5 } } } })
+  check(st == "failed" and has(detail, "train 1") and not crossed, "moving train: the rail is refused ("
+    .. tostring(detail) .. ")")
+end
+
+do -- (CR8) the train stands: the rail is walkable
+  local st, detail, crossed = rail_crossing({ speed = 0, carriages = { { valid = true, position = { x = 2.0, y = -29.5 } } } })
+  check(st == "done" and crossed, "stopped train: it crosses the rail (" .. tostring(detail) .. ")")
+end
+
+do -- (CR8) trains can't be read: the rail is refused (A.2)
+  local orig = game.train_manager.get_trains
+  game.train_manager.get_trains = function() error("trains unreadable") end
+  local st, detail, crossed = rail_crossing(nil)
+  game.train_manager.get_trains = orig
+  check(st == "failed" and has(detail, "train 1") and not crossed, "unreadable trains: the rail is refused ("
+    .. tostring(detail) .. ")")
+end
+
+do -- (CR8) standing on a rail with a train coming: it may still step off that rail
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 0.5 },
+    bounding_box = { left_top = { x = -0.5, y = -0.5 }, right_bottom = { x = 1.5, y = 1.5 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  trains = { { speed = 0.5, carriages = { { valid = true, position = { x = 0.5, y = -29.5 } } } } }
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  check(st == "done" and out_of_acid(c.position), "on a rail, train coming: it steps off (" .. tostring(detail) .. ")")
 end
 
 do -- (CR6) a rail reaching in from the neighbour tile: rails are walkable, it steps out across

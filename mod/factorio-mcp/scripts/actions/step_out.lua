@@ -23,7 +23,12 @@
 --     start only the room check is skipped, and only that building is no
 --     footprint (the target lies outside it, so the segment leaves it); the
 --     own belt on the character's current tile (checked every time) is
---     exempt, any other belt blocks, including one on a tile it has left;
+--     exempt, any other belt blocks, including one on a tile it has left
+--     (belt types: scripts/belt_types.lua);
+--   * trains: a way touching a rail (any kind, any force) other than the
+--     ones it stands on is refused while a moving train has a carriage
+--     within TRAIN_NEAR tiles of the way (trains that can't be read count
+--     as moving);
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -70,6 +75,7 @@ local hazards = require("scripts.hazards")
 local vision = require("scripts.vision")
 local events = require("scripts.events")
 local companion = require("scripts.companion")
+local belt_types = require("scripts.belt_types")
 
 local M = {}
 
@@ -114,7 +120,7 @@ end
 local function stand(c) pcall(function() c.walking_state = { walking = false } end) end
 
 -- why directions were refused, for the failure text
-local function counters() return { fire = 0, enemy = 0, blocked = 0, unknown = 0 } end
+local function counters() return { fire = 0, enemy = 0, blocked = 0, unknown = 0, train = 0 } end
 
 -- An enemy's attack range from its prototype, capped; spawners don't attack
 -- themselves. Unreadable counts as RANGE_CAP (A.2).
@@ -290,8 +296,7 @@ local FOOT_HALF = CHAR_HALF - 0.05
 -- Belts block a way although a character could walk on them, because they
 -- carry it; rails and other own entities that don't collide with a
 -- character are walkable.
-local BELT_TYPES = { ["transport-belt"] = true, ["underground-belt"] = true, splitter = true,
-  ["linked-belt"] = true, loader = true, ["loader-1x1"] = true }
+local BELT_TYPES = belt_types.SET
 
 -- The own belt on the character's current tile, plus `stuck`: leaving them
 -- is no footprint; any other belt blocks, also one on a tile it has left.
@@ -372,6 +377,39 @@ local function seg_dist(a, b, e)
   return dist({ x = a.x + vx * t, y = a.y + vy * t }, e)
 end
 
+-- Rails are walkable, but trains kill: a way that touches a rail (any kind,
+-- any force) is refused while a moving train has a carriage within
+-- TRAIN_NEAR tiles of it; trains that can't be read count as moving (A.2).
+local RAIL_TYPES = { "straight-rail", "curved-rail-a", "curved-rail-b", "half-diagonal-rail", "legacy-straight-rail",
+  "legacy-curved-rail", "elevated-straight-rail", "elevated-curved-rail-a", "elevated-curved-rail-b",
+  "elevated-half-diagonal-rail", "rail-ramp" }
+local TRAIN_NEAR = 60
+
+-- The rails under a character at p: a list, or nil when they can't be read.
+local function rails_at(c, p)
+  local ok, list = pcall(function()
+    return c.surface.find_entities_filtered({ area = { { p.x - FOOT_HALF, p.y - FOOT_HALF },
+      { p.x + FOOT_HALF, p.y + FOOT_HALF } }, type = RAIL_TYPES })
+  end)
+  if not ok or type(list) ~= "table" then return nil end
+  return list
+end
+
+-- Is a moving train near the segment a-b? true also when trains can't be read.
+local function train_near(c, a, b)
+  local ok, near = pcall(function()
+    for _, t in ipairs(game.train_manager.get_trains({ surface = c.surface })) do
+      if t.speed ~= 0 then
+        for _, car in ipairs(t.carriages) do
+          if seg_dist(a, b, car.position) <= TRAIN_NEAR then return true end
+        end
+      end
+    end
+    return false
+  end)
+  return not ok or near ~= false
+end
+
 -- The straight segment from `from` along unit vector (dx, dy) for `len`
 -- tiles: nil when it passes, else the kind of refusal (fire, enemy, blocked,
 -- unknown).
@@ -401,6 +439,10 @@ local function refusal(c, s, v, from, dx, dy, len)
   -- our own entities on the tile of the character's centre right now, and a
   -- building it was stuck in at the origin, are no footprint
   local exempt = under_centre(c, s.stuck)
+  -- rails it stands on now may be left; whether a train is near, read once
+  local own_rails = {}
+  for _, r in ipairs(rails_at(c, from) or {}) do own_rails[r] = true end
+  local train
   local n = math.max(1, math.ceil(len / SAMPLE - 1e-9))
   local prev = from
   for i = 1, n do
@@ -439,6 +481,16 @@ local function refusal(c, s, v, from, dx, dy, len)
     if not by_body and not inside and not standable(c, p) then return "blocked" end
     -- our entities: always checked, the body is no exemption here
     if own_footprint(c, p, exempt) then return "blocked" end
+    -- rails: walkable, unless a train is coming
+    local rails = rails_at(c, p)
+    if not rails then return "unknown" end
+    for _, r in ipairs(rails) do
+      if not own_rails[r] then
+        if train == nil then train = train_near(c, from, { x = from.x + dx * len, y = from.y + dy * len }) end
+        if train then return "train" end
+        break
+      end
+    end
   end
   return nil
 end
@@ -529,7 +581,8 @@ local function repick(task, c, s, v, fire)
   if not p then
     if not fire then return true, done(task, c, s) end -- already out: the step ends where it stands
     return true, fail_step(task, c, s, string.format("no safe straight way out within %s tiles (fire %d, enemy %d, "
-      .. "blocked %d, unknown %d)", tostring(M.RAY_MAX), why.fire, why.enemy, why.blocked, why.unknown))
+      .. "blocked %d, unknown %d, train %d)", tostring(M.RAY_MAX), why.fire, why.enemy, why.blocked, why.unknown,
+      why.train))
   end
   s.dir, s.dx, s.dy, s.target = p.dir, p.dx, p.dy, p.target
   s.last, s.still = { x = c.position.x, y = c.position.y }, 0

@@ -115,6 +115,14 @@ package.loaded["scripts.vision"] = { is_known = function(_, _, p)
 local api = require("scripts.route.api")
 local scan = require("scripts.route.scan")
 
+do -- one shared list of belt types (scripts/belt_types.lua), lane splitters included
+  local shared = require("scripts.belt_types")
+  local has_ls = false
+  for _, t in ipairs(scan.BELT_TYPES) do if t == "lane-splitter" then has_ls = true end end
+  check(scan.BELT_TYPES == shared.LIST and has_ls and shared.SET["lane-splitter"],
+    "belt types: route scan uses the shared list, lane splitters included")
+end
+
 local function route(from, to, extra)
   local p = { from = from, to = to, margin = 3 }
   for k, v in pairs(extra or {}) do p[k] = v end
