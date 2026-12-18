@@ -292,13 +292,19 @@ M.insert_items = insert_items
 
 -- --------------------------------------------------------------- progress
 
--- `queued`: the crafts may still be in the queue (an ending job tries to
--- cancel them; with too little inventory room they stay queued)
+-- `queued`: the job hasn't seen its crafts finish (they may have finished
+-- meanwhile; an ending job tries to cancel the rest, which needs inventory
+-- room), so their state is unknown
 local function summary(task, queued)
   local s = string.format("placed %d/%d", task._placed, #task.steps)
   if task._auto_crafted > 0 then
-    s = s .. string.format(queued and " (queued %d missing building item%s)"
-      or " (prepared %d missing building item%s)", task._auto_crafted, task._auto_crafted == 1 and "" or "s")
+    local n, plural = task._auto_crafted, task._auto_crafted ~= 1
+    if queued then
+      s = s .. string.format(" (%d missing building item%s %s queued for crafting (state unknown when the job "
+        .. "ended))", n, plural and "s" or "", plural and "were" or "was")
+    else
+      s = s .. string.format(" (prepared %d missing building item%s)", n, plural and "s" or "")
+    end
   end
   local f = task._failures
   if #f > 0 then
