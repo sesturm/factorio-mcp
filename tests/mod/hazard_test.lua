@@ -440,10 +440,10 @@ do -- a new cause after the melee event was read, in the same window: its own ev
   storage.cursors = nil
 end
 
-do -- fan-out bound: at most 4 cause events per character per 5 s; more new causes in it are dropped
+do -- fan-out bound: at most 4 attacker causes per character per 5 s; more new ones in it are dropped
   reset(0.5, 0.5)
-  local puddle = acid(0.5, 0.5)
-  damage("acid", { source = puddle })
+  local first = ent({ name = "medium-spitter", type = "unit", force = ef, position = { x = 2.5, y = 1.5 } })
+  damage("acid", { cause = first })
   for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "big-biter" }) do
     local e = ent({ name = n, type = "unit", force = ef, position = { x = 2.5 + i, y = 0.5 } })
     game.tick = game.tick + 50
@@ -1235,6 +1235,54 @@ do -- (CR) a guard failure keeps the runner's progress in the detail
   run_until_done(id2)
   local _, d2 = status_of(id2)
   check(not has(d2, "before that"), "progress: a runner without a report adds nothing (" .. tostring(d2) .. ")")
+end
+
+do -- (CR16) attacked events never push a job result out of the shared ring
+  reset(0.5, 0.5)
+  events.push("job_failed", "Anna's job #7 failed", { companion = "Anna" })
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 2.5, y = 0.5 } })
+  for _ = 1, 80 do
+    game.tick = game.tick + 300
+    damage("physical", { cause = biter })
+    damage("acid", { cause = spitter })
+  end
+  local kept, attacked = false, 0
+  for _, e in ipairs(storage.events.list) do
+    if e.kind == "job_failed" then kept = true end
+    if e.kind == "attacked" then attacked = attacked + 1 end
+  end
+  check(kept, "ring: another character's job_failed survives 160 attacked events")
+  check(attacked <= 50, "ring: attacked events fill at most half of it (" .. attacked .. ")")
+end
+
+do -- (CR16) the cause cap never hides ground acid; dropped attackers are counted on the next event
+  reset(0.5, 0.5)
+  for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "medium-spitter" }) do
+    local e = ent({ name = n, type = "unit", force = ef, position = { x = 2.5 + i, y = 0.5 } })
+    game.tick = game.tick + 10
+    damage("physical", { cause = e })
+  end
+  local puddle = acid(0.5, 0.5)
+  game.tick = game.tick + 10
+  damage("acid", { source = puddle })
+  local t = event_texts("attacked")
+  check(#t == 5 and has(t[5], "acid damage from the ground"), "cap: ground acid after 4 attackers is reported ("
+    .. #t .. ")")
+  local big = ent({ name = "big-biter", type = "unit", force = ef, position = { x = 8.5, y = 0.5 } })
+  game.tick = game.tick + 10
+  damage("physical", { cause = big })
+  check(#event_texts("attacked") == 5, "cap: a fifth attacker within 5 s is dropped")
+  game.tick = game.tick + 300
+  local sb = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 3.5, y = 0.5 } })
+  damage("physical", { cause = sb })
+  t = event_texts("attacked")
+  check(#t == 6 and has(t[6], "+1 more cause not reported"), "cap: the next event names the dropped one ('"
+    .. tostring(t[6]) .. "')")
+  game.tick = game.tick + 300
+  damage("physical", { cause = sb })
+  t = event_texts("attacked")
+  check(#t == 7 and not has(t[7], "more cause"), "cap: the count is reset after it was reported")
 end
 
 do -- (CR) retiring a companion drops its throttle table: a new body of that name is reported at once

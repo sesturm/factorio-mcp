@@ -29,6 +29,18 @@ function M.push(kind, text, extra)
     for k, v in pairs(extra) do e[k] = v end
   end
   ev.next_id = ev.next_id + 1
+  -- attacked events never push anything else out: with the ring full, or
+  -- attacked events already half of it, the oldest attacked one goes
+  if kind == "attacked" then
+    local first, n = nil, 0
+    for i, x in ipairs(ev.list) do
+      if x.kind == "attacked" then
+        n = n + 1
+        first = first or i
+      end
+    end
+    if first and (#ev.list >= MAX_EVENTS or n >= MAX_EVENTS / 2) then table.remove(ev.list, first) end
+  end
   ev.list[#ev.list + 1] = e
   if #ev.list > MAX_EVENTS then
     table.remove(ev.list, 1)
@@ -172,11 +184,14 @@ end
 -- plus cause label): at most one event per cause per ATTACK_THROTTLE_TICKS,
 -- so a melee event never hides the acid the character stands in. A new
 -- cause gets its own event at once, read or not. Fan-out is bounded: at
--- most MAX_ATTACK_CAUSES cause events per character per throttle window;
--- further new causes in it are dropped (felt fire hits are still recorded
--- for the step-out guard). The ticks live under their own key
--- (attack_by_cause); 0.4.x keeps one tick per character in
--- last_attack_tick_by and is left alone.
+-- most MAX_ATTACK_CAUSES attacker causes per character per throttle window;
+-- a further new attacker in it is dropped and counted, and the character's
+-- next attacked event says "+N more causes not reported". Ground causes
+-- (acid on the ground, fire) are never capped. Felt fire hits are recorded
+-- for the step-out guard either way. The ticks live under their own key
+-- (attack_by_cause, keys "g|..." for ground, "a|..." for attackers), the
+-- dropped counts under attack_dropped; 0.4.x keeps one tick per character
+-- in last_attack_tick_by and is left alone.
 local MAX_ATTACK_CAUSES = 4
 
 local function attack_text(name, k, health)
@@ -201,15 +216,37 @@ local function cause_ticks(name, now)
   return t
 end
 
+local function dropped_counts()
+  local ev = buffer()
+  if type(ev.attack_dropped) ~= "table" then ev.attack_dropped = {} end
+  return ev.attack_dropped
+end
+
 local function note_attack(name, cause, health, now)
   local t = cause_ticks(name, now)
-  if t[cause.key] then return end
-  local n = 0
-  for _ in pairs(t) do n = n + 1 end
-  if n >= MAX_ATTACK_CAUSES then return end
-  t[cause.key] = now
-  M.push("attacked", attack_text(name, cause, health), { companion = name, damage_type = cause.kind,
-    cause = cause.from, causes = { { damage_type = cause.kind, cause = cause.from } } })
+  local key = (cause.ground and "g|" or "a|") .. cause.key
+  if t[key] then return end
+  if not cause.ground then
+    local n = 0
+    for k in pairs(t) do
+      if type(k) == "string" and k:sub(1, 2) == "a|" then n = n + 1 end
+    end
+    if n >= MAX_ATTACK_CAUSES then
+      local d = dropped_counts()
+      d[name] = (tonumber(d[name]) or 0) + 1
+      return
+    end
+  end
+  t[key] = now
+  local text = attack_text(name, cause, health)
+  local d = dropped_counts()
+  local more = tonumber(d[name]) or 0
+  d[name] = nil
+  if more > 0 then
+    text = string.format("%s (+%d more cause%s not reported)", text, more, more == 1 and "" or "s")
+  end
+  M.push("attacked", text, { companion = name, damage_type = cause.kind, cause = cause.from,
+    causes = { { damage_type = cause.kind, cause = cause.from } }, more_causes = more > 0 and more or nil })
 end
 
 function M.on_entity_damaged(event)

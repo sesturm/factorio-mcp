@@ -374,6 +374,26 @@ def distribute_plan_text(plan: dict[str, Any], prefix: str = "Plan: ") -> str:
     return "\n".join(lines)
 
 
+FOOTER_EVENTS = 20
+
+
+def footer_events(evs: list[dict[str, Any]], limit: int = FOOTER_EVENTS) -> tuple[list[dict[str, Any]], int]:
+    """The events the footer prints, in order, and how many attacked lines were
+    left out: every non-attacked event always (a job result is never cut), and
+    the newest attacked events in what room is left of `limit`."""
+    others = sum(1 for e in evs if e.get("kind") != "attacked")
+    attacked = len(evs) - others
+    room = max(limit - others, 0)
+    drop = max(attacked - room, 0)
+    shown, skipped = [], 0
+    for e in evs:
+        if e.get("kind") == "attacked" and skipped < drop:
+            skipped += 1
+            continue
+        shown.append(e)
+    return shown, drop
+
+
 def register(app: MCPServer, game: Game) -> None:
     async def inbox() -> str:
         """Unread chat (players and other agents) since this character's cursor, as a
@@ -389,8 +409,9 @@ def register(app: MCPServer, game: Game) -> None:
             failed = any(e.get("kind") == "job_failed" for e in evs)
             if failed:
                 game.new_queue()
-            more = f" (last 20 of {len(evs)})" if len(evs) > 20 else ""
-            out += f"\n\nEvents since your last call{more}:\n" + event_lines(evs[-20:])
+            shown, left_out = footer_events(evs)
+            more = f" ({left_out} older attacked line{'s' if left_out != 1 else ''} left out)" if left_out else ""
+            out += f"\n\nEvents since your last call{more}:\n" + event_lines(shown)
             if failed:
                 out += "\n(Jobs queued after a failed job were cancelled. Your next job starts a new queue.)"
         if msgs:
@@ -1298,7 +1319,8 @@ def register(app: MCPServer, game: Game) -> None:
           "or killed, research finished, supply warnings of duties. Mod 0.5.0+: an attack names the damage type and "
           "cause (\"taking acid damage from the ground (spitter acid)\", an unseen or unknown cause says so), at "
           "most one event per cause (damage type and cause) per 5 s; a new cause gets its own event at once, read "
-          "or not; at most 4 cause events per 5 s, further new causes in that 5 s are dropped; a job that stepped out of ground fire "
+          "or not; at most 4 attacker causes per 5 s, a further new attacker is dropped and counted as \"+N more causes not "
+          "reported\" on your next attack event (ground acid and fire are never dropped); a job that stepped out of ground fire "
           "reports \"moved out of ...\".")
     async def get_events(since_id: Annotated[int | None, Field(ge=0)] = None) -> str:
         b = await game.bridge()

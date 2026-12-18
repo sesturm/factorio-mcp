@@ -343,6 +343,7 @@ function M.retire()
   -- character of the same name starts without it
   local ev = storage.events
   if type(ev) == "table" and type(ev.attack_by_cause) == "table" then ev.attack_by_cause[name] = nil end
+  if type(ev) == "table" and type(ev.attack_dropped) == "table" then ev.attack_dropped[name] = nil end
   return { retired = name }
 end
 
