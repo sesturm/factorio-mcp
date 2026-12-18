@@ -1518,6 +1518,23 @@ do -- (CR10) in the middle of a 2x2 straight rail of a track: it steps off sidew
   check(not along, "2x2 rail: never onto the next rail of the track")
 end
 
+do -- (CR11) near the centre of a long curved rail, the first fire-free point along the track: never ends on a rail
+  reset(1.0, 0.5)
+  acid(1.0, 0.5)
+  ent({ name = "curved-rail-a", type = "curved-rail-a", force = pf, position = { x = 0.5, y = 0.5 },
+    bounding_box = { left_top = { x = -1.0, y = 0.0 }, right_bottom = { x = 8.0, y = 1.0 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 1.0 - 1e-6 end -- only east, along it
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local st, detail = status_of(id)
+  local on_rail = c.position.x + 0.15 > -1.0 and c.position.x - 0.15 < 8.0 and c.position.y + 0.15 > 0.0
+    and c.position.y - 0.15 < 1.0
+  check((st == "done" and not on_rail) or (st == "failed" and has(detail, "blocked") and c.position.x == 1.0),
+    "long rail: off the rail at the end, or refused (" .. tostring(st) .. ", " .. tostring(detail) .. ", x "
+    .. c.position.x .. ")")
+end
+
 do -- (CR6) a rail reaching in from the neighbour tile, across the only free way: refused
   reset(0.5, 0.5)
   acid(0.5, 0.5)

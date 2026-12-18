@@ -27,7 +27,8 @@
 --     (belt types: scripts/belt_types.lua);
 --   * rails: never crossed or entered (trains kill, whether one comes can't
 --     be told cheaply); a rail the character stands on now may only be left
---     (each sample touching it farther from its position than the last);
+--     (each sample touching it farther from its position than the last),
+--     and the target touches no rail at all, so every step ends off the track;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -465,9 +466,11 @@ local function refusal(c, s, v, from, dx, dy, len)
     if not by_body and not inside and not standable(c, p) then return "blocked" end
     -- our entities: always checked, the body is no exemption here
     if own_footprint(c, p, exempt) then return "blocked" end
-    -- rails: never entered; the ones it stands on only left
+    -- rails: never entered; the ones it stands on only left, and the way
+    -- ends off every rail
     local rails = rails_at(c, p)
     if not rails then return "unknown" end
+    if i == n and #rails > 0 then return "blocked" end
     for _, r in ipairs(rails) do
       local own = false
       for _, o in ipairs(own_rails) do
