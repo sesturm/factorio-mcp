@@ -168,69 +168,48 @@ local function describe_damage(entity, event)
   return kind, nil, "unknown", false
 end
 
--- "attacked" events: at most one per character per ATTACK_THROTTLE_TICKS. It
--- names the causes seen up to its push, and while it is unread a new cause
--- joins it (a melee hit must not hide the acid the character stands in, and
--- many causes must not flood the buffer). A cause that first appears after
--- the window's notice was read is not reported until a hit in a later
--- window (felt fire hits are still recorded for the step-out guard).
--- The window state lives under its own key (attack_window): 0.4.x keeps one
--- tick per character in last_attack_tick_by and is left alone.
-local function attack_text(name, causes, health)
-  if #causes == 1 then
-    local k = causes[1]
-    if k.ground then
-      return string.format("%s is taking %s damage from %s: %s", name, k.kind, k.from, health)
-    end
-    return string.format("%s is being attacked: %s damage from %s: %s", name, k.kind, k.from, health)
+-- "attacked" events: throttled per character and per cause (damage type
+-- plus cause label): at most one event per cause per ATTACK_THROTTLE_TICKS,
+-- so a melee event never hides the acid the character stands in. A new
+-- cause gets its own event at once, read or not. Fan-out is bounded: at
+-- most MAX_ATTACK_CAUSES cause events per character per throttle window;
+-- further new causes in it are dropped (felt fire hits are still recorded
+-- for the step-out guard). The ticks live under their own key
+-- (attack_by_cause); 0.4.x keeps one tick per character in
+-- last_attack_tick_by and is left alone.
+local MAX_ATTACK_CAUSES = 4
+
+local function attack_text(name, k, health)
+  if k.ground then
+    return string.format("%s is taking %s damage from %s: %s", name, k.kind, k.from, health)
   end
-  local parts = {}
-  for _, k in ipairs(causes) do parts[#parts + 1] = k.kind .. " damage from " .. k.from end
-  return string.format("%s is being attacked: %s: %s", name, table.concat(parts, "; "), health)
+  return string.format("%s is being attacked: %s damage from %s: %s", name, k.kind, k.from, health)
 end
 
-local function windows()
+-- this character's cause ticks, pruned to the current window
+local function cause_ticks(name, now)
   local ev = buffer()
-  if type(ev.attack_window) ~= "table" then ev.attack_window = {} end
-  return ev.attack_window
-end
-
-local function push_attack(name, causes, health, now)
-  local extra = { companion = name, damage_type = causes[1].kind, cause = causes[1].from, causes = {} }
-  for _, k in ipairs(causes) do extra.causes[#extra.causes + 1] = { damage_type = k.kind, cause = k.from } end
-  M.push("attacked", attack_text(name, causes, health), extra)
-  local keys = {}
-  for _, k in ipairs(causes) do keys[k.key] = true end
-  windows()[name] = { id = buffer().next_id - 1, tick = now, keys = keys, causes = causes }
-end
-
--- the open event, while nobody has read it yet (then a new cause joins it)
-local function unread_event(name, w)
-  local cur = storage.cursors and storage.cursors[name]
-  if cur and (cur.events or 0) >= w.id then return nil end
-  for i = #buffer().list, 1, -1 do
-    local e = buffer().list[i]
-    if e.id == w.id then return e end
-    if e.id < w.id then break end
+  if type(ev.attack_by_cause) ~= "table" then ev.attack_by_cause = {} end
+  local t = ev.attack_by_cause[name]
+  if type(t) ~= "table" then
+    t = {}
+    ev.attack_by_cause[name] = t
   end
-  return nil
+  for key, tick in pairs(t) do
+    if type(tick) ~= "number" or now - tick >= ATTACK_THROTTLE_TICKS then t[key] = nil end
+  end
+  return t
 end
 
 local function note_attack(name, cause, health, now)
-  local w = windows()[name]
-  if type(w) ~= "table" or now - (w.tick or 0) >= ATTACK_THROTTLE_TICKS then
-    push_attack(name, { cause }, health, now)
-    return
-  end
-  if w.keys[cause.key] then return end
-  local e = unread_event(name, w)
-  -- read already: not reported in this window
-  if not e then return end
-  w.keys[cause.key] = true
-  w.causes[#w.causes + 1] = cause
-  e.text = attack_text(name, w.causes, health)
-  e.causes = e.causes or {}
-  e.causes[#e.causes + 1] = { damage_type = cause.kind, cause = cause.from }
+  local t = cause_ticks(name, now)
+  if t[cause.key] then return end
+  local n = 0
+  for _ in pairs(t) do n = n + 1 end
+  if n >= MAX_ATTACK_CAUSES then return end
+  t[cause.key] = now
+  M.push("attacked", attack_text(name, cause, health), { companion = name, damage_type = cause.kind,
+    cause = cause.from, causes = { { damage_type = cause.kind, cause = cause.from } } })
 end
 
 function M.on_entity_damaged(event)

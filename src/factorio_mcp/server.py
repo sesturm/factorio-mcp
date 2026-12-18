@@ -58,6 +58,8 @@ Model of the world:
   show as '?' in scan_area. Enemies are only reported while visible. Walk goals must be explored or within the
   exploration radius of your character.
 - get_events / wait_for_events report your jobs finishing or failing, attacks on your character, research finished.
+  Attacks (mod 0.5.0+): at most one event per cause (damage type and cause) per 5 s, a new cause at once; at most
+  4 cause events per 5 s, further new causes in that 5 s are dropped.
 - Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
   drive_to, or follow_player while it walks) whose character stands in one first walks straight to a safe spot
   nearby, never more than 0.25 tiles closer to the nearest visible enemy or to one whose range reaches it, and

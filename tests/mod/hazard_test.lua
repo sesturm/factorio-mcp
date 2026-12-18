@@ -407,21 +407,40 @@ do
   check(#event_texts("attacked") == 2, "event: the next window reports again")
 end
 
-do -- an earlier melee event doesn't swallow acid: one event per 5 s, naming every cause
+do -- an earlier melee event doesn't swallow acid: each cause has its own 5 s throttle
   reset(0.5, 0.5)
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
   damage("physical", { cause = biter })
   local puddle = acid(0.5, 0.5)
+  game.tick = game.tick + 10
   damage("acid", { source = puddle, cause = nil })
   local t = event_texts("attacked")
-  check(#t == 1, "event: acid after melee within 5 s joins the same event (" .. #t .. ")")
-  check(has(t[1], "Tim is being attacked") and has(t[1], "physical damage from small-biter")
-    and has(t[1], "acid damage from the ground (spitter acid)"), "event: both causes named ('" .. tostring(t[1]) .. "')")
+  check(#t == 2 and has(t[1], "physical damage from small-biter") and not has(t[1], "acid")
+    and has(t[2], "acid damage from the ground (spitter acid)") and not has(t[2], "small-biter"),
+    "event: acid after melee within 5 s gets its own event (" .. #t .. ", '" .. tostring(t[2]) .. "')")
   damage("physical", { cause = biter })
-  check(#event_texts("attacked") == 1, "event: melee again within 5 s adds nothing")
+  damage("acid", { source = puddle })
+  check(#event_texts("attacked") == 2, "event: each cause again within 5 s adds nothing")
+  game.tick = game.tick + 300
+  damage("physical", { cause = biter })
+  check(#event_texts("attacked") == 3, "event: a cause reports again 5 s after its own last event")
 end
 
-do -- five causes within 5 s: one event naming all five
+do -- a new cause after the melee event was read, in the same window: its own event at once
+  reset(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  damage("physical", { cause = biter })
+  storage.cursors = { Tim = { events = storage.events.next_id - 1 } } -- Tim has read it
+  local puddle = acid(0.5, 0.5)
+  game.tick = game.tick + 10
+  damage("acid", { source = puddle })
+  local t = event_texts("attacked")
+  check(#t == 2 and has(t[2], "acid damage from the ground (spitter acid)"),
+    "event: acid after a read melee event is reported at once ('" .. tostring(t[2]) .. "')")
+  storage.cursors = nil
+end
+
+do -- fan-out bound: at most 4 cause events per character per 5 s; more new causes in it are dropped
   reset(0.5, 0.5)
   local puddle = acid(0.5, 0.5)
   damage("acid", { source = puddle })
@@ -431,32 +450,16 @@ do -- five causes within 5 s: one event naming all five
     damage(i % 2 == 0 and "acid" or "physical", { cause = e })
   end
   local t = event_texts("attacked")
-  check(#t == 1, "event: five causes in 5 s make one event (" .. #t .. ")")
-  local all = #t == 1
-  for _, n in ipairs({ "the ground (spitter acid)", "small-biter", "medium-biter", "small-spitter", "big-biter" }) do
-    if not has(t[1], n) then all = false end
-  end
-  check(all, "event: it names all five ('" .. tostring(t[1]) .. "')")
-end
-
-do -- a cause first seen after the window's notice was read: not reported until a hit in a later window
-  reset(0.5, 0.5)
-  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
-  damage("physical", { cause = biter })
-  storage.cursors = { Tim = { events = storage.events.next_id - 1 } } -- Tim has read it
-  local puddle = acid(0.5, 0.5)
-  game.tick = game.tick + 10
-  damage("acid", { source = puddle })
-  check(#event_texts("attacked") == 1, "event: no second event within the window")
-  check(hazards.hit_at(c, c.position) ~= nil, "event: the felt hit is still recorded for the guard")
-  game.tick = game.tick + 400
-  events.flush_combat()
-  check(#event_texts("attacked") == 1, "event: nothing comes by itself after the window")
-  damage("physical", { cause = biter })
-  local t = event_texts("attacked")
-  check(#t == 2 and has(t[2], "small-biter") and not has(t[2], "acid"),
-    "event: the later window's hit lists that window's causes only ('" .. tostring(t[2]) .. "')")
-  storage.cursors = nil
+  check(#t == 4 and not has(t[4], "big-biter"),
+    "event: the fifth new cause within 5 s is dropped (" .. #t .. ")")
+  game.tick = game.tick + 300
+  local big = ent({ name = "big-biter", type = "unit", force = ef, position = { x = 4.5, y = 2.5 } })
+  damage("physical", { cause = big })
+  t = event_texts("attacked")
+  check(#t == 5 and has(t[5], "big-biter"), "event: once older events leave the 5 s, a new cause is reported")
+  local n = 0
+  for _ in pairs(storage.events.attack_by_cause.Tim) do n = n + 1 end
+  check(n <= 4, "event: entries older than 5 s are pruned (" .. n .. ")")
 end
 
 do -- acid without a readable source, while standing in a puddle: the ground
@@ -1234,7 +1237,7 @@ do -- (CR) a guard failure keeps the runner's progress in the detail
   check(not has(d2, "before that"), "progress: a runner without a report adds nothing (" .. tostring(d2) .. ")")
 end
 
-do -- (CR) retiring a companion drops its attack window: a new body of that name is reported at once
+do -- (CR) retiring a companion drops its throttle table: a new body of that name is reported at once
   reset(0.5, 0.5)
   local stub = package.loaded["scripts.companion"]
   package.loaded["scripts.companion"] = nil
@@ -1242,15 +1245,13 @@ do -- (CR) retiring a companion drops its attack window: a new body of that name
   package.loaded["scripts.companion"] = stub
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
   damage("physical", { cause = biter })
-  storage.cursors = { Tim = { events = storage.events.next_id - 1 } }
   real.set_context("Tim")
   real.retire()
   real.set_context(nil)
-  check(storage.events.attack_window.Tim == nil, "retire: the attack window is gone")
+  check(storage.events.attack_by_cause and storage.events.attack_by_cause.Tim == nil, "retire: the throttle table is gone")
   game.tick = game.tick + 10
   damage("physical", { cause = biter })
   check(#event_texts("attacked") == 2, "retire: the new body's first hit is reported")
-  storage.cursors = nil
 end
 
 do -- (CR2) a biter runs up mid-step: the character can still walk away from it
