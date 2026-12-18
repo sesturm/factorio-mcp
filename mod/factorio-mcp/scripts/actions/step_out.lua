@@ -33,9 +33,11 @@
 --     range reaches the origin, and none in the range of one whose range
 --     doesn't (prototype range, capped at RANGE_CAP, plus RANGE_MARGIN; an
 --     unreadable range counts as RANGE_CAP, spawners 0); enemies count where
---     they are now, measured from the fixed origin (one that runs up lowers
---     its own floor; the character drifting, say on a belt, changes nothing:
---     past a floor every way is refused and the step fails);
+--     they are now, measured from the fixed origin; where the character
+--     already is below a floor or in a range (it drifted, or the enemy ran
+--     up), a way only moving away from that enemy is allowed (never closer
+--     than now), so our own walking never takes it closer than the origin
+--     floor;
 --   * fire: the fires the character stands in (at the origin or now), and
 --     the hits around it, may be crossed only moving away from them: the
 --     distance to their centre never drops more than ENEMY_SLACK below the
@@ -354,6 +356,25 @@ local function refusal(c, s, v, from, dx, dy, len)
   -- enemies where they are now, measured from the fixed origin: one that
   -- runs up lowers its own floor, the character drifting changes nothing
   local foe, foe_d = nearest(v.enemies, s.origin)
+  -- Each enemy's rule for this way, set from where the character stands:
+  -- not below its floor (from the origin), or, already below it (it drifted,
+  -- or the enemy ran up), only moving away (never closer than now). So our
+  -- own walking never brings it closer to an enemy than the origin floor.
+  local function rule(e, floor, strict)
+    local d_here = dist(from, e)
+    if (strict and d_here <= floor) or (not strict and d_here < floor) then
+      return { min = d_here - 1e-6 }
+    end
+    return { min = floor, strict = strict }
+  end
+  local foe_rule = foe and rule(foe, foe_d - ENEMY_SLACK)
+  local rules = {}
+  for k, e in ipairs(v.enemies) do
+    local r, d_o = e.range + RANGE_MARGIN, dist(s.origin, e)
+    -- out of its range at the origin: never into it; else its floor
+    if d_o > r then rules[k] = rule(e, r, true) else rules[k] = rule(e, d_o - ENEMY_SLACK) end
+  end
+  local function breaks(d, ru) return (ru.strict and d <= ru.min) or (not ru.strict and d < ru.min) end
   -- our own entities under the character's centre right now (a point
   -- query), and a building it was stuck in at the origin, are no footprint
   local exempt = under_centre(c, s.stuck)
@@ -365,14 +386,9 @@ local function refusal(c, s, v, from, dx, dy, len)
     -- enemies, over the whole way (the nearest point of each piece between
     -- samples): never closer to the nearest one, nor to any whose range
     -- reaches the origin; never into a range that doesn't
-    if foe and seg_dist(prev, p, foe) < foe_d - ENEMY_SLACK then return "enemy" end
-    for _, e in ipairs(v.enemies) do
-      local r, d_o, d = e.range + RANGE_MARGIN, dist(s.origin, e), seg_dist(prev, p, e)
-      if d_o > r then
-        if d <= r then return "enemy" end
-      elseif d < d_o - ENEMY_SLACK then
-        return "enemy"
-      end
+    if foe and breaks(seg_dist(prev, p, foe), foe_rule) then return "enemy" end
+    for k, e in ipairs(v.enemies) do
+      if breaks(seg_dist(prev, p, e), rules[k]) then return "enemy" end
     end
     prev = p
     -- fire: the ones the character is in only moving away, the others kept off

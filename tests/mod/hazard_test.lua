@@ -1284,10 +1284,10 @@ do -- (CR2) a biter runs up mid-step: the character can still walk away from it
   for _ = 1, 400 do
     run(1)
     if not ran and #moves > 0 and dist(c.position, { x = 0.5, y = 0.5 }) >= 0.3 then
-      -- right beside it now, 1 tile off its way (its floor, from the origin, drops with it)
+      -- right in front of it now, 1 tile ahead on its way: closer than the origin allows
       local o = { x = 0.5, y = 0.5 }
       local dd = dist(c.position, o)
-      biter.position = { x = c.position.x - (c.position.y - o.y) / dd, y = c.position.y + (c.position.x - o.x) / dd }
+      biter.position = { x = c.position.x + (c.position.x - o.x) / dd, y = c.position.y + (c.position.y - o.y) / dd }
       ran, d_run, m0 = true, 1.0, #moves + 1
     end
     if status_of(id) ~= "pending" then break end
@@ -1295,14 +1295,13 @@ do -- (CR2) a biter runs up mid-step: the character can still walk away from it
   if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
   local st, detail = status_of(id)
   check(ran, "biter runs up: it came mid-step")
-  check(dist({ x = 0.5, y = 0.5 }, biter.position) <= 1.25, "biter runs up: well within its range of the origin")
+  check(dist({ x = 0.5, y = 0.5 }, biter.position) - d_run > 0.25, "biter runs up: closer than the origin allows")
   check(st == "done" and out_of_acid(c.position), "biter runs up: it still walks out (" .. tostring(detail) .. ")")
-  check(closest_to(biter.position, m0) >= dist({ x = 0.5, y = 0.5 }, biter.position) - 0.25 - 1e-6,
-    "biter runs up: never closer to it than the origin allows ("
+  check(closest_to(biter.position, m0) >= d_run - 1e-6, "biter runs up: it only moves away from it ("
     .. string.format("%.3f", closest_to(biter.position, m0)) .. ")")
 end
 
-do -- (CR3) carried toward a biter that stands still: the drift is no new floor, the step refuses
+do -- (CR3) carried toward a biter that stands still: from there it only moves away, never closer
   reset(0.5, 0.5)
   acid(0.5, 0.5)
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 0.5, y = -4.5 },
@@ -1320,9 +1319,43 @@ do -- (CR3) carried toward a biter that stands still: the drift is no new floor,
   if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
   local st, detail = status_of(id)
   check(carried and dist({ x = 0.5, y = 0.5 }, biter.position) - d_c > 0.25, "drift: carried closer than allowed")
-  check(st == "failed" and has(detail, "no safe straight way out") and has(detail, "enemy 8"),
-    "drift: the step refuses every way (" .. tostring(detail) .. ")")
-  check(#moves < m0, "drift: it doesn't walk on from there")
+  check(st == "done" and out_of_acid(c.position), "drift: it still walks out, away (" .. tostring(detail) .. ")")
+  local closer = false
+  local last_d = d_c
+  for i = m0, #moves do
+    local d = dist(moves[i], biter.position)
+    if d < last_d - 1e-6 then closer = true end
+    last_d = d
+  end
+  check(not closer, "drift: the distance to the biter never drops after the drift")
+end
+
+do -- (CR4) after a drift, a way that dips even a little toward the enemy is refused
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.0, y = -4.5 },
+    prototype = { attack_parameters = { range = 1 } } })
+  local drifted = false
+  water = function(p)
+    if not drifted then return not (math.abs(p.x - 0.5) < 1e-6 and p.y >= 0.5 - 1e-6) end -- south first
+    return not (math.abs(p.y - 0.2) < 1e-6 and p.x >= 0.5 - 1e-6) -- then only east, which dips 0.03 toward it
+  end
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local d_c, m0
+  for _ = 1, 400 do
+    run(1)
+    if not drifted and #moves > 0 then
+      c.position = { x = 0.5, y = 0.2 }
+      drifted, d_c, m0 = true, dist({ x = 0.5, y = 0.2 }, biter.position), #moves + 1
+    end
+    if status_of(id) ~= "pending" then break end
+  end
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  local st, detail = status_of(id)
+  check(dist({ x = 0.5, y = 0.5 }, biter.position) - d_c > 0.25, "dip: drifted below the floor")
+  check(st == "failed" and has(detail, "no safe straight way out"), "dip: no way only away: fails ("
+    .. tostring(detail) .. ")")
+  check(closest_to(biter.position, m0) >= d_c - 1e-6, "dip: never closer after the drift")
 end
 
 do -- (CR3) standing at x=1.9 on belt B, belt C at x 2..3: C is never crossed
