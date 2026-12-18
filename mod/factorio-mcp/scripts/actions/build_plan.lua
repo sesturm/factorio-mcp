@@ -312,12 +312,17 @@ local function summary(task)
   return s
 end
 
--- What was placed so far, for a job ended from outside its tick (the
--- step-out guard); reads only. nil before the first step.
+-- What was done so far, for a job ended from outside its tick (the
+-- step-out guard): placed, prepared, trees and rocks cleared; reads only.
+-- nil while none of that happened.
 function M.progress(task)
   if type(task._placed) ~= "number" or type(task._failures) ~= "table" then return nil end
-  if task._placed == 0 and #task._failures == 0 then return nil end
-  return summary(task)
+  local cleared = type(task._cleared) == "number" and task._cleared or 0
+  local prepared = type(task._auto_crafted) == "number" and task._auto_crafted or 0
+  if task._placed == 0 and #task._failures == 0 and cleared == 0 and prepared == 0 then return nil end
+  local s = summary(task)
+  if cleared > 0 then s = s .. string.format("; cleared %d trees/rocks in the way", cleared) end
+  return s
 end
 
 -- Undergrounds this plan placed that ended up without a partner.

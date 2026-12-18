@@ -45,12 +45,23 @@ check(task._waiting_for_crafts == true and task._auto_crafted == 3,
   "build_plan: construction waits for its preparation queue (3 items prepared)")
 
 -- progress: what was placed so far, read-only (the step-out guard ends a job without its tick)
-check(build_plan.progress(task) == nil, "build_plan: no progress before the first step")
+local p0 = build_plan.progress(task)
+check(type(p0) == "string" and p0:find("placed 0/4", 1, true) ~= nil and p0:find("prepared 3", 1, true) ~= nil,
+  "build_plan: the preparation is progress before the first placement (" .. tostring(p0) .. ")")
+task._cleared = 2
+local pc = build_plan.progress(task)
+check(type(pc) == "string" and pc:find("cleared 2 trees/rocks", 1, true) ~= nil,
+  "build_plan: cleared obstacles count with nothing placed yet (" .. tostring(pc) .. ")")
+task._cleared = nil
 task._placed = 2
 local p1 = build_plan.progress(task)
 check(type(p1) == "string" and p1:find("placed 2/4", 1, true) ~= nil and task._placed == 2,
   "build_plan: progress names what was placed (" .. tostring(p1) .. ")")
 task._placed = 0
+do -- nothing prepared, cleared or placed: no progress
+  local bare = { steps = task.steps, _placed = 0, _failures = {}, _auto_crafted = 0 }
+  check(build_plan.progress(bare) == nil, "build_plan: no progress before anything happened")
+end
 
 crafted = {}
 character.crafting_queue_size = 0

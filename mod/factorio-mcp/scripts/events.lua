@@ -67,7 +67,6 @@ local function on_our_force(entity)
 end
 
 function M.flush_combat()
-  M.flush_attacks()
   local ev = buffer()
   local cb = ev.combat
   if not cb or not cb.window_tick then return end
@@ -169,9 +168,12 @@ local function describe_damage(entity, event)
   return kind, nil, "unknown", false
 end
 
--- "attacked" events: at most one per character per ATTACK_THROTTLE_TICKS,
--- naming every cause seen in that window (a melee hit must not hide the acid
--- the character stands in, and many causes must not flood the buffer).
+-- "attacked" events: at most one per character per ATTACK_THROTTLE_TICKS. It
+-- names the causes seen up to its push, and while it is unread a new cause
+-- joins it (a melee hit must not hide the acid the character stands in, and
+-- many causes must not flood the buffer). A cause that first appears after
+-- the window's notice was read is not reported until a hit in a later
+-- window (felt fire hits are still recorded for the step-out guard).
 -- The window state lives under its own key (attack_window): 0.4.x keeps one
 -- tick per character in last_attack_tick_by and is left alone.
 local function attack_text(name, causes, health)
@@ -187,30 +189,19 @@ local function attack_text(name, causes, health)
   return string.format("%s is being attacked: %s: %s", name, table.concat(parts, "; "), health)
 end
 
--- causes reported late (their window's notice had been read): the tick and
--- health are those of the first of them, and the text says so
-local function late_text(name, causes)
-  local parts = {}
-  for _, k in ipairs(causes) do parts[#parts + 1] = k.kind .. " damage from " .. k.from end
-  return string.format("%s was attacked at tick %d (reported late, the notice of that window was already read): "
-    .. "%s; at that hit: %s", name, causes[1].tick or game.tick, table.concat(parts, "; "), causes[1].health or "")
-end
-
 local function windows()
   local ev = buffer()
   if type(ev.attack_window) ~= "table" then ev.attack_window = {} end
   return ev.attack_window
 end
 
-local function push_attack(name, causes, health, now, late)
+local function push_attack(name, causes, health, now)
   local extra = { companion = name, damage_type = causes[1].kind, cause = causes[1].from, causes = {} }
   for _, k in ipairs(causes) do extra.causes[#extra.causes + 1] = { damage_type = k.kind, cause = k.from } end
-  if late then extra.hit_tick = causes[1].tick end
-  M.push("attacked", late and late_text(name, causes) or attack_text(name, causes, health), extra)
+  M.push("attacked", attack_text(name, causes, health), extra)
   local keys = {}
   for _, k in ipairs(causes) do keys[k.key] = true end
-  windows()[name] = { id = buffer().next_id - 1, tick = now, keys = keys, causes = causes, pending = {},
-    health = health }
+  windows()[name] = { id = buffer().next_id - 1, tick = now, keys = keys, causes = causes }
 end
 
 -- the open event, while nobody has read it yet (then a new cause joins it)
@@ -228,51 +219,18 @@ end
 local function note_attack(name, cause, health, now)
   local w = windows()[name]
   if type(w) ~= "table" or now - (w.tick or 0) >= ATTACK_THROTTLE_TICKS then
-    local causes = {}
-    for _, k in ipairs(type(w) == "table" and w.pending or {}) do causes[#causes + 1] = k end
-    local seen = {}
-    for _, k in ipairs(causes) do seen[k.key] = true end
-    if not seen[cause.key] then causes[#causes + 1] = cause end
-    push_attack(name, causes, health, now)
-    return
-  end
-  local e = unread_event(name, w)
-  if e and e.hit_tick then
-    -- an unread late notice tells of an earlier hit: it stays as it is, and
-    -- this hit gets its own current notice
     push_attack(name, { cause }, health, now)
     return
   end
   if w.keys[cause.key] then return end
+  local e = unread_event(name, w)
+  -- read already: not reported in this window
+  if not e then return end
   w.keys[cause.key] = true
-  w.health = health
-  if e then
-    w.causes[#w.causes + 1] = cause
-    e.text = attack_text(name, w.causes, health)
-    e.causes = e.causes or {}
-    e.causes[#e.causes + 1] = { damage_type = cause.kind, cause = cause.from }
-  else
-    -- already read: the next window's event names it, with this hit's tick
-    -- and health
-    cause.tick, cause.health = now, health
-    w.pending[#w.pending + 1] = cause
-  end
-end
-
--- causes seen after their window's event was read: one event when the window ends
-function M.flush_attacks()
-  local now = game.tick
-  for name, w in pairs(windows()) do
-    if type(w) ~= "table" then
-      windows()[name] = nil
-    elseif now - (w.tick or 0) >= ATTACK_THROTTLE_TICKS then
-      if w.pending and #w.pending > 0 then
-        push_attack(name, w.pending, w.health or "", now, true)
-      else
-        windows()[name] = nil
-      end
-    end
-  end
+  w.causes[#w.causes + 1] = cause
+  e.text = attack_text(name, w.causes, health)
+  e.causes = e.causes or {}
+  e.causes[#e.causes + 1] = { damage_type = cause.kind, cause = cause.from }
 end
 
 function M.on_entity_damaged(event)
@@ -322,8 +280,7 @@ function M.recent(ticks)
   local out = {}
   for _, e in ipairs(buffer().list) do
     if e.tick >= cutoff and COMBAT_KINDS[e.kind] then
-      -- a late attack notice shows when the hit was, not when it was sent
-      out[#out + 1] = { tick = e.hit_tick or e.tick, kind = e.kind, text = e.text }
+      out[#out + 1] = { tick = e.tick, kind = e.kind, text = e.text }
     end
   end
   return out

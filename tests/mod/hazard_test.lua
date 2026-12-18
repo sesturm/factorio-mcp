@@ -72,6 +72,9 @@ end
 local surface = { index = 1, name = "nauvis" }
 surface.find_entities_filtered = function(f)
   if scan_breaks then error("scan broke") end
+  if rail_scan_breaks and type(f.type) == "table" then
+    for _, t in ipairs(f.type) do if t == "straight-rail" then error("rail scan broke") end end
+  end
   if enemy_scan_breaks and (f.force == "enemy" or f.force == ef) then error("enemy scan broke") end
   local out = {}
   for _, e in ipairs(world) do
@@ -147,6 +150,7 @@ local function reset(x, y)
   unknown = function() return false end
   water = function() return false end
   scan_breaks = false
+  rail_scan_breaks = false
   enemy_scan_breaks = false
   perceive_breaks = false
   body_gone = false
@@ -166,8 +170,12 @@ package.loaded["scripts.companion"] = {
   DEFAULT = "Tim",
   set_context = function() end,
   context = function() return "Tim" end,
-  require_companion = function() return c end,
-  get = function() if body_gone then return nil end return c end,
+  -- like the real lookup: an invalid body is no body
+  get = function() if body_gone or not c.valid then return nil end return c end,
+  require_companion = function()
+    if not c.valid then error("your character 'Tim' has no body right now (died?) — call respawn") end
+    return c
+  end,
   name_of = function(e) return e.char_name end,
 }
 -- vision models the rules under test: other forces' entities need VISIBLE
@@ -272,6 +280,7 @@ local hazards = require("scripts.hazards")
 local events = require("scripts.events")
 storage.tasks = { next_id = 1, records = {}, by_companion = {}, failed_chains = {} }
 local tasks = require("scripts.tasks")
+local step_out = require("scripts.actions.step_out")
 
 local function run(n)
   for _ = 1, n do
@@ -430,7 +439,7 @@ do -- five causes within 5 s: one event naming all five
   check(all, "event: it names all five ('" .. tostring(t[1]) .. "')")
 end
 
-do -- a cause after the event was read: in the next event, 5 s after the last (never lost, never more often)
+do -- a cause first seen after the window's notice was read: not reported until a hit in a later window
   reset(0.5, 0.5)
   local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
   damage("physical", { cause = biter })
@@ -439,14 +448,14 @@ do -- a cause after the event was read: in the next event, 5 s after the last (n
   game.tick = game.tick + 10
   damage("acid", { source = puddle })
   check(#event_texts("attacked") == 1, "event: no second event within the window")
-  game.tick = game.tick + 200
+  check(hazards.hit_at(c, c.position) ~= nil, "event: the felt hit is still recorded for the guard")
+  game.tick = game.tick + 400
   events.flush_combat()
-  check(#event_texts("attacked") == 1, "event: still none before the window ends")
-  game.tick = game.tick + 100
-  events.flush_combat()
+  check(#event_texts("attacked") == 1, "event: nothing comes by itself after the window")
+  damage("physical", { cause = biter })
   local t = event_texts("attacked")
-  check(#t == 2 and has(t[2], "acid damage from the ground") and not has(t[2], "small-biter"),
-    "event: the new cause comes with the next window ('" .. tostring(t[2]) .. "')")
+  check(#t == 2 and has(t[2], "small-biter") and not has(t[2], "acid"),
+    "event: the later window's hit lists that window's causes only ('" .. tostring(t[2]) .. "')")
   storage.cursors = nil
 end
 
@@ -1225,72 +1234,23 @@ do -- (CR) a guard failure keeps the runner's progress in the detail
   check(not has(d2, "before that"), "progress: a runner without a report adds nothing (" .. tostring(d2) .. ")")
 end
 
-do -- (CR) retiring a companion drops its pending attack causes
+do -- (CR) retiring a companion drops its attack window: a new body of that name is reported at once
   reset(0.5, 0.5)
   local stub = package.loaded["scripts.companion"]
   package.loaded["scripts.companion"] = nil
   local real = require("scripts.companion")
   package.loaded["scripts.companion"] = stub
-  storage.events.attack_window = { Tim = { id = 1, tick = game.tick, keys = {}, causes = {},
-    pending = { { kind = "acid", from = "the ground (spitter acid)", key = "acid|ground", tick = game.tick,
-      health = "health 100/250 at (0.5, 0.5)." } }, health = "" } }
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  damage("physical", { cause = biter })
+  storage.cursors = { Tim = { events = storage.events.next_id - 1 } }
   real.set_context("Tim")
   real.retire()
   real.set_context(nil)
-  game.tick = game.tick + 301
-  events.flush_attacks()
-  check(#event_texts("attacked") == 0, "retire: no late attack notice for the next character of that name")
-end
-
-do -- (CR2) an unread late notice is not rewritten: a new hit gets its own current notice
-  reset(0.5, 0.5)
-  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
-  damage("physical", { cause = biter })
-  storage.cursors = storage.cursors or {}
-  storage.cursors.Tim = { events = storage.events.next_id - 1 } -- read
+  check(storage.events.attack_window.Tim == nil, "retire: the attack window is gone")
   game.tick = game.tick + 10
-  local puddle = acid(0.5, 0.5)
-  damage("acid", { source = puddle })
-  game.tick = game.tick + 300
-  events.flush_attacks()
-  local late
-  for _, e in ipairs(storage.events.list) do if e.kind == "attacked" and e.hit_tick then late = e end end
-  local late_text, late_hit = late and late.text, late and late.hit_tick
-  game.tick = game.tick + 10
-  local now = game.tick
   damage("physical", { cause = biter })
-  check(late and late.text == late_text and late.hit_tick == late_hit, "late notice: left as it was ('"
-    .. tostring(late and late.text) .. "')")
-  local newest = storage.events.list[#storage.events.list]
-  check(newest ~= late and newest.kind == "attacked" and newest.tick == now and newest.hit_tick == nil
-    and has(newest.text, "physical damage from small-biter"), "late notice: the new hit is a current notice ('"
-    .. tostring(newest.text) .. "')")
-  storage.cursors.Tim = nil
-end
-
-do -- (CR) a late notice keeps the hit's tick and says its health is from then
-  reset(0.5, 0.5)
-  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
-  damage("physical", { cause = biter })
-  storage.cursors = storage.cursors or {}
-  storage.cursors.Tim = { events = storage.events.next_id - 1 } -- read
-  game.tick = game.tick + 10
-  local hit_tick = game.tick
-  local puddle = acid(0.5, 0.5)
-  damage("acid", { source = puddle })
-  c.health = 250
-  game.tick = game.tick + 300
-  events.flush_attacks()
-  local list = {}
-  for _, e in ipairs(storage.events.list) do if e.kind == "attacked" then list[#list + 1] = e end end
-  local late = list[2]
-  check(late and late.hit_tick == hit_tick and late.tick > hit_tick, "late notice: delivered later, the hit tick kept")
-  check(late and has(late.text, "was attacked at tick " .. hit_tick) and has(late.text, "reported late")
-    and has(late.text, "at that hit: health 200/250"), "late notice: says when, and that health is from then ('"
-    .. tostring(late and late.text) .. "')")
-  local rec = events.recent(3600)
-  check(rec[#rec] and rec[#rec].tick == hit_tick, "late notice: battle_report shows the hit's tick")
-  storage.cursors.Tim = nil
+  check(#event_texts("attacked") == 2, "retire: the new body's first hit is reported")
+  storage.cursors = nil
 end
 
 do -- (CR2) a biter runs up mid-step: the character can still walk away from it
@@ -1589,6 +1549,42 @@ do -- (CR12) out of the fire but still on its rail when every way closes: not do
     .. tostring(st) .. ", " .. tostring(detail) .. ")")
 end
 
+do -- (CR13) the swept footprint between samples: a diagonal past a rail's corner is refused
+  reset(0.22, 0.5)
+  acid(0.22, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.0, y = 0.0 },
+    bounding_box = { left_top = { x = 1.0, y = -1.0 }, right_bottom = { x = 3.0, y = 1.0 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  local o = { x = 0.22, y = 0.5 }
+  water = function(p) return not (math.abs((p.x - o.x) - (p.y - o.y)) < 1e-6 and p.x >= o.x - 1e-6) end -- only SE
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local on = false
+  for k = m0, #moves do
+    local p = moves[k]
+    if p.x + 0.15 > 1.0 and p.x - 0.15 < 3.0 and p.y + 0.15 > -1.0 and p.y - 0.15 < 1.0 then on = true end
+  end
+  check(not on, "swept rail corner: never touched")
+end
+
+do -- (CR13) out of the fire, the rail check at the end can't be read: says so, not "on a rail"
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  water = function(p) return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) end -- only north
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  for _ = 1, 400 do
+    run(1)
+    if not rail_scan_breaks and c.position.y <= -1.0 then rail_scan_breaks = true end
+    if status_of(id) ~= "pending" then break end
+  end
+  rail_scan_breaks = false
+  if status_of(id) == "pending" then tasks.cancel({ task_id = id }) end
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "rails") and has(detail, "couldn't") and not has(detail, "stopped on a rail"),
+    "rails unreadable at the end: the read error, not rail contact (" .. tostring(detail) .. ")")
+end
+
 do -- (CR6) a rail reaching in from the neighbour tile, across the only free way: refused
   reset(0.5, 0.5)
   acid(0.5, 0.5)
@@ -1714,16 +1710,26 @@ do -- no body at all (dead): no guard; a job that needs none (say) still runs
   check(status_of(id) == "done", "no body: a queued say still speaks (" .. tostring(status_of(id)) .. ")")
 end
 
-do -- a body that can't be read (invalid): hold, then fail with the reason (never run the job blind)
+do -- (CR13) an invalid body through the real lookup: no body, so no guard; the job's own body check decides
   reset(0.5, 0.5)
-  c.valid = false
+  acid(0.5, 0.5)
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  c.valid = false -- the body goes invalid while the job is queued
   run(5)
   c.valid = true
   local st, detail = status_of(id)
-  check(st == "failed" and has(detail, "couldn't read my character"), "invalid body: fails with the reason ('"
-    .. tostring(detail) .. "')")
-  check(ticked[id] == nil, "invalid body: the runner never acted")
+  check(st == "done" and not has(detail, "couldn't read my character"),
+    "invalid body via lookup: the no-body branch, the guard stays out (" .. tostring(st) .. ", " .. tostring(detail) .. ")")
+end
+
+do -- the guard itself, handed an invalid object (defensive branch): hold, then fail with the reason
+  reset(0.5, 0.5)
+  c.valid = false
+  local task = { id = 9001, type = "insert" }
+  local r1, r2, r3 = step_out.guard(task, c), step_out.guard(task, c), step_out.guard(task, c)
+  c.valid = true
+  check(r1 == "hold" and r2 == "hold" and type(r3) == "table" and r3.status == "failed"
+    and has(r3.detail, "couldn't read my character"), "invalid object at the guard: held, then failed with the reason")
 end
 
 do -- a driver is out of scope: the runner goes on

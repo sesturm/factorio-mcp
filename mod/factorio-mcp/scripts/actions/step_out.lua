@@ -28,11 +28,13 @@
 --     exempt, any other belt blocks, including one on a tile it has left
 --     (belt types: scripts/belt_types.lua);
 --   * rails: never crossed or entered (trains kill, whether one comes can't
---     be told cheaply); a rail the character stands on now may only be left
+--     be told cheaply), checked over the whole way between samples, not only
+--     at them; a rail the character stands on now may only be left
 --     (each sample touching it farther from its position than the last),
 --     and the target touches no rail at all (with room for stopping a tick
 --     short), so every step ends off the track; out of fire but on a rail,
---     a new way is picked, and with none the job fails;
+--     a new way is picked, and with none the job fails; rails under it that
+--     can't be read hold the step, then fail it with that (no rail claimed);
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -70,8 +72,10 @@
 -- or a spitter put it there: a passive wait under one spitter steps out
 -- about 20 times a minute; the cap of 40 is about twice that and only ends
 -- a job that keeps going back in, or that's under fire heavier than one
--- companion should stand in. It never ends standing in fire. A body, ground, enemies or fire that can't be read
--- hold the step for MAX_UNREAD_TICKS, then the job fails with that reason;
+-- companion should stand in. The cap itself never ends a job in fire (its
+-- last step can, like any step that finds no way). A body, ground, rails,
+-- enemies or fire that can't be read hold the step for MAX_UNREAD_TICKS,
+-- then the job fails with that reason;
 -- with no body at all (dead) the guard stands back. The runner resumes
 -- where it left off once the character is out; however the job ends,
 -- M.stop stops the character and drops the step.
@@ -395,13 +399,17 @@ local function speed(c)
   return 0.15
 end
 
--- The rails under a character at p (within `half` of it, FOOT_HALF by
--- default): a list, or nil when they can't be read.
-local function rails_at(c, p, half)
+-- The rails touching a character's footprint at p (within `half` of it,
+-- FOOT_HALF by default), or (with q) anywhere on its way from p to q: the
+-- box around both footprints (more than the swept footprint on a diagonal,
+-- never less). A list, or nil when they can't be read.
+local function rails_at(c, p, half, q)
   half = half or FOOT_HALF
+  q = q or p
   local ok, list = pcall(function()
-    return c.surface.find_entities_filtered({ area = { { p.x - half, p.y - half },
-      { p.x + half, p.y + half } }, type = RAIL_TYPES })
+    return c.surface.find_entities_filtered({ area = {
+      { math.min(p.x, q.x) - half, math.min(p.y, q.y) - half },
+      { math.max(p.x, q.x) + half, math.max(p.y, q.y) + half } }, type = RAIL_TYPES })
   end)
   if not ok or type(list) ~= "table" then return nil end
   return list
@@ -478,10 +486,12 @@ local function refusal(c, s, v, from, dx, dy, len)
     if not by_body and not inside and not standable(c, p) then return "blocked" end
     -- our entities: always checked, the body is no exemption here
     if own_footprint(c, p, exempt) then return "blocked" end
-    -- rails: never entered; the ones it stands on only left, and the way
-    -- ends off every rail, with room for stopping up to a tick short of
-    -- the target (the only refusal a longer way along the ray may not share)
-    local rails = rails_at(c, p)
+    -- rails: never entered (checked over the whole piece since the last
+    -- sample, not only at the samples); the ones it stands on only left,
+    -- and the way ends off every rail, with room for stopping up to a tick
+    -- short of the target (the only refusal a longer way along the ray may
+    -- not share)
+    local rails = rails_at(c, prev_rail, nil, p)
     if not rails then return "unknown" end
     if i == n then
       local around = rails_at(c, p, FOOT_HALF + speed(c))
@@ -574,16 +584,27 @@ local function done(task, c, s)
   return nil
 end
 
--- Is the character on a rail (or can't that be read)?
+-- Is the character on a rail? nil: that can't be read.
 local function on_rail(c)
   local r = rails_at(c, c.position)
-  return r == nil or #r > 0
+  if r == nil then return nil end
+  return #r > 0
+end
+
+-- The rails under the character couldn't be read: it stands, then the job
+-- fails with that (no rail contact is claimed).
+local function unread_rail(task, c)
+  return hold_unread(task, c, "_hazard_unread_rail", string.format(
+    "couldn't check the rails under me at (%.1f, %.1f)", c.position.x, c.position.y))
 end
 
 -- Out of the fire: done, unless it still stands on a rail; then the job
 -- fails with that (it never ends a step on the track).
 local function finish_out(task, c, s)
-  if not on_rail(c) then return done(task, c, s) end
+  local rail = on_rail(c)
+  if rail == nil then return unread_rail(task, c) end
+  task._hazard_unread_rail = nil
+  if not rail then return done(task, c, s) end
   task._hazard = nil
   stand(c)
   return failed(string.format("out of %s, but stopped on a rail at (%.1f, %.1f): no safe straight way off it",
@@ -646,7 +667,12 @@ local function step(task, c, s, fire)
       stand(c)
       local again, awhy = hazards.standing_in(c)
       if awhy then return "hold" end -- unknown: the next tick's ground check counts it (bounded)
-      if not again and not on_rail(c) then return done(task, c, s) end
+      if not again then
+        local rail = on_rail(c)
+        if rail == nil then return unread_rail(task, c) end
+        task._hazard_unread_rail = nil
+        if not rail then return done(task, c, s) end
+      end
       -- still in fire, or out of it but on a rail: a new way from here
       local stop, value = repick(task, c, s, v, again)
       if stop then return value end
@@ -675,7 +701,7 @@ function M.stop(task)
     if c then stand(c) end
   end
   task._hazard = nil
-  task._hazard_unread_scan, task._hazard_unread_route = nil, nil
+  task._hazard_unread_scan, task._hazard_unread_route, task._hazard_unread_rail = nil, nil, nil
 end
 
 -- Counts this step-out; returns {count, seconds} of the earlier ones when it

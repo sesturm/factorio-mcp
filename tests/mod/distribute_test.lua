@@ -863,5 +863,27 @@ do
     "progress: reading it changes nothing")
 end
 
+-- (CR13) progress with fill_to: the need of a target not visited yet is the plan's estimate, and says so
+do
+  local a, b = boiler(20, 0, 0), boiler(40, 0, 0)
+  reset({ a, b }, { coal = 100 })
+  local task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(70), fill_to = 10 }
+  distribute.start(task)
+  for _ = 1, 200 do
+    distribute.tick(task)
+    if holds(a, "coal") > 0 then break end
+  end
+  local p1 = distribute.progress(task)
+  check(has(p1, "1 target(s) not visited yet") and has(p1, "estimate"),
+    "progress fill_to: the unvisited need is labelled an estimate (" .. tostring(p1) .. ")")
+  local r
+  for _ = 1, 400 do
+    r = distribute.tick(task)
+    if r then break end
+  end
+  check(r and not has(r.detail, "not visited") and not has(r.detail, "estimate"),
+    "fill_to report: every target visited, no estimate named (" .. tostring(r and r.detail) .. ")")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)
