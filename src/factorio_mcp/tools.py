@@ -377,21 +377,50 @@ def distribute_plan_text(plan: dict[str, Any], prefix: str = "Plan: ") -> str:
 FOOTER_EVENTS = 20
 
 
-def footer_events(evs: list[dict[str, Any]], limit: int = FOOTER_EVENTS) -> tuple[list[dict[str, Any]], int]:
-    """The events the footer prints, in order, and how many attacked lines were
-    left out: every non-attacked event always (a job result is never cut), and
-    the newest attacked events in what room is left of `limit`."""
-    others = sum(1 for e in evs if e.get("kind") != "attacked")
-    attacked = len(evs) - others
-    room = max(limit - others, 0)
-    drop = max(attacked - room, 0)
-    shown, skipped = [], 0
-    for e in evs:
-        if e.get("kind") == "attacked" and skipped < drop:
-            skipped += 1
-            continue
-        shown.append(e)
-    return shown, drop
+def footer_class(e: dict[str, Any]) -> str:
+    """Footer priority of an event: "own" (job results, deaths, anything else of
+    the character's own that isn't an attack) is always shown; then "ground"
+    (attacks by acid or fire on the ground), "other" (force-wide events), and
+    "attacked" (attacks by an attacker)."""
+    kind = str(e.get("kind") or "")
+    if kind == "attacked":
+        return "ground" if e.get("ground") else "attacked"
+    if kind.startswith("job_") or kind == "died" or e.get("companion") is not None:
+        return "own"
+    return "other"
+
+
+FOOTER_FILL_ORDER = ("ground", "other", "attacked")
+
+
+def footer_events(
+    evs: list[dict[str, Any]], limit: int = FOOTER_EVENTS
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The events the footer prints, in their original order, and how many were
+    left out per class: every "own" event always (a job result is never cut),
+    then the room left of `limit` filled class by class (ground, other,
+    attacked), newest first within each."""
+    classes = [footer_class(e) for e in evs]
+    keep = {i for i, c in enumerate(classes) if c == "own"}
+    room = max(limit - len(keep), 0)
+    for cls in FOOTER_FILL_ORDER:
+        for i in range(len(evs) - 1, -1, -1):
+            if room <= 0:
+                break
+            if classes[i] == cls:
+                keep.add(i)
+                room -= 1
+    left_out = {cls: 0 for cls in FOOTER_FILL_ORDER}
+    for i, c in enumerate(classes):
+        if i not in keep:
+            left_out[c] += 1
+    return [e for i, e in enumerate(evs) if i in keep], left_out
+
+
+def footer_left_out_text(left_out: dict[str, int]) -> str:
+    names = {"ground": "ground attack", "other": "other event", "attacked": "attack"}
+    parts = [f"{n} {names[c]} line{'s' if n != 1 else ''}" for c, n in left_out.items() if n]
+    return f" (left out: {', '.join(parts)})" if parts else ""
 
 
 def register(app: MCPServer, game: Game) -> None:
@@ -410,7 +439,7 @@ def register(app: MCPServer, game: Game) -> None:
             if failed:
                 game.new_queue()
             shown, left_out = footer_events(evs)
-            more = f" ({left_out} older attacked line{'s' if left_out != 1 else ''} left out)" if left_out else ""
+            more = footer_left_out_text(left_out)
             out += f"\n\nEvents since your last call{more}:\n" + event_lines(shown)
             if failed:
                 out += "\n(Jobs queued after a failed job were cancelled. Your next job starts a new queue.)"

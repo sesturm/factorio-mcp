@@ -1285,6 +1285,47 @@ do -- (CR16) the cause cap never hides ground acid; dropped attackers are counte
   check(#t == 7 and not has(t[7], "more cause"), "cap: the count is reset after it was reported")
 end
 
+do -- (CR17) the ring: Tim's attacker flood never evicts Anna's ground event
+  reset(0.5, 0.5)
+  events.push("attacked", "Anna is taking acid damage from the ground (spitter acid): health 100/250.",
+    { companion = "Anna", ground = true })
+  local biter = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 1.5, y = 0.5 } })
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 2.5, y = 0.5 } })
+  for _ = 1, 80 do
+    game.tick = game.tick + 300
+    damage("physical", { cause = biter })
+    damage("acid", { cause = spitter })
+  end
+  local kept = false
+  for _, e in ipairs(storage.events.list) do
+    if e.kind == "attacked" and e.companion == "Anna" and e.ground then kept = true end
+  end
+  check(kept, "ring: Anna's ground event survives Tim's attacker flood")
+end
+
+do -- (CR17) the dropped-cause note counts distinct causes, not hits; ground events say so
+  reset(0.5, 0.5)
+  for i, n in ipairs({ "small-biter", "medium-biter", "small-spitter", "medium-spitter" }) do
+    local e = ent({ name = n, type = "unit", force = ef, position = { x = 2.5 + i, y = 0.5 } })
+    game.tick = game.tick + 1
+    damage("physical", { cause = e })
+  end
+  local big = ent({ name = "big-biter", type = "unit", force = ef, position = { x = 8.5, y = 0.5 } })
+  for _ = 1, 10 do
+    game.tick = game.tick + 1
+    damage("physical", { cause = big })
+  end
+  game.tick = game.tick + 300
+  local sb = ent({ name = "small-biter", type = "unit", force = ef, position = { x = 3.5, y = 0.5 } })
+  damage("physical", { cause = sb })
+  local t = event_texts("attacked")
+  check(has(t[#t], "+1 more cause not reported"), "dropped: one attacker hitting 10 times is +1 ('" .. tostring(t[#t]) .. "')")
+  local puddle = acid(0.5, 0.5)
+  damage("acid", { source = puddle })
+  local last = storage.events.list[#storage.events.list]
+  check(last.kind == "attacked" and last.ground == true, "ground: the event carries ground = true")
+end
+
 do -- (CR) retiring a companion drops its throttle table: a new body of that name is reported at once
   reset(0.5, 0.5)
   local stub = package.loaded["scripts.companion"]

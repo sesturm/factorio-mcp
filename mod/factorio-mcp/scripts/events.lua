@@ -22,6 +22,31 @@ local function buffer()
   return storage.events
 end
 
+-- Making room for an attacked event (ring full, or attacked events already
+-- half of it), by priority: job results and deaths, then ground attacks,
+-- then other events, then attacker attacks are kept longest. So the oldest
+-- attacker attack of the same companion goes first, then the oldest
+-- attacker attack of anyone, then the oldest ground attack of the same
+-- companion, and only with the ring full the oldest event. Returns the
+-- index to remove, or nil.
+local function attacked_victim(list, who)
+  local n, own_attacker, any_attacker, own_ground = 0, nil, nil, nil
+  for i, x in ipairs(list) do
+    if x.kind == "attacked" then
+      n = n + 1
+      if x.ground then
+        if x.companion == who then own_ground = own_ground or i end
+      else
+        any_attacker = any_attacker or i
+        if x.companion == who then own_attacker = own_attacker or i end
+      end
+    end
+  end
+  local full = #list >= MAX_EVENTS
+  if not (full or n >= MAX_EVENTS / 2) then return nil end
+  return own_attacker or any_attacker or own_ground or (full and 1 or nil)
+end
+
 function M.push(kind, text, extra)
   local ev = buffer()
   local e = { id = ev.next_id, tick = game.tick, kind = kind, text = text }
@@ -29,17 +54,9 @@ function M.push(kind, text, extra)
     for k, v in pairs(extra) do e[k] = v end
   end
   ev.next_id = ev.next_id + 1
-  -- attacked events never push anything else out: with the ring full, or
-  -- attacked events already half of it, the oldest attacked one goes
   if kind == "attacked" then
-    local first, n = nil, 0
-    for i, x in ipairs(ev.list) do
-      if x.kind == "attacked" then
-        n = n + 1
-        first = first or i
-      end
-    end
-    if first and (#ev.list >= MAX_EVENTS or n >= MAX_EVENTS / 2) then table.remove(ev.list, first) end
+    local victim = attacked_victim(ev.list, e.companion)
+    if victim then table.remove(ev.list, victim) end
   end
   ev.list[#ev.list + 1] = e
   if #ev.list > MAX_EVENTS then
@@ -185,12 +202,13 @@ end
 -- so a melee event never hides the acid the character stands in. A new
 -- cause gets its own event at once, read or not. Fan-out is bounded: at
 -- most MAX_ATTACK_CAUSES attacker causes per character per throttle window;
--- a further new attacker in it is dropped and counted, and the character's
--- next attacked event says "+N more causes not reported". Ground causes
+-- a further new attacker in it is dropped and remembered (distinct causes,
+-- not hits), and the character's next attacked event says "+N more causes
+-- not reported". Ground causes
 -- (acid on the ground, fire) are never capped. Felt fire hits are recorded
 -- for the step-out guard either way. The ticks live under their own key
 -- (attack_by_cause, keys "g|..." for ground, "a|..." for attackers), the
--- dropped counts under attack_dropped; 0.4.x keeps one tick per character
+-- dropped causes as a set of keys under attack_dropped; 0.4.x keeps one tick per character
 -- in last_attack_tick_by and is left alone.
 local MAX_ATTACK_CAUSES = 4
 
@@ -233,20 +251,23 @@ local function note_attack(name, cause, health, now)
     end
     if n >= MAX_ATTACK_CAUSES then
       local d = dropped_counts()
-      d[name] = (tonumber(d[name]) or 0) + 1
+      if type(d[name]) ~= "table" then d[name] = {} end
+      d[name][key] = true
       return
     end
   end
   t[key] = now
   local text = attack_text(name, cause, health)
   local d = dropped_counts()
-  local more = tonumber(d[name]) or 0
+  local more = 0
+  for _ in pairs(type(d[name]) == "table" and d[name] or {}) do more = more + 1 end
   d[name] = nil
   if more > 0 then
     text = string.format("%s (+%d more cause%s not reported)", text, more, more == 1 and "" or "s")
   end
   M.push("attacked", text, { companion = name, damage_type = cause.kind, cause = cause.from,
-    causes = { { damage_type = cause.kind, cause = cause.from } }, more_causes = more > 0 and more or nil })
+    causes = { { damage_type = cause.kind, cause = cause.from } }, more_causes = more > 0 and more or nil,
+    ground = cause.ground and true or nil })
 end
 
 function M.on_entity_damaged(event)
