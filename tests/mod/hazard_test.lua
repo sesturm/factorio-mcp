@@ -110,6 +110,10 @@ local function ent(o)
   o.force = o.force or pf
   o.type = o.type or o.name
   o.unit_number = o.unit_number or next_un
+  -- belts don't collide with a character, like in the game
+  if o.type == "transport-belt" and not o.prototype then
+    o.prototype = { collision_mask = { layers = { transport_belt = true, item = true } } }
+  end
   o.surface = surface
   world[#world + 1] = o
   return o
@@ -1376,6 +1380,44 @@ do -- (CR5) carried into the gap between two belts (real belt boxes are +-0.4): 
   check(not on_b1, "belt gap: never onto the belt of the other tile")
 end
 
+do -- (CR6) an inserter on the character's tile collides: never exempt, never crossed
+  reset(0.05, 0.05)
+  acid(0.05, 0.05)
+  local ins = ent({ name = "inserter", type = "inserter", force = pf, position = { x = 0.425, y = 0.425 }, half = 0.125,
+    solid = true, prototype = { collision_mask = { layers = { object = true } } } })
+  local o = { x = 0.05, y = 0.05 }
+  water = function(p) -- only south-east, past the inserter's corner
+    return not (math.abs((p.x - o.x) - (p.y - o.y)) < 1e-6 and p.x >= o.x - 1e-6)
+  end
+  local m0, b0 = #moves + 1, bumps
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local on = false
+  for i = m0, #moves do
+    local p = moves[i]
+    if p.x + 0.2 > 0.3 and p.x - 0.2 < 0.55 and p.y + 0.2 > 0.3 and p.y - 0.2 < 0.55 then on = true end
+  end
+  check(not on and bumps == b0, "inserter on the tile: never walked into (bumps " .. (bumps - b0) .. ")")
+  check(ins.valid, "inserter on the tile: still there")
+end
+
+do -- (CR6) a rail whose centre is on the neighbour tile is no exemption, even if its box reaches in
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 1.8, y = 0.5 },
+    bounding_box = { left_top = { x = 0.8, y = -0.5 }, right_bottom = { x = 2.8, y = 1.5 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end -- only east
+  local m0 = #moves + 1
+  local id = enqueue({ type = "insert", target = { x = 0, y = 0 }, need = 1 })
+  run_until_done(id)
+  local on = false
+  for i = m0, #moves do
+    if moves[i].x + 0.15 > 0.8 then on = true end
+  end
+  check(not on, "neighbour rail: not walked onto")
+end
+
 do -- (CR3) standing at x=1.9 on belt B, belt C at x 2..3: C is never crossed
   reset(1.9, 0.5)
   acid(1.9, 0.5)
@@ -1416,6 +1458,9 @@ do -- (CR3) a belt the character left is not walked onto again
     if p.x + 0.15 > 0 and p.x - 0.15 < 1 and p.y + 0.15 > 0 and p.y - 0.15 < 1 then back = true end
   end
   check(not back, "left belt: never walked onto it again")
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "blocked"), "left belt: off its tile it blocks like any other ("
+    .. tostring(detail) .. ")")
 end
 
 do -- (CR2) carried onto the next belt tile mid-step: it still steps out; a belt farther on still blocks

@@ -21,9 +21,9 @@
 --     character is stuck in at the start (one that collides with a
 --     character) only the room check is skipped, and only that building is
 --     no footprint (the target lies outside it, so the segment leaves it);
---     our own entities on the tile that holds the character's centre right
---     now (checked every time: the rail or belt it stands on, also in the
---     gap between two belts) are no footprint either, only those very ones;
+--     the own non-colliding entity on the character's current tile (the
+--     belt or rail it stands on, checked every time) is exempt; any other
+--     one blocks, including one on a tile it has left;
 --   * enemies (the visible ones, and enemy turrets and worms on charted
 --     ground even in fog), strictly against the step's ORIGIN (where it
 --     began; never against where the character stands now, so a zig-zag
@@ -287,24 +287,40 @@ end
 
 local FOOT_HALF = CHAR_HALF - 0.05
 
--- Our own entities on the tile that holds the character's centre right now
--- (the tile inset by TILE_INSET: a belt's box is only +-0.4, so the gap
--- between two belts still belongs to one tile, and a neighbour tile's belt
--- is never among them), plus `stuck`. Leaving them is no footprint, only
--- these very ones; an unreadable scan exempts nothing more.
+-- The own non-colliding entity on the character's current tile (the belt or
+-- rail it stands on), plus `stuck`: leaving them is no footprint, any other
+-- own entity blocks, also one on a tile it has left. "On the tile": found
+-- in the tile inset by TILE_INSET (a belt's box is only +-0.4, so the gap
+-- between two belts still belongs to one tile), not colliding with a
+-- character (an inserter or pole there is exempt only through stuck_in),
+-- and its box holding the tile's centre or its position on the tile (a rail
+-- that only reaches in from the next tile is not). An unreadable scan
+-- exempts nothing more.
 local TILE_INSET = 0.01
 local function under_centre(c, stuck)
   local out = {}
   for _, st in ipairs(stuck) do out[#out + 1] = st end
   local ok, list = pcall(function()
-    local tx, ty = math.floor(c.position.x), math.floor(c.position.y)
-    return c.surface.find_entities_filtered({ area = { { tx + TILE_INSET, ty + TILE_INSET },
-      { tx + 1 - TILE_INSET, ty + 1 - TILE_INSET } }, force = c.force })
+    local x0, y0 = math.floor(c.position.x), math.floor(c.position.y)
+    return c.surface.find_entities_filtered({ area = { { x0 + TILE_INSET, y0 + TILE_INSET },
+      { x0 + 1 - TILE_INSET, y0 + 1 - TILE_INSET } }, force = c.force })
   end)
   if not ok or type(list) ~= "table" then return out end
+  local tx, ty = math.floor(c.position.x), math.floor(c.position.y)
+  local mid = { x = tx + 0.5, y = ty + 0.5 }
+  local function on_tile(e)
+    local okb, b = pcall(function() return e.bounding_box end)
+    if okb and type(b) == "table" and b.left_top and b.right_bottom
+      and mid.x >= b.left_top.x and mid.x <= b.right_bottom.x
+      and mid.y >= b.left_top.y and mid.y <= b.right_bottom.y then return true end
+    local okp, p = pcall(function() return e.position end)
+    return okp and type(p) == "table" and math.floor(p.x) == tx and math.floor(p.y) == ty
+  end
   for _, e in ipairs(list) do
     local okt, t = pcall(function() return e.type end)
-    if okt and e ~= c and not NOT_FOOTPRINT[t] then out[#out + 1] = { entity = e } end
+    if okt and e ~= c and not NOT_FOOTPRINT[t] and not collides(e) and on_tile(e) then
+      out[#out + 1] = { entity = e }
+    end
   end
   return out
 end
