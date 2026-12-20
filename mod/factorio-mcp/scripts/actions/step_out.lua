@@ -566,36 +566,48 @@ end
 --   {outcome = "out", label, x, y, ticks, cap}: out of the fire, standing at
 --     (x, y); cap = {count, seconds} when this step-out was one more than
 --     MAX_STEPS within the window (it still happened);
---   {outcome = "failed", cause, detail}: cause "unread" (something couldn't be
---     read for MAX_UNREAD_TICKS) or "step" (no way, too many picks, out of
---     time, stopped on a rail); the character stands.
+--   {outcome = "failed", cause, kind, detail, why}: the character stands;
+--     cause "unread": something couldn't be read for MAX_UNREAD_TICKS, kind
+--       "body" (the character), "vehicle" (whether it drives), "scan" (the
+--       ground under it), "route" (fire and enemies around) or "rail" (the
+--       rails under it);
+--     cause "step": the step ended without getting out, kind "no_way" (no
+--       direction passes; why = {fire, enemy, blocked, unknown}, the
+--       directions refused per kind), "picks" (the way kept closing,
+--       MAX_REPICKS), "timeout" (not out within STEP_TICKS) or "on_rail"
+--       (out of the fire but stopped on a rail).
+--     Every kind is one of a kind; cause groups them (read or step).
 -- The engine pushes no event and fails nothing: what an outcome means, and
 -- how it is worded, is the owner's.
 
 function M.new_state() return { steps = {}, unread = {} } end
 
-local function failure(cause, detail) return { outcome = "failed", cause = cause, detail = detail } end
+local function failure(cause, kind, detail, why)
+  return { outcome = "failed", cause = cause, kind = kind, detail = detail, why = why }
+end
 
 -- Read failures hold the step (the character stands), then fail it with the
 -- reason (A.2, A.3). Separate counters: the body and the ground under it
 -- (scan), the way out (route: fire and enemies around), the rails (rail).
-local function hold_unread(st, c, kind, text)
+-- `kind` names what couldn't be read for the outcome (body and vehicle share
+-- the scan counter).
+local function hold_unread(st, c, counter, kind, text)
   if c then stand(c) end
-  st.unread[kind] = (st.unread[kind] or 0) + 1
-  if st.unread[kind] >= MAX_UNREAD_TICKS then
-    st.unread[kind] = nil
+  st.unread[counter] = (st.unread[counter] or 0) + 1
+  if st.unread[counter] >= MAX_UNREAD_TICKS then
+    st.unread[counter] = nil
     st.step = nil
-    return failure("unread", text)
+    return failure("unread", kind, text)
   end
   return "hold"
 end
 
 local function unread_route(st, c, why)
-  return hold_unread(st, c, "route", "couldn't check the way out of the fire: " .. why)
+  return hold_unread(st, c, "route", "route", "couldn't check the way out of the fire: " .. why)
 end
 
-local function unread_scan(st, c, text)
-  return hold_unread(st, c, "scan", text)
+local function unread_scan(st, c, kind, text)
+  return hold_unread(st, c, "scan", kind, text)
 end
 
 local function done(st, c, s)
@@ -615,7 +627,7 @@ end
 -- The rails under the character couldn't be read: it stands, then the step
 -- fails with that (no rail contact is claimed).
 local function unread_rail(st, c)
-  return hold_unread(st, c, "rail", string.format(
+  return hold_unread(st, c, "rail", "rail", string.format(
     "couldn't check the rails under me at (%.1f, %.1f)", c.position.x, c.position.y))
 end
 
@@ -628,15 +640,16 @@ local function finish_out(st, c, s)
   if not rail then return done(st, c, s) end
   st.step = nil
   stand(c)
-  return failure("step", string.format("out of %s, but stopped on a rail at (%.1f, %.1f): no safe straight way off it",
-    s.label, c.position.x, c.position.y))
+  return failure("step", "on_rail", string.format(
+    "out of %s, but stopped on a rail at (%.1f, %.1f): no safe straight way off it", s.label, c.position.x,
+    c.position.y))
 end
 
-local function fail_step(st, c, s, text)
+local function fail_step(st, c, s, kind, text, why)
   st.step = nil
   stand(c)
-  return failure("step", string.format("standing in %s at (%.1f, %.1f); %s", s.label, c.position.x, c.position.y,
-    text))
+  return failure("step", kind, string.format("standing in %s at (%.1f, %.1f); %s", s.label, c.position.x,
+    c.position.y, text), why)
 end
 
 -- Choose a direction from where the character stands (the first time, or
@@ -646,15 +659,15 @@ local function repick(st, c, s, v, fire)
   stand(c)
   if s.picks > M.MAX_REPICKS then
     if not fire then return true, finish_out(st, c, s) end
-    return true, fail_step(st, c, s, string.format("couldn't walk out: the way kept closing (%d new picks)",
+    return true, fail_step(st, c, s, "picks", string.format("couldn't walk out: the way kept closing (%d new picks)",
       M.MAX_REPICKS))
   end
   s.picks = s.picks + 1
   local p, why = pick(c, s, v)
   if not p then
     if not fire then return true, finish_out(st, c, s) end -- already out: the step ends where it stands
-    return true, fail_step(st, c, s, string.format("no safe straight way out within %s tiles (fire %d, enemy %d, "
-      .. "blocked %d, unknown %d)", tostring(M.RAY_MAX), why.fire, why.enemy, why.blocked, why.unknown))
+    return true, fail_step(st, c, s, "no_way", string.format("no safe straight way out within %s tiles (fire %d, "
+      .. "enemy %d, blocked %d, unknown %d)", tostring(M.RAY_MAX), why.fire, why.enemy, why.blocked, why.unknown), why)
   end
   s.dir, s.dx, s.dy, s.target = p.dir, p.dx, p.dy, p.target
   s.last, s.still = { x = c.position.x, y = c.position.y }, 0
@@ -671,7 +684,7 @@ end
 local function step(st, c, s, fire)
   if game.tick > s.deadline then
     if not fire then return finish_out(st, c, s) end
-    return fail_step(st, c, s, string.format("couldn't walk out within %d s", M.STEP_TICKS / 60))
+    return fail_step(st, c, s, "timeout", string.format("couldn't walk out within %d s", M.STEP_TICKS / 60))
   end
   local v, vwhy = look(c, s)
   if not v then return unread_route(st, c, vwhy) end
@@ -742,10 +755,10 @@ function M.tick(st, c, stand_back)
   -- a body that can't be read: don't act blind (A.2)
   local okv, valid = pcall(function() return c.valid end)
   if not (okv and valid) then
-    return unread_scan(st, nil, "couldn't read my character (it is invalid)")
+    return unread_scan(st, nil, "body", "couldn't read my character (it is invalid)")
   end
   local okd, driving = pcall(function() return c.vehicle ~= nil end)
-  if not okd then return unread_scan(st, c, "couldn't read whether I'm in a vehicle") end
+  if not okd then return unread_scan(st, c, "vehicle", "couldn't read whether I'm in a vehicle") end
   if driving or (stand_back and stand_back(c)) then
     -- a driver doesn't take ground acid the same way
     M.release(st, c)
@@ -755,7 +768,7 @@ function M.tick(st, c, stand_back)
   -- a new body (death and respawn) starts over
   if s and s.body ~= body_id(c) then s = nil end
   local fire, why = hazards.standing_in(c)
-  if why then return unread_scan(st, c, "couldn't check the ground under me for acid or fire: " .. why) end
+  if why then return unread_scan(st, c, "scan", "couldn't check the ground under me for acid or fire: " .. why) end
   st.unread.scan = nil
 
   if not s then
