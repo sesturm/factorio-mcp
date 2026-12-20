@@ -40,9 +40,16 @@ package.loaded["scripts.actions.step_out"] = {
 -- (the job is stopped from outside), unless the task asks it to:
 --   raise_at = n  -> the tick raises once n units are done
 --   fail_at = n   -> the runner ends the job itself with its own result
+--   start_raises  -> start begins some work (queues something), then raises
 local function make_runner(extra)
   local r = {
-    start = function(t) t.work = 0 end,
+    start = function(t)
+      t.work = 0
+      if t.start_raises then
+        t.work = 1
+        error("bad input", 0)
+      end
+    end,
     tick = function(t)
       if t.raise_at and t.work >= t.raise_at then error("tick broke", 0) end
       if t.fail_at and t.work >= t.fail_at then
@@ -239,6 +246,17 @@ do
 end
 
 -- -------------------------------------------------- framework-made failures
+do -- start raises: the job counts as not started; its stop undoes what start
+   -- began in the same tick, and the detail is the bare error
+  local task = { type = "distribute", start_raises = true }
+  local id = tasks.enqueue({ task = task }).task_id
+  tick(1)
+  local st, d = detail_of(id)
+  check(st == "failed" and d == "bad input", "start raised: the bare error, no partial-result wording ("
+    .. tostring(d) .. ")")
+  check(task.work == 999, "start raised: the runner's stop ran in the same tick")
+end
+
 do -- a tick that raises after two units of work
   local id = running({ type = "distribute", raise_at = 2 }, 3)
   local st, d = detail_of(id)

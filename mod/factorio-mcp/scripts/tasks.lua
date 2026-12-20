@@ -73,12 +73,15 @@ end
 -- framework's detail. Read before the runner's stop (cleanup must not change
 -- it). progress(task) is read-only and returns a non-empty string, totals
 -- first; nil or an error inside it means unknown, and unknown is said.
+-- A job whose start raises counts as not started and gets the bare error
+-- (mostly input validation): what start began (queued crafts of craft or
+-- build_plan) is undone by the runner's stop in the same tick.
 local function with_partial(task, detail)
   if CHANGES_NOTHING[task.type] then return detail end
   local r = runners[task.type]
   if r and r.progress then
-    local ok, done = pcall(r.progress, task)
-    if ok and type(done) == "string" and done ~= "" then return detail .. "; before that: " .. done end
+    local ok, report = pcall(r.progress, task)
+    if ok and type(report) == "string" and report ~= "" then return detail .. "; before that: " .. report end
   end
   return detail .. "; what it already did is not reported for " .. tostring(task.type) .. " — check the game"
 end
@@ -120,10 +123,10 @@ local function record(task, status, detail)
   }
 end
 
--- `framework`: the detail is the framework's, not the runner's own result;
+-- `add_partial`: the detail is the framework's, not the runner's own result;
 -- a job that doesn't end done then gets its partial result (with_partial).
-local function finish(task, status, detail, framework)
-  if framework and status ~= "done" then detail = with_partial(task, detail or "") end
+local function finish(task, status, detail, add_partial)
+  if add_partial and status ~= "done" then detail = with_partial(task, detail or "") end
   if task._pick_note then detail = (detail or "") .. " — NOTE: " .. task._pick_note end
   -- a job that ends early undoes its engine-side work (e.g. queued crafts)
   if status ~= "done" then
