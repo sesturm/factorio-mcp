@@ -885,5 +885,51 @@ do
     "fill_to report: every target visited, no estimate named (" .. tostring(r and r.detail) .. ")")
 end
 
+-- (#69) a distribute job stopped from outside after one deposit names that
+-- deposit in its stored result, totals first: the real runner inside the
+-- task framework (other runners, the guard and events stubbed)
+do
+  local stub = { start = function() end, tick = function() return nil end }
+  for _, m in ipairs({ "follow", "mine", "craft", "refuel", "drive", "build_plan", "deconstruct", "fight",
+    "defend", "build_blueprint", "wait_until", "say", "pickup", "repair", "vehicle_service" }) do
+    package.loaded["scripts.actions." .. m] = stub
+  end
+  package.loaded["scripts.actions.build"] = { place = stub, rotate = stub, set_recipe = stub, set_splitter = stub }
+  package.loaded["scripts.actions.transfer"] = { insert = stub, extract = stub }
+  package.loaded["scripts.actions.configure"] = { set_chest_limit = stub, set_logistic_request = stub,
+    set_inserter_filter = stub, set_train_stop = stub }
+  package.loaded["scripts.belts"] = { measure = stub }
+  package.loaded["scripts.events"] = { push = function() end }
+  package.loaded["scripts.actions.step_out"] = { guard = function() return nil end, stop = function() end }
+  local comp = package.loaded["scripts.companion"]
+  comp.DEFAULT, comp.set_context = "Tester", function() end
+  _G.defines.shooting = { not_shooting = 0 }
+  local tasks = require("scripts.tasks")
+
+  for _, how in ipairs({ "id", "all", "replace" }) do
+    local a, b = boiler(20, 0, 0), boiler(40, 0, 0)
+    reset({ a, b }, { coal = 100 })
+    storage.tasks.next_id = storage.tasks.next_id or 1
+    storage.tasks.records = storage.tasks.records or {}
+    local id = tasks.enqueue({ task = { type = "distribute", item = "coal", entity_name = "boiler", area = area(70),
+      count = 10 } }).task_id
+    -- tick until the first boiler got its share, then stop before the second
+    for _ = 1, 200 do
+      game.tick = game.tick + 1
+      tasks.on_tick()
+      if holds(a, "coal") > 0 then break end
+    end
+    if how == "id" then tasks.cancel({ task_id = id })
+    elseif how == "all" then tasks.cancel({ all = true })
+    else tasks.enqueue({ task = { type = "say" }, replace = true }) tasks.cancel({ all = true }) end
+    local rec = storage.tasks.records[id] or {}
+    local d = rec.detail
+    check(rec.status == "cancelled" and holds(b, "coal") == 0, "cancel " .. how .. ": cancelled after one deposit")
+    check(type(d) == "string" and d:find("^cancelled while running; before that: PARTIAL: inserted 5 of 10 coal") ~= nil
+      and has(d, "boiler (20.0, 0.0) 5"), "cancel " .. how .. ": the stored result names that deposit, totals "
+      .. "first (" .. tostring(d) .. ")")
+  end
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)
