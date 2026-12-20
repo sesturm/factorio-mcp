@@ -427,10 +427,26 @@ function M.on_tick()
   if game.tick % PRUNE_INTERVAL_TICKS == 0 then
     prune_records()
   end
+  -- A companion with a job to run (active, or queued) is stepped by its lane;
+  -- its guard steps it out of fire. Decided before any lane steps, so a
+  -- job that ends in this tick leaves the idle check to the next one.
+  local busy = {}
   for name, l in pairs(storage.tasks.by_companion) do
     if l.active or #l.queue > 0 then
+      busy[name] = true
       companion.set_context(name)
+      -- interim until #107 hands it over: a job drops an idle step-out under
+      -- way, and its own guard starts fresh
+      pcall(step_out.idle_drop, name, companion.get(name))
       step_lane(name, l)
+    end
+  end
+  -- Every other live companion is idle (also one without a lane): it steps
+  -- out of fire on its own, as no job (#106, ADR 0004).
+  for _, name in ipairs(companion.names()) do
+    if not busy[name] then
+      companion.set_context(name)
+      pcall(step_out.idle, name, companion.get(name))
     end
   end
   companion.set_context(nil)

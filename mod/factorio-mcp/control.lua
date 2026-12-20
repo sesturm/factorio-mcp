@@ -35,6 +35,7 @@ local rail_trace = require("scripts.rail_trace")
 local rail_signal = require("scripts.rail_signal")
 local distribute = require("scripts.actions.distribute")
 local pending = require("scripts.pending")
+local step_out = require("scripts.actions.step_out")
 
 local PROTOCOL_VERSION = 6
 
@@ -59,6 +60,7 @@ rpc.register("retire", function()
   tasks.cancel({ all = true })
   storage.tasks.by_companion[companion.context()] = nil
   storage.pending.by_companion[companion.context()] = nil
+  step_out.forget(companion.context()) -- its idle step-out state (#106)
   return companion.retire()
 end)
 

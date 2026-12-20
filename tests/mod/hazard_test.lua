@@ -144,6 +144,9 @@ local function acid(x, y, o)
 end
 
 local c
+-- every reset is a new character body (its own unit number), like a fresh
+-- companion: nothing a body did in an earlier case carries over
+local next_body = 10000
 local function reset(x, y)
   world = {}
   fogged = function() return false end
@@ -159,7 +162,8 @@ local function reset(x, y)
   storage.hazard_hits = nil
   c = { valid = true, name = "character", type = "character", force = pf, surface = surface,
     position = { x = x or 0.5, y = y or 0.5 }, reach_distance = 10, health = 200, max_health = 250,
-    unit_number = 1, char_name = "Tim", character_running_speed = 0.15 }
+    unit_number = next_body, char_name = "Tim", character_running_speed = 0.15 }
+  next_body = next_body + 1
   world[#world + 1] = c
   return c
 end
@@ -170,6 +174,7 @@ package.loaded["scripts.companion"] = {
   DEFAULT = "Tim",
   set_context = function() end,
   context = function() return "Tim" end,
+  names = function() return { "Tim" } end,
   -- like the real lookup: an invalid body is no body
   get = function() if body_gone or not c.valid then return nil end return c end,
   require_companion = function()
@@ -2013,6 +2018,326 @@ do -- the step count in the window lives in the state: the 41st step-out reports
   end
   check(type(last) == "table" and last.outcome == "out" and type(last.cap) == "table"
     and last.cap.count == step_out.MAX_STEPS, "engine: the 41st step-out still happens and reports the cap")
+end
+
+-- ================================================================ 5. idle companions (#106)
+-- A companion with no active job and an empty queue (or no lane at all) is
+-- checked every tick of the task loop too, and steps out under the same rules.
+-- Seen from outside only: where the body goes, the events, the job results.
+local function idle_lane() storage.tasks.by_companion.Tim = { queue = {}, active = nil } end
+local function no_lane() storage.tasks.by_companion.Tim = nil end
+local function events_of(kind)
+  local out = {}
+  for _, e in ipairs(events.all()) do if e.kind == kind then out[#out + 1] = e end end
+  return out
+end
+local function nothing_in_job_status()
+  local l = tasks.list({})
+  return l.active == nil and #l.queued == 0
+end
+local function moved_since(m0) return #moves >= m0 end
+local function path_from(m0)
+  local p = {}
+  for i = m0, #moves do p[#p + 1] = moves[i] end
+  return p
+end
+
+do -- (1) an idle companion with an empty lane steps out
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local spitter = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 12.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 13 } } })
+  idle_lane()
+  local m0 = #moves + 1
+  local in_status = true
+  for _ = 1, 60 do
+    run(1)
+    if not nothing_in_job_status() then in_status = false end
+  end
+  check(out_of_acid(c.position) and moved_since(m0), "idle: an idle companion with an empty lane steps out")
+  check(on_8_rays({ x = 0.5, y = 0.5 }, path_from(m0)), "idle: one straight line, as in a job")
+  check(closest_to(spitter.position, m0) >= 12 - 0.25, "idle: never closer to the visible enemy")
+  local ev = events_of("stepped_out")
+  check(#ev == 1 and has(ev[1].text, "Tim moved out of spitter acid to (") and has(ev[1].text, "while idle")
+    and not has(ev[1].text, "job #") and ev[1].job_id == nil and ev[1].companion == "Tim",
+    "idle: stepped_out without a job id says 'while idle' (" .. tostring(ev[1] and ev[1].text) .. ")")
+  check(ev[1] and has(ev[1].text, string.format("(%.1f, %.1f)", c.position.x, c.position.y)),
+    "idle: the event gives the new position")
+  check(in_status, "idle: the step-out never shows in job_status")
+end
+
+do -- (2) an idle companion with no lane entry at all steps out
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  no_lane()
+  local m0 = #moves + 1
+  run(60)
+  check(out_of_acid(c.position) and moved_since(m0), "idle: a companion with no lane entry steps out")
+  check(#events_of("stepped_out") == 1, "idle (no lane): one stepped_out event")
+end
+
+do -- (3) after its last job finished, the companion steps out of acid that lands then
+  reset(0.5, 0.5)
+  idle_lane()
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 3 })
+  run_until_done(id)
+  check(status_of(id) == "done", "after the last job: the job finished")
+  acid(0.5, 0.5)
+  local m0 = #moves + 1
+  run(60)
+  check(out_of_acid(c.position) and moved_since(m0), "after the last job: it steps out of fresh acid")
+  local ev = events_of("stepped_out")
+  check(#ev == 1 and has(ev[1].text, "while idle"), "after the last job: the event says 'while idle'")
+end
+
+-- no way out: water everywhere but the spot it stands on
+local function boxed_in()
+  reset(0.5, 0.5)
+  local puddle = acid(0.5, 0.5)
+  local open = false
+  water = function(p) return not open and dist(p, { x = 0.5, y = 0.5 }) > 0.3 end
+  idle_lane()
+  return puddle, function() open = true end
+end
+local function first_refusal(max)
+  for _ = 1, max or 10 do
+    run(1)
+    if #events_of("step_out_refused") > 0 then return events_of("step_out_refused")[1] end
+  end
+end
+
+do -- (4) no way out: step_out_refused with a reason; the next try no sooner than 60 ticks later
+  boxed_in()
+  local r = first_refusal()
+  check(r ~= nil and r.companion == "Tim" and r.reason == "no_way" and has(r.text, "Tim")
+    and has(r.text, "while idle") and has(r.text, "no safe straight way out"),
+    "refused: the event names the companion and the reason (" .. tostring(r and r.text) .. ")")
+  check(r and type(r.refusals) == "table" and r.refusals.blocked == 8, "refused: the refusals per kind come along")
+  local t1 = r and r.tick or game.tick
+  while game.tick < t1 + 59 do run(1) end
+  check(#events_of("step_out_refused") == 1, "refused: no new try within 60 ticks")
+  run(1)
+  local all = events_of("step_out_refused")
+  check(#all == 2 and all[2].tick == t1 + 60, "refused: the next try comes 60 ticks later ("
+    .. tostring(all[2] and all[2].tick - t1) .. ")")
+end
+
+do -- (4) a way that opens is taken at the next try, not before (the fire stayed the same)
+  local _, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  local p0, m0 = { x = c.position.x, y = c.position.y }, #moves + 1
+  while game.tick < t1 + 59 do
+    -- the puddle keeps burning it right where it stands: no new spot, no change
+    damage("acid", { source = nil })
+    hazards.record_hit(c, "acid-splash-fire-spitter-small")
+    run(1)
+  end
+  check(dist(c.position, p0) < 1e-9 and not moved_since(m0), "refused: hits on the same spot don't count as a change")
+  run(30)
+  check(out_of_acid(c.position) and #events_of("stepped_out") == 1, "refused: the try after 60 ticks steps out")
+end
+
+do -- (4) a different set of fires: tried again at once
+  local _, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  acid(0.8, 0.5) -- a new puddle reaching where it stands
+  local m0 = #moves + 1
+  run(2)
+  check(moved_since(m0) and game.tick < t1 + 60, "refused: a new puddle under it is a change, it tries at once")
+  run(40)
+  check(out_of_acid(c.position), "refused: then it steps out")
+end
+
+do -- (4) a fire hit at a new spot: tried again at once
+  local puddle, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  c.position = { x = 0.5, y = 2.0 } -- carried 1.5 tiles off
+  damage("acid", { source = puddle }) -- and hit there
+  local m0 = #moves + 1
+  run(2)
+  check(moved_since(m0) and game.tick < t1 + 60, "refused: a hit at a new spot is a change, it tries at once")
+end
+
+do -- (4) the fire around can't be read during the wait: no change, the wait runs out
+  local _, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  acid(0.8, 0.5) -- would be a change, but the scan can't see it
+  perceive_breaks = true
+  local m0 = #moves + 1
+  while game.tick < t1 + 59 do run(1) end
+  perceive_breaks = false
+  check(not moved_since(m0) and #events_of("step_out_refused") == 1,
+    "refused: an unreadable situation is no change (no early try)")
+end
+
+do -- (5) a companion in a vehicle does not step out while idle
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  c.vehicle = { name = "car" }
+  idle_lane()
+  local m0 = #moves + 1
+  run(60)
+  c.vehicle = nil
+  check(not moved_since(m0) and #events_of("stepped_out") == 0 and #events_of("step_out_refused") == 0,
+    "vehicle: an idle driver doesn't step out, no event")
+end
+
+do -- (5) whether it drives can't be read: it gives up quietly, no event
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  idle_lane()
+  setmetatable(c, { __index = function(_, k) if k == "vehicle" then error("vehicle unreadable") end end })
+  local m0 = #moves + 1
+  run(20)
+  setmetatable(c, nil)
+  check(not moved_since(m0) and #events_of("step_out_refused") == 0 and #events_of("stepped_out") == 0,
+    "vehicle unreadable: no move, no event")
+end
+
+do -- (6) the rate cap while idle: one summary event, and it keeps stepping out
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  idle_lane()
+  local done_steps, prev = 0, { x = c.position.x, y = c.position.y }
+  for _ = 1, 3000 do
+    run(1)
+    local still = dist(prev, c.position) < 1e-9
+    prev = { x = c.position.x, y = c.position.y }
+    if still and out_of_acid(c.position) then
+      done_steps = done_steps + 1
+      if done_steps >= 46 then break end
+      c.position = { x = 0.5, y = 0.5 } -- back into the same puddle
+      prev = { x = 0.5, y = 0.5 }
+    end
+  end
+  local single, summary = 0, {}
+  for _, e in ipairs(events_of("stepped_out")) do
+    if e.capped then summary[#summary + 1] = e else single = single + 1 end
+  end
+  check(done_steps == 46, "cap: it keeps stepping out past 40 (" .. done_steps .. ")")
+  check(single == 40 and #summary == 1, "cap: 40 single events and one summary (" .. single .. ", " .. #summary .. ")")
+  check(summary[1] and has(summary[1].text, "while idle") and has(summary[1].text, "41 times")
+    and has(summary[1].text, "keeps stepping out"), "cap: the summary says so (" .. tostring(summary[1]
+    and summary[1].text) .. ")")
+  check(#events_of("step_out_refused") == 0, "cap: no refusal")
+end
+
+do -- (7) respawn mid step-out: the new body starts fresh
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  idle_lane()
+  run(3)
+  c.unit_number = c.unit_number + 5000 -- a new body, mid-step
+  c.position = { x = 0.5, y = 0.5 }
+  run(60)
+  check(out_of_acid(c.position) and #events_of("stepped_out") == 1, "respawn: the new body steps out")
+  -- a refusal of the old body doesn't hold the new one back
+  local _, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  c.unit_number = c.unit_number + 5000
+  local m0 = #moves + 1
+  run(2)
+  check(moved_since(m0) and game.tick < t1 + 60, "respawn: the old body's refusal doesn't hold the new one")
+end
+
+do -- (8) never toward an enemy whose range covers it: refused, not closer
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local worm = ent({ name = "medium-worm-turret", type = "turret", force = ef, position = { x = 20.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 25 } } })
+  water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end -- only toward the worm
+  idle_lane()
+  local m0 = #moves + 1
+  run(30)
+  local r = events_of("step_out_refused")[1]
+  check(closest_to(worm.position, m0) >= 20 - 0.25 - 1e-6, "idle enemy: never toward the worm")
+  check(r and has(r.text, "enemy ") and not has(r.text, "enemy 0"), "idle enemy: refused with the enemy count (" .. tostring(r and r.text) .. ")")
+end
+
+do -- (8) never onto unknown ground, water or our own chest and belt
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  unknown = function(p) return p.x < 0 end
+  water = function(p) return p.y < 0 end
+  local chest = ent({ name = "steel-chest", type = "container", force = pf, position = { x = 2.5, y = 2.5 }, half = 0.5,
+    solid = true })
+  local belt = ent({ name = "transport-belt", type = "transport-belt", force = pf, position = { x = 0.5, y = 3 },
+    half = 0.4 })
+  idle_lane()
+  local m0 = #moves + 1
+  run(60)
+  local bad = false
+  for i = m0, #moves do
+    local p = moves[i]
+    if p.x < -0.2 or p.y < -0.2 then bad = true end
+    for _, e in ipairs({ chest, belt }) do
+      if math.abs(p.x - e.position.x) < 0.7 and math.abs(p.y - e.position.y) < 0.7 then bad = true end
+    end
+  end
+  check(out_of_acid(c.position) and not bad, "idle own entities: out, never onto unknown, water, chest or belt")
+end
+
+do -- (8) a rail on the only free line: never crossed, refused
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 2.5, y = 1.0 },
+    bounding_box = { left_top = { x = 1.5, y = 0.0 }, right_bottom = { x = 3.5, y = 2.0 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  water = function(p) return math.abs(p.y - 0.5) > 1e-6 or p.x < 0.5 - 1e-6 end
+  idle_lane()
+  local m0 = #moves + 1
+  run(30)
+  local on = false
+  for k = m0, #moves do if moves[k].x + 0.15 > 1.5 then on = true end end
+  local r = events_of("step_out_refused")[1]
+  check(not on and r and has(r.text, "no safe straight way out"), "idle rail: never onto it, refused ("
+    .. tostring(r and r.text) .. ")")
+end
+
+do -- (9) no walk back after the acid is gone
+  reset(0.5, 0.5)
+  local puddle = acid(0.5, 0.5)
+  idle_lane()
+  run(60)
+  local p1 = { x = c.position.x, y = c.position.y }
+  check(out_of_acid(p1), "no return: it stepped out")
+  puddle.valid = false
+  local m0 = #moves + 1
+  run(300)
+  check(not moved_since(m0) and dist(c.position, p1) < 1e-9, "no return: it stays where it stepped to")
+end
+
+do -- (10) a job queued mid step-out runs; its guard starts from scratch (interim rule until #107)
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  idle_lane()
+  run(4)
+  check(dist(c.position, { x = 0.5, y = 0.5 }) > 0.1, "takeover: an idle step-out is under way")
+  local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
+  local t_q = game.tick
+  check(run_until_done(id, 120) == "done", "takeover: the queued job runs and finishes ("
+    .. tostring(select(2, status_of(id))) .. ")")
+  check(out_of_acid(c.position), "takeover: it stands out of the acid")
+  local ev = events_of("stepped_out")
+  check(#ev == 1 and has(ev[1].text, "job #" .. id .. " (insert) goes on") and not has(ev[1].text, "while idle"),
+    "takeover: the job's guard reports the step, no idle event (" .. tostring(ev[1] and ev[1].text) .. ")")
+  check(ev[1] and ev[1].ticks <= ev[1].tick - t_q, "takeover: the guard counted from its own start ("
+    .. tostring(ev[1] and ev[1].ticks) .. ")")
+  -- the dropped idle step-out doesn't come back once the job is done
+  local m0 = #moves + 1
+  run(120)
+  check(not moved_since(m0) and #events_of("stepped_out") == 1,
+    "takeover: after the job, the old idle step-out doesn't resume")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))

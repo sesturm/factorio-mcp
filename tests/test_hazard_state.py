@@ -73,6 +73,14 @@ def test_instructions_say_drivers_dont_step_out():
     assert "A character in a vehicle doesn't step out" in flat
 
 
+def test_instructions_say_idle_characters_step_out_too():
+    from factorio_mcp.server import INSTRUCTIONS
+    flat = " ".join(INSTRUCTIONS.split())
+    assert "A character without a job steps out the same way" in flat
+    assert '"while idle"' in flat and "step_out_refused" in flat
+    assert "never walks back by itself" in flat
+
+
 def test_standing_in_a_fire_whose_position_is_unknown():
     text = state(base(hazards={
         "radius": 8, "count": 1, "position_unknown": 1,

@@ -68,7 +68,10 @@ Model of the world:
   never into the range of another (enemies within about 68 tiles, ranges capped at 60), then goes on; it fails
   with the reason when there is none or it is still in fire after 5 s (already out by then, it just stops there). A job steps out at most 40 times within 60 s, whatever put it in fire (one spitter on a waiting
   character makes about 20); the 41st step-out still happens, then the job fails and you decide. A character in a
-  vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+).
+  vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+). A character without a job
+  steps out the same way, as no job (nothing in job_status): the event says "while idle"; with no allowed way it
+  stays and reports step_out_refused with the reason, tries again after 1 s or at once when the fire under it
+  changes, and it never walks back by itself.
 """
 
 # FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a

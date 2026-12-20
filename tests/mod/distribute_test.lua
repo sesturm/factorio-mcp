@@ -173,6 +173,7 @@ package.loaded["scripts.companion"] = {
   require_companion = function() return character end,
   get = function() if char_gone then return nil end return character end,
   context = function() return "Tester" end,
+  names = function() return { "Tester" } end,
 }
 _G.storage = { tasks = { by_companion = {} } }
 package.loaded["scripts.placement"] = {}
@@ -900,7 +901,8 @@ do
     set_inserter_filter = stub, set_train_stop = stub }
   package.loaded["scripts.belts"] = { measure = stub }
   package.loaded["scripts.events"] = { push = function() end }
-  package.loaded["scripts.actions.step_out"] = { guard = function() return nil end, stop = function() end }
+  package.loaded["scripts.actions.step_out"] = { guard = function() return nil end, stop = function() end,
+    idle = function() end, idle_drop = function() end }
   local comp = package.loaded["scripts.companion"]
   comp.DEFAULT, comp.set_context = "Tester", function() end
   _G.defines.shooting = { not_shooting = 0 }

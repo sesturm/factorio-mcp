@@ -1350,7 +1350,8 @@ def register(app: MCPServer, game: Game) -> None:
           "most one event per cause (damage type and cause) per 5 s; a new cause gets its own event at once, read "
           "or not; at most 4 attacker causes per 5 s, a further new attacker is dropped and counted as \"+N more causes not "
           "reported\" on your next attack event (ground acid and fire are exempt from that cap); a job that stepped out of ground fire "
-          "reports \"moved out of ...\".")
+          "reports \"moved out of ...\"; a character without a job reports \"moved out of ... while idle\", or "
+          "step_out_refused with the reason when no allowed way out exists.")
     async def get_events(since_id: Annotated[int | None, Field(ge=0)] = None) -> str:
         b = await game.bridge()
         r = await b.read_events(since_id)

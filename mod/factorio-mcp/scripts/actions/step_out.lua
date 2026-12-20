@@ -83,6 +83,7 @@
 -- The step-out itself (M.tick) runs on a state its owner hands in and
 -- reports what happened; M.guard is the job as that owner: it decides which
 -- jobs are left alone, fails the job and words the event (see "the engine").
+-- M.idle is the other owner, a companion without a job (see "idle", #106).
 local hazards = require("scripts.hazards")
 local vision = require("scripts.vision")
 local events = require("scripts.events")
@@ -826,6 +827,149 @@ function M.guard(task, c)
     { companion = companion.context(), job_id = task.id, ticks = r.ticks })
   if stop then return failed(stop) end
   return nil
+end
+
+-- ---------------------------------------------------------------- idle
+-- A companion with no active job and an empty queue (or no lane at all) is
+-- the owner itself (#106, ADR 0004): tasks.on_tick calls M.idle every tick
+-- for every live companion that has no job to run. Same engine, same rules;
+-- the state is the companion's, in storage.step_out_idle[name], never a job:
+-- nothing shows in job_status, no queue is blocked or cancelled.
+--   * out: stepped_out "<name> moved out of <fire> to (x, y) while idle"
+--     (no job id); at the MAX_STEPS mark one summary event (capped = {count,
+--     seconds}), then no single events until a step-out comes without the
+--     cap; it keeps stepping out either way (no job to end, A.3 holds per
+--     step: STEP_TICKS, MAX_REPICKS);
+--   * a failed step, or ground, route or rails unreadable: step_out_refused
+--     with the reason; the next try comes RETRY_TICKS later at the earliest,
+--     at once when the situation changes (see situation());
+--   * a body or vehicle that can't be read: given up quietly (the engine held
+--     MAX_UNREAD_TICKS), the same wait before the next try;
+--   * a driver: the engine stands back; no body (dead): the state is dropped,
+--     and a new body starts fresh.
+-- No return: once out the companion stays where it stepped to.
+M.RETRY_TICKS = 60
+
+local function idle_root()
+  storage.step_out_idle = storage.step_out_idle or {}
+  return storage.step_out_idle
+end
+
+-- The situation a refusal was made in: the fires reaching the character
+-- (their positions, sorted; standing_in's own scan, so the wait costs no more
+-- than the check) and the spots fire hit: where this body was hit lately, and
+-- where it stands (a hit there is the fire it already stood in). nil:
+-- unreadable.
+local function situation(c)
+  local pos = c.position
+  local fires = hazards.fires(c, pos, hazards.IN_RADIUS + 1)
+  if not fires then return nil end
+  local keys = {}
+  for _, f in ipairs(fires) do
+    if hazards.covers(f, pos) then
+      local p = fire_pos(f)
+      keys[#keys + 1] = p and string.format("%.2f,%.2f", p.x, p.y) or "?"
+    end
+  end
+  table.sort(keys)
+  local spots = { { x = pos.x, y = pos.y } }
+  for _, h in ipairs(hazards.recent_hits(c)) do spots[#spots + 1] = { x = h.x, y = h.y } end
+  return { fires = table.concat(keys, ";"), hits = spots }
+end
+
+-- Has the situation changed since the refusal: a different set of fires
+-- reaching it, or a fire hit at a new spot (farther than hazards.HIT_NEAR
+-- from every spot hit before). Hits on the same spot (a puddle burning it
+-- every tick) are no change; unreadable is no change (the wait runs out).
+local function changed(seen, c)
+  if not seen then return false end
+  local now = situation(c)
+  if not now then return false end
+  if now.fires ~= seen.fires then return true end
+  for _, h in ipairs(now.hits) do
+    local known = false
+    for _, k in ipairs(seen.hits) do
+      if dist(h, k) <= hazards.HIT_NEAR then known = true break end
+    end
+    if not known then return true end
+  end
+  return false
+end
+
+local function clean(err)
+  return (tostring(err):gsub("^__[%w%-_]+__/[%w%-_/%.]+:%d+: ", ""))
+end
+
+local function refused(name, c, rec, r)
+  rec.retry_at = game.tick + M.RETRY_TICKS
+  local ok, seen = pcall(situation, c)
+  rec.seen = ok and seen or nil
+  -- a body or vehicle that can't be read: no event, just the wait
+  if r.cause == "unread" and (r.kind == "body" or r.kind == "vehicle") then return end
+  pcall(events.push, "step_out_refused", string.format("%s didn't step out while idle: %s; it tries again in %d s, "
+    .. "or at once when the fire under it changes", name, r.detail, M.RETRY_TICKS / 60),
+    { companion = name, reason = r.kind, cause = r.cause, refusals = r.why })
+end
+
+local function out(name, rec, r)
+  if r.cap then
+    if rec.capped then return end
+    rec.capped = true
+    pcall(events.push, "stepped_out", string.format("%s stood in %s again and again while idle: stepped out %d "
+      .. "times within %d s, now at (%.1f, %.1f); it keeps stepping out, and further step-outs are not reported one "
+      .. "by one until fewer than %d fall within %d s", name, r.label, r.cap.count + 1, r.cap.seconds, r.x, r.y,
+      M.MAX_STEPS, M.STEPS_WINDOW_TICKS / 60),
+      { companion = name, ticks = r.ticks, capped = { count = r.cap.count + 1, seconds = r.cap.seconds } })
+    return
+  end
+  rec.capped = nil
+  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f) while idle", name, r.label, r.x,
+    r.y), { companion = name, ticks = r.ticks })
+end
+
+-- One tick for the idle companion `name` with body c (nil: no body).
+function M.idle(name, c)
+  local root = idle_root()
+  if c == nil then
+    root[name] = nil -- dead: a new body starts fresh
+    return
+  end
+  local id = body_id(c)
+  local rec = root[name]
+  if not rec or rec.body ~= id then
+    rec = { body = id, st = M.new_state() }
+    root[name] = rec
+  end
+  if rec.retry_at then
+    if game.tick < rec.retry_at then
+      local okc, moved_on = pcall(changed, rec.seen, c)
+      if not (okc and moved_on) then return end -- unreadable: no change, the wait runs out
+    end
+    rec.retry_at, rec.seen = nil, nil
+  end
+  local ok, r = pcall(M.tick, rec.st, c)
+  if not ok then
+    M.release(rec.st, c)
+    r = failure("unread", "scan", "couldn't check the ground under me for acid or fire: " .. clean(r))
+  end
+  if type(r) ~= "table" then return end
+  if r.outcome == "out" then return out(name, rec, r) end
+  return refused(name, c, rec, r)
+end
+
+-- A job takes the companion (it has an active job or a queue): an idle
+-- step-out under way is dropped and the body stops; the job's own guard
+-- starts fresh. Interim rule until the handover (#107). The refusal wait
+-- and the step count stay with the companion.
+function M.idle_drop(name, c)
+  local rec = storage.step_out_idle and storage.step_out_idle[name]
+  if not (rec and rec.st.step) then return end
+  M.release(rec.st, c)
+end
+
+-- The companion is retired: its idle state goes with it.
+function M.forget(name)
+  if storage.step_out_idle then storage.step_out_idle[name] = nil end
 end
 
 return M
