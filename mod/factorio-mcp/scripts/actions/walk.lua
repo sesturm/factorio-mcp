@@ -140,6 +140,24 @@ local function prune_results()
   end
 end
 
+-- What a walk learned (see reset). A walk begun before #108 kept these
+-- fields on the state itself: they move into `learned` the first time it is
+-- needed, before anything reads or resets them; its counts of new starts
+-- begin fresh.
+local LEGACY_LEARNED = { "coarse", "escapes", "escape_failed", "escaped", "unread", "unread_note" }
+local function learned_of(state)
+  local learned = state.learned
+  if type(learned) ~= "table" then
+    learned = {}
+    for _, k in ipairs(LEGACY_LEARNED) do
+      learned[k] = state[k]
+      state[k] = nil
+    end
+    state.learned = learned
+  end
+  return learned
+end
+
 -- A fresh walk to target: no request, no path, no clocks. `learned` is what
 -- the walk found out so far and keeps across a new start after a hold
 -- (#108): whether it needs the coarse search, its escapes from buildings
@@ -192,7 +210,7 @@ end
 M.MAX_RESTARTS = 8
 local function restart(state, c)
   M.forget(state)
-  local learned = state.learned or {} -- a walk begun before #108 has none
+  local learned = learned_of(state)
   local stepped, set_off = state.stepped_since_start, state.set_off_since_start
   reset(state, state.target, state.arrive_within, state.in_reach_within, learned)
   if not (stepped and c) then return end
@@ -212,17 +230,22 @@ end
 -- step_aside, fight (its walk and its retreat), defend_area, follow_player.
 -- Only these places are searched, so no client parameter is taken for a
 -- walker.
-local WALKER_PLACES = { { "_walk" }, { "_approach", "walk" }, { "_aside", "walk" }, { "_fight", "walk" },
-  { "_fight", "retreat" }, { "_def", "walk" }, { "_follow", "walk" } }
+-- `status`: the places the status line looks at for "waiting for a path";
+-- fight and defend keep their pursuit walk while they shoot, so theirs would
+-- claim a wait that isn't there.
+local WALKER_PLACES = { { "_walk", status = true }, { "_approach", "walk", status = true },
+  { "_aside", "walk", status = true }, { "_fight", "walk" }, { "_fight", "retreat" }, { "_def", "walk" },
+  { "_follow", "walk" } }
 local function is_walker(t)
   return type(t) == "table" and type(t.phase) == "string"
 end
 
--- The walkers inside a task, each once, in WALKER_PLACES order.
-function M.each_walker(task)
+-- The walkers inside a task, each once, in WALKER_PLACES order; with
+-- for_status only those at the status line's places.
+function M.each_walker(task, for_status)
   local out, seen = {}, {}
   for _, place in ipairs(WALKER_PLACES) do
-    local t = task
+    local t = (place.status or not for_status) and task or nil
     for _, key in ipairs(place) do t = type(t) == "table" and t[key] or nil end
     if is_walker(t) and not seen[t] then
       seen[t] = true
@@ -486,7 +509,7 @@ end
 
 function M.step(state, c, task_id)
   local pos = c.position
-  state.learned = state.learned or {} -- a walk begun before #108 has none
+  learned_of(state)
   state.stepped_since_start = true
   if game.tick % 3600 == 0 then prune_results() end
 
@@ -745,7 +768,7 @@ function M.tick(task)
   end
   local r = M.step(task._walk, c, task.id)
   if r == "arrived" then
-    local w = task._walk.learned or {}
+    local w = learned_of(task._walk)
     local note = (w.escaped and (" — " .. w.escaped) or "") .. (w.unread_note and (" — note: " .. w.unread_note) or "")
     if task._walk.blocked_goal then
       return { status = "done", detail = string.format(

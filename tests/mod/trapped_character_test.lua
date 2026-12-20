@@ -598,6 +598,22 @@ do
   check(#requests == 1 and requests[1].start.x == 4.1, "after 3 escapes in one walk no further escape is started")
 end
 
+-- 3g'. a walk begun before #108 keeps its escape count on the state itself: still bounded
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  task._walk.learned = nil -- as the older mod left it
+  task._walk.escapes = 3
+  game.tick = game.tick + 1
+  walk.tick(task)
+  check(#requests == 1 and requests[1].start.x == 4.1, "old walk with 3 escapes: no further escape is started")
+end
+
 -- 3k. a spot whose surroundings can't be read is not taken as an escape target
 do
   reset()

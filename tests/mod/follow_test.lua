@@ -202,6 +202,11 @@ storage.tasks.by_companion.agent.active = { type = "walk_to", target = { x = 80,
   _walk = { phase = "waiting", request_tick = 100 } }
 check(status.line("agent") == "building the coal outpost — walking to (80, -20), waiting for a path (12 s)",
   "status: shows how long the character has been waiting for a path")
+-- fight keeps its pursuit walk while it shoots: that walk isn't waited on
+storage.tasks.by_companion.agent.active = { type = "fight",
+  _fight = { walk = { phase = "waiting", request_tick = 100, target = { x = 5, y = 5 } } } }
+check(not string.find(status.line("agent"), "waiting for a path", 1, true),
+  "status: a fight's kept pursuit walk is not shown as waiting for a path (" .. status.line("agent") .. ")")
 status.set({ text = string.rep("x", 300) })
 check(#storage.statuses.agent.text == 120, "status: long text is cut to 120 characters")
 check(status.set({ text = "  " }).cleared and storage.statuses.agent == nil, "status: blank text clears it")

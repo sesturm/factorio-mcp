@@ -110,5 +110,5 @@ def test_instructions_say_a_held_approach_starts_over():
     from factorio_mcp import server
 
     flat = " ".join(server.INSTRUCTIONS.split())
-    assert "a held job's walk starts over from where the character stands" in flat
+    assert "(mod 0.5.0+: a held job's walk starts over from where the character stands" in flat
     assert 'a walk that keeps being stepped out fails with "kept stepping out of fire or acid"' in flat

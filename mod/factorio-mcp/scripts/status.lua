@@ -69,8 +69,8 @@ function M.activity(name)
     elseif t.item then s = string.format("waiting for %d %s", t.count or 1, tostring(t.item))
     else s = "waiting" end
   end
-  -- waiting for the engine pathfinder (any walker inside the job)
-  for _, w in ipairs(walk.each_walker(t)) do
+  -- waiting for the engine pathfinder (walk_to's walk, a walk to reach or out of a footprint)
+  for _, w in ipairs(walk.each_walker(t, true)) do
     if (w.phase == "waiting" or w.phase == "retry_wait") and w.request_tick then
       s = s .. string.format(", waiting for a path (%d s)", math.floor((game.tick - w.request_tick) / 60))
       break
