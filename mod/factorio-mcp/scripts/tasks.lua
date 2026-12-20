@@ -405,7 +405,7 @@ local function step_lane(name, l)
   -- (#96); the runner waits while the character walks clear.
   local gok, guard = pcall(step_out.guard, task, companion.get())
   if not gok then
-    finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard), true)
+    finish(task, "failed", step_out.GROUND_UNREADABLE .. clean(guard), true)
     return
   elseif guard == "hold" then
     return
@@ -423,14 +423,49 @@ local function step_lane(name, l)
   end
 end
 
+-- The idle step-out's entry points (#106): an error never stops the loop
+-- for the other companions and never vanishes either: the step is released
+-- and the error reported once (step_out.idle_error); the idle check then
+-- waits a second before it runs again.
+local function idle_call(fn, name, path)
+  local c = companion.get(name)
+  if path == "idle" then
+    local okw, waiting = pcall(step_out.idle_waits, name, c)
+    if okw and waiting then return end
+  end
+  local ok, err = pcall(fn, name, c)
+  if ok then
+    -- err is fn's result here: true after a full try (see step_out.idle)
+    if err == true then pcall(step_out.idle_ok, name, path) end
+  else
+    pcall(step_out.idle_error, name, c, err, path)
+  end
+end
+
 function M.on_tick()
   if game.tick % PRUNE_INTERVAL_TICKS == 0 then
     prune_records()
   end
+  -- A companion with a job to run (active, or queued) is stepped by its lane;
+  -- its guard steps it out of fire. Decided before any lane steps, so a
+  -- job that ends in this tick leaves the idle check to the next one.
+  local busy = {}
   for name, l in pairs(storage.tasks.by_companion) do
     if l.active or #l.queue > 0 then
+      busy[name] = true
       companion.set_context(name)
+      -- interim until #107 hands it over: a job drops an idle step-out under
+      -- way, and its own guard starts fresh
+      idle_call(step_out.idle_drop, name, "drop")
       step_lane(name, l)
+    end
+  end
+  -- Every other live companion is idle (also one without a lane): it steps
+  -- out of fire on its own, as no job (#106, ADR 0004).
+  for _, name in ipairs(companion.names()) do
+    if not busy[name] then
+      companion.set_context(name)
+      idle_call(step_out.idle, name, "idle")
     end
   end
   companion.set_context(nil)

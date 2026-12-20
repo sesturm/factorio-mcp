@@ -18,6 +18,7 @@ package.loaded["scripts.companion"] = {
   DEFAULT = "AI",
   set_context = function(n) ctx = n end,
   context = function() return ctx end,
+  names = function() return { "AI" } end,
   require_companion = function() return {} end,
   get = function() return nil end,
   touch = function(name, session)

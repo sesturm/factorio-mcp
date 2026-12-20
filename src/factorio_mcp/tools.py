@@ -380,17 +380,22 @@ FOOTER_EVENTS = 20
 def footer_class(e: dict[str, Any]) -> str:
     """Footer priority of an event: "own" (job results, deaths, anything else of
     the character's own that isn't an attack) is always shown; then "ground"
-    (attacks by acid or fire on the ground), "other" (force-wide events), and
-    "attacked" (attacks by an attacker)."""
+    (attacks by acid or fire on the ground), "other" (force-wide events), "idle"
+    (routine step-outs of a character without a job: stepped_out without a
+    job id, up to 40 a minute, so they never outrank job results or force-wide
+    alerts; step_out_refused and the cap summary are reported once and stay
+    "own"), and "attacked" (attacks by an attacker)."""
     kind = str(e.get("kind") or "")
     if kind == "attacked":
         return "ground" if e.get("ground") else "attacked"
+    if kind == "stepped_out" and e.get("job_id") is None and not e.get("capped"):
+        return "idle"  # a routine idle step-out; refusals and the cap summary are said once: own
     if kind.startswith("job_") or kind == "died" or e.get("companion") is not None:
         return "own"
     return "other"
 
 
-FOOTER_FILL_ORDER = ("ground", "other", "attacked")
+FOOTER_FILL_ORDER = ("ground", "other", "idle", "attacked")
 
 
 def footer_events(
@@ -399,7 +404,7 @@ def footer_events(
     """The events the footer prints, in their original order, and how many were
     left out per class: every "own" event always (a job result is never cut),
     then the room left of `limit` filled class by class (ground, other,
-    attacked), newest first within each."""
+    idle, attacked), newest first within each."""
     classes = [footer_class(e) for e in evs]
     keep = {i for i, c in enumerate(classes) if c == "own"}
     room = max(limit - len(keep), 0)
@@ -418,7 +423,7 @@ def footer_events(
 
 
 def footer_left_out_text(left_out: dict[str, int]) -> str:
-    names = {"ground": "ground attack", "other": "other event", "attacked": "attack"}
+    names = {"ground": "ground attack", "other": "other event", "idle": "idle step-out", "attacked": "attack"}
     parts = [f"{n} {names[c]} line{'s' if n != 1 else ''}" for c, n in left_out.items() if n]
     return f" (left out: {', '.join(parts)})" if parts else ""
 
@@ -1350,7 +1355,9 @@ def register(app: MCPServer, game: Game) -> None:
           "most one event per cause (damage type and cause) per 5 s; a new cause gets its own event at once, read "
           "or not; at most 4 attacker causes per 5 s, a further new attacker is dropped and counted as \"+N more causes not "
           "reported\" on your next attack event (ground acid and fire are exempt from that cap); a job that stepped out of ground fire "
-          "reports \"moved out of ...\".")
+          "reports \"moved out of ...\"; a character without a job reports \"moved out of ... while idle\", and "
+          "step_out_refused once per reason when it couldn't step out: no safe way out, the way kept closing, not out "
+          "within 5 s, stopped on a rail, the ground, the way or the rails unreadable, or an internal error.")
     async def get_events(since_id: Annotated[int | None, Field(ge=0)] = None) -> str:
         b = await game.bridge()
         r = await b.read_events(since_id)

@@ -13,6 +13,7 @@ package.loaded["scripts.companion"] = {
   DEFAULT = "AI",
   set_context = function() end,
   context = function() return "AI" end,
+  names = function() return { "AI" } end,
   require_companion = function() return {} end,
   get = function() return nil end,
 }
