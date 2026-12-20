@@ -37,6 +37,8 @@ package.loaded["scripts.actions.step_out"] = {
   stop = function() end,
   idle = function() end,
   idle_drop = function() end,
+  idle_ok = function() end,
+  GROUND_UNREADABLE = "couldn't check the ground under me for acid or fire: ",
 }
 
 -- A runner that does one unit of work per tick and never ends by itself

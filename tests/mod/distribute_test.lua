@@ -902,7 +902,7 @@ do
   package.loaded["scripts.belts"] = { measure = stub }
   package.loaded["scripts.events"] = { push = function() end }
   package.loaded["scripts.actions.step_out"] = { guard = function() return nil end, stop = function() end,
-    idle = function() end, idle_drop = function() end }
+    idle = function() end, idle_drop = function() end, idle_ok = function() end }
   local comp = package.loaded["scripts.companion"]
   comp.DEFAULT, comp.set_context = "Tester", function() end
   _G.defines.shooting = { not_shooting = 0 }

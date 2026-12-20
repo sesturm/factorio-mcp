@@ -2106,20 +2106,85 @@ local function first_refusal(max)
   end
 end
 
-do -- (4) no way out: step_out_refused with a reason; the next try no sooner than 60 ticks later
+do -- (4) no way out: step_out_refused with a reason, reported once while the reason stays
   boxed_in()
   local r = first_refusal()
   check(r ~= nil and r.companion == "Tim" and r.reason == "no_way" and has(r.text, "Tim")
     and has(r.text, "while idle") and has(r.text, "no safe straight way out"),
     "refused: the event names the companion and the reason (" .. tostring(r and r.text) .. ")")
   check(r and type(r.refusals) == "table" and r.refusals.blocked == 8, "refused: the refusals per kind come along")
+  check(r and has(r.text, "it keeps trying every second and reports again only if the reason changes or it gets out")
+    and not has(r.text, "tries again in"), "refused: the text says it keeps trying and when it reports again")
+  run(600)
+  check(#events_of("step_out_refused") == 1, "refused: the same reason is reported once (" .. #events_of("step_out_refused")
+    .. " in 10 s)")
+end
+
+do -- (4) the retries go on silently at the 60-tick pace: a way that opens is taken at t + 60
+  local _, open = boxed_in()
+  local r = first_refusal()
   local t1 = r and r.tick or game.tick
-  while game.tick < t1 + 59 do run(1) end
-  check(#events_of("step_out_refused") == 1, "refused: no new try within 60 ticks")
+  run(130) -- two silent retries, at t + 60 and t + 120
+  local t2 = t1 + 180
+  open()
+  local m0 = #moves + 1
+  while game.tick < t2 - 1 do run(1) end
+  check(not moved_since(m0), "refused: no try between the 60-tick retries")
+  run(2)
+  check(moved_since(m0), "refused: the silent retry at t + 180 takes the open way")
+end
+
+do -- (4) a new reason is reported again
+  boxed_in()
+  first_refusal()
+  unknown = function(p) return p.x > 0.7 end -- east of it turns out unexplored: other counts
+  run(61)
+  local all = events_of("step_out_refused")
+  check(#all == 2 and has(all[2].text, "unknown 3"), "refused: a changed reason is reported again ("
+    .. tostring(all[2] and all[2].text) .. ")")
+end
+
+do -- (4) out, and boxed in again right away for the same reason: reported again
+  local puddle, open = boxed_in()
+  first_refusal()
+  open()
+  for _ = 1, 120 do
+    run(1)
+    if #events_of("stepped_out") > 0 then break end
+  end
+  check(#events_of("stepped_out") == 1, "refused: then it gets out")
+  -- boxed in again where it stands now, on the very next tick, same reason as the first time
+  local here = { x = c.position.x, y = c.position.y }
+  puddle.valid = false -- the old puddle is gone: the same reason as the first time (blocked 8)
+  acid(here.x, here.y)
+  water = function(p) return dist(p, here) > 0.3 end
   run(1)
   local all = events_of("step_out_refused")
-  check(#all == 2 and all[2].tick == t1 + 60, "refused: the next try comes 60 ticks later ("
-    .. tostring(all[2] and all[2].tick - t1) .. ")")
+  check(all[2] and has(all[2].text, "blocked 8") and has(all[1].text, "blocked 8"), "refused: the same reason both times")
+  check(#events_of("step_out_refused") == 2, "refused: boxed in again after getting out is reported again ("
+    .. #events_of("step_out_refused") .. ")")
+end
+
+do -- (4) the acid goes away by itself after a refusal, and it gets boxed in again: reported again
+  local puddle = boxed_in()
+  first_refusal()
+  puddle.valid = false
+  run(61) -- the retry finds no fire
+  acid(0.5, 0.5)
+  run(61)
+  check(#events_of("step_out_refused") == 2, "refused: boxed in again after the acid left is reported again ("
+    .. #events_of("step_out_refused") .. ")")
+end
+
+do -- (1 of the review) refused retries are no step-outs: they don't count toward the cap
+  local _, open = boxed_in()
+  first_refusal()
+  run(45 * 60) -- 45 silent retries within the 60 s window
+  open()
+  run(120)
+  local ev = events_of("stepped_out")
+  check(#ev == 1 and has(ev[1].text, "moved out of spitter acid") and has(ev[1].text, "while idle") and not ev[1].capped,
+    "cap: refusals don't count, the step-out after them is a plain one (" .. tostring(ev[1] and ev[1].text) .. ")")
 end
 
 do -- (4) a way that opens is taken at the next try, not before (the fire stayed the same)
@@ -2152,16 +2217,30 @@ do -- (4) a different set of fires: tried again at once
   check(out_of_acid(c.position), "refused: then it steps out")
 end
 
-do -- (4) a fire hit at a new spot: tried again at once
-  local puddle, open = boxed_in()
+do -- (4) a fire hit at a new spot: tried again at once (the body itself doesn't move)
+  local _, open = boxed_in()
   local r = first_refusal()
   local t1 = r and r.tick or game.tick
   open()
-  c.position = { x = 0.5, y = 2.0 } -- carried 1.5 tiles off
-  damage("acid", { source = puddle }) -- and hit there
+  -- a hit recorded 1.5 tiles off (the body stands where it stood)
+  local stood = c.position
+  c.position = { x = 0.5, y = 2.0 }
+  hazards.record_hit(c, "acid-splash-fire-spitter-small")
+  c.position = stood
   local m0 = #moves + 1
   run(2)
   check(moved_since(m0) and game.tick < t1 + 60, "refused: a hit at a new spot is a change, it tries at once")
+end
+
+do -- (4) drifting (a belt) with no new hit and the same fires is no change
+  local _, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  c.position = { x = 1.6, y = 0.5 } -- carried 1.1 tiles: still in the same puddle, no hit
+  local m0 = #moves + 1
+  while game.tick < t1 + 59 do run(1) end
+  check(not moved_since(m0), "refused: drift alone is no change (no early try)")
 end
 
 do -- (4) the fire around can't be read during the wait: no change, the wait runs out
@@ -2338,6 +2417,77 @@ do -- (10) a job queued mid step-out runs; its guard starts from scratch (interi
   run(120)
   check(not moved_since(m0) and #events_of("stepped_out") == 1,
     "takeover: after the job, the old idle step-out doesn't resume")
+end
+
+do -- (5 of the review) a job drops the whole idle state: an old refusal wait doesn't delay the check after it
+  local _, open = boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  open()
+  local id = enqueue({ type = "walk_to", target = { x = 0.5, y = 0.5 }, need = 1 }) -- left alone by the guard
+  local m0 = #moves + 1
+  run(4)
+  check(status_of(id) == "done", "job drops idle: the job ran")
+  check(moved_since(m0) and game.tick < t1 + 60, "job drops idle: the old refusal wait is gone, it steps out at once")
+end
+
+do -- (7 of the review) stopped on a rail while idle: no retry promised, told to move it off, once
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  ent({ name = "straight-rail", type = "straight-rail", force = pf, position = { x = 0.5, y = 1.0 },
+    bounding_box = { left_top = { x = -5.0, y = -4.0 }, right_bottom = { x = 5.0, y = 1.0 } },
+    prototype = { collision_mask = { layers = { rail = true } } } })
+  local closed = false
+  water = function(p)
+    if closed then return true end
+    return not (math.abs(p.x - 0.5) < 1e-6 and p.y <= 0.5 + 1e-6) -- only north
+  end
+  idle_lane()
+  for _ = 1, 400 do
+    run(1)
+    if not closed and c.position.y <= -1.0 then closed = true end
+    if #events_of("step_out_refused") > 0 then break end
+  end
+  run(300)
+  local all = events_of("step_out_refused")
+  check(#all == 1 and all[1].reason == "on_rail" and has(all[1].text, "stands on a rail")
+    and has(all[1].text, "move it off") and not has(all[1].text, "keeps trying") and not has(all[1].text, "tries again"),
+    "idle on a rail: says it stands on a rail and to move it off, once (" .. #all .. ", "
+    .. tostring(all[1] and all[1].text) .. ")")
+end
+
+do -- (6 of the review) an error in the idle check is reported, once per reason
+  reset(0.5, 0.5)
+  idle_lane()
+  local real = step_out.idle
+  -- like in the game: the error carries the mod's script path and line
+  step_out.idle = function() error("__factorio-mcp__/scripts/actions/step_out.lua:12: idle broke", 0) end
+  run(200)
+  step_out.idle = real
+  local all = events_of("step_out_refused")
+  check(#all == 1 and all[1].reason == "error" and has(all[1].text, "idle broke")
+    and not has(all[1].text, "__factorio-mcp__") and not has(all[1].text, ".lua:"),
+    "idle error: one step_out_refused with the cleaned error (" .. #all .. ", " .. tostring(all[1] and all[1].text) .. ")")
+end
+
+do -- (6 of the review) an error while a job drops the idle state: reported once, the step is released
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  idle_lane()
+  run(4) -- an idle step under way
+  local real = step_out.idle_drop
+  step_out.idle_drop = function() error("drop broke") end
+  local id = enqueue({ type = "wait_until", need = 100 })
+  run(200)
+  step_out.idle_drop = real
+  local all = events_of("step_out_refused")
+  check(#all == 1 and all[1].reason == "error" and has(all[1].text, "drop broke"),
+    "drop error: reported once (" .. #all .. ")")
+  run(5)
+  check(status_of(id) == "done", "drop error: the job still ran")
+  local m0 = #moves + 1
+  run(120)
+  check(not moved_since(m0) and #events_of("stepped_out") == 1, "drop error: the old idle step was released, no resume")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))

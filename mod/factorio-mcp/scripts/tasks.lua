@@ -405,7 +405,7 @@ local function step_lane(name, l)
   -- (#96); the runner waits while the character walks clear.
   local gok, guard = pcall(step_out.guard, task, companion.get())
   if not gok then
-    finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard), true)
+    finish(task, "failed", step_out.GROUND_UNREADABLE .. clean(guard), true)
     return
   elseif guard == "hold" then
     return
@@ -423,6 +423,19 @@ local function step_lane(name, l)
   end
 end
 
+-- The idle step-out's entry points (#106): an error never stops the loop
+-- for the other companions and never vanishes either: the step is released
+-- and the error reported once (step_out.idle_error).
+local function idle_call(fn, name)
+  local c = companion.get(name)
+  local ok, err = pcall(fn, name, c)
+  if ok then
+    pcall(step_out.idle_ok, name)
+  else
+    pcall(step_out.idle_error, name, c, err)
+  end
+end
+
 function M.on_tick()
   if game.tick % PRUNE_INTERVAL_TICKS == 0 then
     prune_records()
@@ -437,7 +450,7 @@ function M.on_tick()
       companion.set_context(name)
       -- interim until #107 hands it over: a job drops an idle step-out under
       -- way, and its own guard starts fresh
-      pcall(step_out.idle_drop, name, companion.get(name))
+      idle_call(step_out.idle_drop, name)
       step_lane(name, l)
     end
   end
@@ -446,7 +459,7 @@ function M.on_tick()
   for _, name in ipairs(companion.names()) do
     if not busy[name] then
       companion.set_context(name)
-      pcall(step_out.idle, name, companion.get(name))
+      idle_call(step_out.idle, name)
     end
   end
   companion.set_context(nil)
