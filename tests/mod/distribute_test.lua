@@ -91,6 +91,7 @@ local function holds(e, item) return e._invs[defines.inventory.fuel] and e._invs
 local world = {}
 local unknown_x = 1000 -- chunks at x >= this are unexplored
 local unreachable = {} -- "x,y" -> true: the walker never gets there
+local unreachable_why -- the walker's failure text there (default "no path")
 local walk_log = {}    -- every walk.begin goal, in order
 
 local function in_filter(e, f)
@@ -192,7 +193,9 @@ package.loaded["scripts.actions.walk"] = {
   end,
   step = function(state, c)
     if slow_walk then return nil end
-    if unreachable[string.format("%g,%g", state.goal.x, state.goal.y)] then return { failed = "no path" } end
+    if unreachable[string.format("%g,%g", state.goal.x, state.goal.y)] then
+      return { failed = unreachable_why or "no path" }
+    end
     c.position = { x = state.goal.x, y = state.goal.y }
     return "arrived"
   end,
@@ -208,6 +211,7 @@ local function reset(entities, items)
   storage.tasks.by_companion = {}
   character.position = { x = 0, y = 0 }
   unreachable = {}
+  unreachable_why = nil
   slow_walk, char_gone = false, false
   walk_log = {}
 end
@@ -433,6 +437,17 @@ do
   local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 5 })
   check(r.status == "failed" and has(r.detail, "unreachable (1)") and has(r.detail, "inserted 0 of 5 coal"),
     "all skipped: the job fails with one result naming the reasons")
+end
+
+do -- the walk's bound after holds by the step-out guard (#108): skipped as unreachable, the job goes on
+  local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
+  reset({ a, b, c }, { coal = 30 })
+  unreachable["20,0"] = true
+  unreachable_why = "kept stepping out of fire or acid: the walk started over 9 times since it last got closer, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start"
+  local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 30 })
+  check(r.status == "done" and has(r.detail, "unreachable (1): boiler (20.0, 0.0)"),
+    "step-out bound: the target is skipped as unreachable (" .. tostring(r.detail) .. ")")
+  check(holds(a, "coal") == 10 and holds(c, "coal") == 20, "step-out bound: the others are served")
 end
 
 -- 8. only our own force ------------------------------------------------------

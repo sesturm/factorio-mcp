@@ -410,7 +410,7 @@ local function step_lane(name, l)
   elseif guard == "hold" then
     -- only a step-out under way moves the character; a hold that just waits
     -- on a check it couldn't read leaves the walks as they are (#108)
-    if step_out.stepping(task) then task._held = true end
+    if step_out.stepping(task) then task._stepped_out_during_hold = true end
     return
   elseif type(guard) == "table" then
     -- the runner's tick is skipped: the framework says what it already did
@@ -419,14 +419,11 @@ local function step_lane(name, l)
   end
   -- handed back after a hold: every walker in the job starts over from here,
   -- so no clock that ran while it was held ends it (#108)
-  if task._held then
-    task._held = nil
-    local rok, failure = pcall(walk.restart_all, task, companion.get())
+  if task._stepped_out_during_hold then
+    task._stepped_out_during_hold = nil
+    local rok, err = pcall(walk.restart_all, task, companion.get())
     if not rok then
-      finish(task, "failed", "couldn't start the walk over after stepping out: " .. clean(failure), true)
-      return
-    elseif failure then
-      finish(task, "failed", failure, true)
+      finish(task, "failed", "couldn't start the walk over after stepping out: " .. clean(err), true)
       return
     end
   end

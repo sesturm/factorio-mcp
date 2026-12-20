@@ -163,7 +163,7 @@ function M.tick(task)
       or math.abs(f.walk_goal.x - target.position.x) + math.abs(f.walk_goal.y - target.position.y) > 3 then
       f.walk = {}
       f.walk_goal = { x = target.position.x, y = target.position.y }
-      walk.begin(f.walk, c, f.walk_goal, math.max(f.range - 2, 2))
+      walk.begin(f.walk, c, f.walk_goal, math.max(f.range - 2, 2), f.range - 1)
     end
     local r = walk.step(f.walk, c, task.id)
     if type(r) == "table" then

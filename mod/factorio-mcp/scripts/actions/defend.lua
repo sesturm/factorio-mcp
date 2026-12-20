@@ -112,6 +112,7 @@ local WALK_REASONS = {
   { "got stuck at", "blocked" },
   { "the pathfinder found no path", "no path" },
   { "the pathfinder's path didn't lead to the goal", "no path" },
+  { "kept stepping out of fire or acid", "kept stepping out of fire or acid" },
 }
 local function walk_reason(text)
   if type(text) ~= "string" then return "walk failed" end
@@ -379,7 +380,7 @@ local function engage(task, c, def)
       or math.abs(def.walk_goal.x - enemy.position.x) + math.abs(def.walk_goal.y - enemy.position.y) > 3 then
       def.walk = {}
       def.walk_goal = { x = enemy.position.x, y = enemy.position.y }
-      walk.begin(def.walk, c, def.walk_goal, math.max(def.range - 2, 2))
+      walk.begin(def.walk, c, def.walk_goal, math.max(def.range - 2, 2), def.range - 1)
     end
     local r = walk.step(def.walk, c, task.id)
     if type(r) == "table" then

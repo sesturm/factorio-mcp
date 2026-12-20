@@ -30,7 +30,7 @@ function M.ensure(task, c, target_pos, reach)
     if not ok then return { status = "failed", detail = (tostring(err):gsub("^__[%w%-_]+__/[%w%-_/%.]+:%d+: ", "")) } end
     a = { target = { x = target_pos.x, y = target_pos.y }, walk = {} }
     task._approach = a
-    walk.begin(a.walk, c, a.target, math.max(reach - 0.5, 0.5))
+    walk.begin(a.walk, c, a.target, math.max(reach - 0.5, 0.5), reach)
   end
 
   local r = walk.step(a.walk, c, task.id)

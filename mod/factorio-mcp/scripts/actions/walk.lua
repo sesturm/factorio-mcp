@@ -143,15 +143,19 @@ end
 -- A fresh walk to target: no request, no path, no clocks. `learned` is what
 -- the walk found out so far and keeps across a new start after a hold
 -- (#108): whether it needs the coarse search, its escapes from buildings
--- (bounded per walk) and the notes about them, its unread checks, and the
--- closest it started to the goal (`best`, for counting fruitless new starts).
-local function reset(state, target, arrive_within, learned)
+-- (bounded per walk) and the notes about them, its unread checks, and its
+-- new starts (closest_start, fruitless, waiting; see restart).
+-- in_reach_within: the distance at which the runner itself counts the goal
+-- as reached (approach: reach; fight and defend: range - 1), at least
+-- arrive_within.
+local function reset(state, target, arrive_within, in_reach_within, learned)
   for k in pairs(state) do
     state[k] = nil
   end
   state.learned = learned or {}
   state.target = { x = target.x, y = target.y }
   state.arrive_within = math.max(tonumber(arrive_within) or 1.0, 0.1)
+  state.in_reach_within = math.max(tonumber(in_reach_within) or state.arrive_within, state.arrive_within)
   state.phase = "request"
   state.retries = 0
   state.requests = 0
@@ -163,13 +167,13 @@ end
 -- all fields are plain data. The first step() issues the pathfinder request.
 -- A runner that keeps a walker in a new place in its task adds that place to
 -- WALKER_PLACES below, or the walk won't start over after a hold.
-function M.begin(state, c, target, arrive_within)
+function M.begin(state, c, target, arrive_within, in_reach_within)
   -- Walking tasks take over from driving: hop out first.
   pcall(function()
     if c.driving then c.driving = false end
   end)
-  reset(state, target, arrive_within)
-  pcall(function() state.learned.best = math.sqrt(dist_sq(c.position, state.target)) end)
+  reset(state, target, arrive_within, in_reach_within)
+  pcall(function() state.learned.closest_start = math.sqrt(dist_sq(c.position, state.target)) end)
 end
 
 -- After a hold in which the step-out guard walked the character out of fire
@@ -177,70 +181,69 @@ end
 -- request and new clocks (deadline, progress, off-course, stuck), as if it
 -- began here; what it learned stays. The old request's answer, still on its
 -- way or already in, is never followed: it was planned from somewhere else.
--- Returns how this start compares, for the job's count: "in_reach" (within
--- arrive_within), "progress" (at least PROGRESS_MIN closer to the goal than
--- its beginning and every earlier start that was progress), "fruitless", or
--- nil when the walk wasn't walked since its last start (a walker a runner
--- keeps aside) or there is no body.
+-- Bounded (A.3), per walk: a new start at least PROGRESS_MIN closer to the
+-- goal than closest_start (the beginning or the last such start) is progress
+-- and clears both counts; one within the runner's reach counts nothing;
+-- otherwise one after the walk had set off (followed a path or walked
+-- straight) since its last start is fruitless, one before that is waiting.
+-- One more than MAX_RESTARTS of either fails the walk at its next step.
+-- A walk not stepped since its last start (kept aside) counts nothing.
+M.MAX_RESTARTS = 8
 local function restart(state, c)
   M.forget(state)
-  local walked, learned = state.walked_since_start, state.learned
-  reset(state, state.target, state.arrive_within, learned)
-  if not (walked and c) then return nil end
+  local learned = state.learned or {} -- a walk begun before #108 has none
+  local stepped, set_off = state.stepped_since_start, state.set_off_since_start
+  reset(state, state.target, state.arrive_within, state.in_reach_within, learned)
+  if not (stepped and c) then return end
   local d = math.sqrt(dist_sq(c.position, state.target))
-  if d <= state.arrive_within then return "in_reach" end
-  if not learned.best or d <= learned.best - PROGRESS_MIN then
-    learned.best = d
-    return "progress"
+  if d <= state.in_reach_within then return end
+  if not learned.closest_start or d <= learned.closest_start - PROGRESS_MIN then
+    learned.closest_start, learned.fruitless, learned.waiting = d, 0, 0
+  elseif set_off then
+    learned.fruitless, learned.waiting = (learned.fruitless or 0) + 1, 0
+  else
+    learned.waiting = (learned.waiting or 0) + 1
   end
-  return "fruitless"
 end
 
--- Where runners keep their walkers in a task: walk_to, approach.ensure and
+-- Where runners keep their walkers in a task: walk_to (exempt from the
+-- step-out guard, listed for the status line), approach.ensure and
 -- step_aside, fight (its walk and its retreat), defend_area, follow_player.
--- Only these places are searched, so no client parameter is ever taken for a
--- walker; a state counts when walk.begin made it (it has `learned`).
+-- Only these places are searched, so no client parameter is taken for a
+-- walker.
 local WALKER_PLACES = { { "_walk" }, { "_approach", "walk" }, { "_aside", "walk" }, { "_fight", "walk" },
   { "_fight", "retreat" }, { "_def", "walk" }, { "_follow", "walk" } }
-local function is_state(t)
-  return type(t) == "table" and type(t.target) == "table" and type(t.learned) == "table"
+local function is_walker(t)
+  return type(t) == "table" and type(t.phase) == "string"
 end
 
--- Fruitless new starts in a row, per job: one more than this fails the job.
-M.MAX_FRUITLESS_RESTARTS = 8
-
--- The step-out guard handed `task` back after walking the character out of
--- fire: every walker in it starts over (restart above). Per job, a hand-back in
--- which some walk made progress clears the count of fruitless ones; one in
--- which none did and one was fruitless adds one (walks within reach add
--- nothing). Returns the job's failure text once the count passes
--- MAX_FRUITLESS_RESTARTS, else nil. c: the character, or nil without a body.
-function M.restart_all(task, c)
-  local seen, progress, fruitless = {}, false, false
+-- The walkers inside a task, each once, in WALKER_PLACES order.
+function M.each_walker(task)
+  local out, seen = {}, {}
   for _, place in ipairs(WALKER_PLACES) do
     local t = task
     for _, key in ipairs(place) do t = type(t) == "table" and t[key] or nil end
-    if is_state(t) and not seen[t] then
+    if is_walker(t) and not seen[t] then
       seen[t] = true
-      local r = restart(t, c)
-      if r == "progress" then progress = true elseif r == "fruitless" then fruitless = true end
+      out[#out + 1] = t
     end
   end
-  local n = task._fruitless_restarts or 0
-  if progress then
-    n = 0
-  elseif fruitless then
-    n = n + 1
-  end
-  task._fruitless_restarts = n
-  if n > M.MAX_FRUITLESS_RESTARTS then
-    return string.format("couldn't get in range: kept stepping out of fire or acid: the walk started over %d times "
-      .. "in a row and no new start was at least %.1f tiles closer to its goal than its walk's closest earlier start; at "
-      .. "(%.1f, %.1f)",
-      n, PROGRESS_MIN, c.position.x, c.position.y)
-  end
-  return nil
+  return out
 end
+
+-- The step-out guard handed `task` back after walking the character out of
+-- fire: every walker in it starts over (restart above). c: the character,
+-- or nil without a body (nothing is counted then).
+function M.restart_all(task, c)
+  for _, w in ipairs(M.each_walker(task)) do
+    if type(w.target) == "table" then restart(w, c) end
+  end
+end
+
+local FRUITLESS_TEXT = "kept stepping out of fire or acid: the walk started over %d times since it last got closer, "
+  .. "and none of these starts was at least %.1f tiles closer to its goal than its closest earlier start"
+local WAITING_TEXT = "kept stepping out of fire or acid: the walk started over %d times, each time before it had set "
+  .. "off toward its goal"
 
 -- Advance the walker one tick. Returns nil while moving, "arrived" once within
 -- arrive_within of the target, or {failed = "reason"} when it gives up.
@@ -482,7 +485,8 @@ end
 
 function M.step(state, c, task_id)
   local pos = c.position
-  state.walked_since_start = true
+  state.learned = state.learned or {} -- a walk begun before #108 has none
+  state.stepped_since_start = true
   if game.tick % 3600 == 0 then prune_results() end
 
   if dist_sq(pos, state.target) <= state.arrive_within * state.arrive_within then
@@ -508,6 +512,12 @@ function M.step(state, c, task_id)
       c.walking_state = { walking = false }
       return "arrived"
     end
+  end
+  local learned = state.learned
+  if (learned.fruitless or 0) > M.MAX_RESTARTS then
+    return fail(state, c, string.format(FRUITLESS_TEXT, learned.fruitless, PROGRESS_MIN))
+  elseif (learned.waiting or 0) > M.MAX_RESTARTS then
+    return fail(state, c, string.format(WAITING_TEXT, learned.waiting))
   end
   if state.deadline and game.tick > state.deadline then
     local remaining = math.sqrt(dist_sq(pos, state.target))
@@ -609,6 +619,8 @@ function M.step(state, c, task_id)
     return nil
   end
 
+  -- following/straight: the walk has set off (for counting new starts)
+  state.set_off_since_start = true
   -- following/straight: a deadline for the walk, from the distance left
   if not state.deadline then
     local d0 = math.sqrt(dist_sq(pos, state.target))
@@ -732,7 +744,7 @@ function M.tick(task)
   end
   local r = M.step(task._walk, c, task.id)
   if r == "arrived" then
-    local w = task._walk.learned
+    local w = task._walk.learned or {}
     local note = (w.escaped and (" — " .. w.escaped) or "") .. (w.unread_note and (" — note: " .. w.unread_note) or "")
     if task._walk.blocked_goal then
       return { status = "done", detail = string.format(

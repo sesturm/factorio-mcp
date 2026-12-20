@@ -185,6 +185,27 @@ do
   check(run(st, c, 30 * 60) == "arrived", "then follows the good path")
 end
 
+-- 6c. a walker state from before #108 (no `learned`) still walks and fails normally
+do
+  local c = make_char(0.5, 0.5)
+  local st = {}
+  walk.begin(st, c, { x = 30.5, y = 0.5 }, 1)
+  st.learned = nil
+  run(st, c, 2)
+  answer(c.requests[#c.requests], { { 0.5, 0.5 }, { 30.5, 0.5 } })
+  check(run(st, c, 30 * 60) == "arrived", "old walker state: arrives")
+  local c2 = make_char(0.5, 0.5)
+  local st2 = {}
+  walk.begin(st2, c2, { x = 90.5, y = 0.5 }, 1)
+  st2.learned = nil
+  run(st2, c2, 2)
+  answer(c2.requests[#c2.requests], nil)
+  run(st2, c2, 5)
+  answer(c2.requests[#c2.requests], nil)
+  local r = run(st2, c2, 5)
+  check(type(r) == "table" and r.failed:find("no path", 1, true), "old walker state: fails with the reason")
+end
+
 -- 7. the pathfinder budget setting raises the engine's per-tick limits
 do
   _G.game.map_settings = { path_finder = { max_steps_worked_per_tick = 1000, max_work_done_per_tick = 8000 } }
