@@ -799,6 +799,9 @@ do -- the walker's failure is named by a short fixed reason, never its raw text
     { why = "the pathfinder's path didn't lead to the goal — (20.0, 0.0)", want = "no path" },
     { why = nil, want = "no path" },
     { why = "something new (20.0, 0.0)", want = "walk failed" },
+    -- after holds by the step-out guard (#108)
+    { why = "kept stepping out of fire or acid: the walk started over 9 times without getting closer than 12.0 tiles "
+      .. "to the target; at (8.0, 0.0), still 12.0 tiles from it", want = "kept stepping out of fire" },
   }
   for _, case in ipairs(cases) do
     _G.said, approached, unreachable, pushed, walks = nil, {}, {}, {}, {}

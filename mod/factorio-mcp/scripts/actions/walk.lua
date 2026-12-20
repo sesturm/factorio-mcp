@@ -140,16 +140,13 @@ local function prune_results()
   end
 end
 
--- (Re)initialize a walker. `state` must be a plain table stored on the task;
--- all fields are plain data. The first step() issues the pathfinder request.
-function M.begin(state, c, target, arrive_within)
-  -- Walking tasks take over from driving: hop out first.
-  pcall(function()
-    if c.driving then c.driving = false end
-  end)
+-- A fresh walk to target: no request, no path, no clocks. `walker` marks the
+-- table as a walker's state, so a restart after a hold can find it (#108).
+local function reset(state, target, arrive_within)
   for k in pairs(state) do
     state[k] = nil
   end
+  state.walker = true
   state.target = { x = target.x, y = target.y }
   state.arrive_within = math.max(tonumber(arrive_within) or 1.0, 0.1)
   state.phase = "request"
@@ -157,6 +154,55 @@ function M.begin(state, c, target, arrive_within)
   state.requests = 0
   state.repathed = false
   state.deadline = nil -- set when the character starts moving (waiting for a path doesn't count)
+end
+
+-- (Re)initialize a walker. `state` must be a plain table stored on the task;
+-- all fields are plain data. The first step() issues the pathfinder request.
+function M.begin(state, c, target, arrive_within)
+  -- Walking tasks take over from driving: hop out first.
+  pcall(function()
+    if c.driving then c.driving = false end
+  end)
+  reset(state, target, arrive_within)
+  -- the closest a new start after a hold has been to the target (#108)
+  pcall(function() state.restart_best = math.sqrt(dist_sq(c.position, state.target)) end)
+end
+
+-- After the step-out guard held the job (#108; the task loop finds every
+-- walker in the job by its `walker` mark): the walk starts over from where
+-- the character stands, with a new path request and new clocks (deadline,
+-- progress, off-course), as if it began here. The old request's answer,
+-- still on its way or already in, is never followed: it was planned from
+-- somewhere else. Bounded (A.3): a new start that isn't PROGRESS_MIN closer
+-- to the target than the beginning and every earlier start is fruitless; one
+-- more than MAX_FRUITLESS_RESTARTS of them fails the walk at its next step
+-- with that reason (unless the character is already within reach). Every
+-- other start got PROGRESS_MIN closer, so there are finitely many of those.
+local MAX_FRUITLESS_RESTARTS = 8
+function M.restart(state, c)
+  if state.request_id then
+    storage.path_requests[state.request_id] = nil
+    results()[state.request_id] = nil
+  end
+  local stepped, fruitless, best = state.stepped, state.fruitless or 0, state.restart_best
+  reset(state, state.target, state.arrive_within)
+  state.fruitless, state.restart_best = fruitless, best
+  -- a walker that hasn't walked since its last start (one a runner keeps
+  -- aside, say) was not interrupted: nothing to count
+  if not (stepped and c) then return end
+  local pos = c.position
+  local d = math.sqrt(dist_sq(pos, state.target))
+  if best and d >= best - PROGRESS_MIN then
+    fruitless = fruitless + 1
+  else
+    best = d
+  end
+  state.fruitless, state.restart_best = fruitless, best
+  if fruitless > MAX_FRUITLESS_RESTARTS then
+    state.restart_failed = string.format("kept stepping out of fire or acid: the walk started over %d times without "
+      .. "getting closer than %.1f tiles to the target; at (%.1f, %.1f), still %.1f tiles from it",
+      fruitless, best, pos.x, pos.y, d)
+  end
 end
 
 -- Advance the walker one tick. Returns nil while moving, "arrived" once within
@@ -398,6 +444,7 @@ end
 
 function M.step(state, c, task_id)
   local pos = c.position
+  state.stepped = true
   if game.tick % 3600 == 0 then prune_results() end
 
   if dist_sq(pos, state.target) <= state.arrive_within * state.arrive_within then
@@ -424,6 +471,7 @@ function M.step(state, c, task_id)
       return "arrived"
     end
   end
+  if state.restart_failed then return fail(state, c, state.restart_failed) end
   if state.deadline and game.tick > state.deadline then
     local remaining = math.sqrt(dist_sq(pos, state.target))
     state.deadline = nil

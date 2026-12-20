@@ -386,6 +386,23 @@ local function prune_records()
   end
 end
 
+-- Every walker inside a job (its sub-states searched once each; game objects
+-- are userdata and not searched) starts over from where the character stands
+-- (walk.restart). c: the character, or nil without a body.
+local function restart_walkers(task, c)
+  local seen = {}
+  local function visit(t)
+    if seen[t] then return end
+    seen[t] = true
+    -- a walker's state carries this mark (walk.begin)
+    if t.walker == true and type(t.target) == "table" then return walk.restart(t, c) end
+    for _, v in pairs(t) do
+      if type(v) == "table" then visit(v) end
+    end
+  end
+  visit(task)
+end
+
 local function step_lane(name, l)
   local task = l.active
   if not task then
@@ -408,11 +425,22 @@ local function step_lane(name, l)
     finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard), true)
     return
   elseif guard == "hold" then
+    task._held = true
     return
   elseif type(guard) == "table" then
     -- the runner's tick is skipped: the framework says what it already did
     finish(task, guard.status, guard.detail, true)
     return
+  end
+  -- handed back after a hold: every walker in the job starts over from here,
+  -- so no clock that ran while it was held ends it (#108)
+  if task._held then
+    task._held = nil
+    local rok, rerr = pcall(restart_walkers, task, companion.get())
+    if not rok then
+      finish(task, "failed", "couldn't start the walk over after stepping out: " .. clean(rerr), true)
+      return
+    end
   end
 
   local ok, result = pcall(runners[task.type].tick, task)
