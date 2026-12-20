@@ -427,8 +427,9 @@ end
 -- unknown).
 local function refusal(c, s, v, from, dx, dy, len)
   -- enemies where they are now, measured from the fixed origin: one that
-  -- runs up lowers its own floor, the character drifting changes nothing
-  local foe, foe_d = nearest(v.enemies, s.enemy_origin or s.origin)
+  -- runs up lowers its own floor, the character drifting changes nothing.
+  -- An owner's anchor (s.enemy_origin, idle) adds the same rules measured
+  -- from it: a way has to pass both, never only the looser one.
   -- Each enemy's rule for this way, set from where the character stands:
   -- not below its floor (from the origin), or, already below it (it drifted,
   -- or the enemy ran up), only moving away (never closer than now). So our
@@ -440,12 +441,20 @@ local function refusal(c, s, v, from, dx, dy, len)
     end
     return { min = floor, strict = strict }
   end
-  local foe_rule = foe and rule(foe, foe_d - ENEMY_SLACK)
-  local rules = {}
-  for k, e in ipairs(v.enemies) do
-    local r, d_o = e.range + RANGE_MARGIN, dist(s.enemy_origin or s.origin, e)
-    -- out of its range at the origin: never into it; else its floor
-    if d_o > r then rules[k] = rule(e, r, true) else rules[k] = rule(e, d_o - ENEMY_SLACK) end
+  local checks = {} -- {enemy, rule}: the nearest one's floor first, then each one's own rule
+  local origins = { s.origin }
+  if s.enemy_origin and (s.enemy_origin.x ~= s.origin.x or s.enemy_origin.y ~= s.origin.y) then
+    origins[2] = s.enemy_origin
+  end
+  for _, o in ipairs(origins) do
+    local foe, foe_d = nearest(v.enemies, o)
+    if foe then checks[#checks + 1] = { foe, rule(foe, foe_d - ENEMY_SLACK) } end
+    for _, e in ipairs(v.enemies) do
+      local r, d_o = e.range + RANGE_MARGIN, dist(o, e)
+      -- out of its range at the origin: never into it; else its floor
+      if d_o > r then checks[#checks + 1] = { e, rule(e, r, true) }
+      else checks[#checks + 1] = { e, rule(e, d_o - ENEMY_SLACK) } end
+    end
   end
   local function breaks(d, ru) return (ru.strict and d <= ru.min) or (not ru.strict and d < ru.min) end
   -- our own entities on the tile of the character's centre right now, and a
@@ -463,9 +472,8 @@ local function refusal(c, s, v, from, dx, dy, len)
     -- enemies, over the whole way (the nearest point of each piece between
     -- samples): never closer to the nearest one, nor to any whose range
     -- reaches the origin; never into a range that doesn't
-    if foe and breaks(seg_dist(prev, p, foe), foe_rule) then return "enemy" end
-    for k, e in ipairs(v.enemies) do
-      if breaks(seg_dist(prev, p, e), rules[k]) then return "enemy" end
+    for _, ch in ipairs(checks) do
+      if breaks(seg_dist(prev, p, ch[1]), ch[2]) then return "enemy" end
     end
     prev = p
     -- fire: the ones the character is in only moving away, the others kept off
@@ -567,11 +575,11 @@ end
 --   st.count_out  set by the owner: count only step-outs that end out
 --              (see count_step); unset, every step-out counts when it starts
 --   st.keep_anchor  set by the owner: the first step of a fire episode keeps
---              its origin as st.anchor, and every later step measures enemies
---              against that anchor instead of its own origin (s.enemy_origin),
---              so repeated tries can't creep toward an enemy; the owner ends
---              the episode by clearing st.anchor. Unset (a job): every step
---              measures enemies against its own origin
+--              its origin as st.anchor, and every later step checks enemies
+--              against that anchor as well as against its own origin
+--              (s.enemy_origin), so repeated steps can't creep toward an
+--              enemy; the owner ends the episode by clearing st.anchor. Unset
+--              (a job): every step checks enemies against its own origin only
 -- M.new_state() makes an empty one. M.tick(st, c) returns nil (nothing to
 -- do), "hold" (stepping out: the owner doesn't act this tick) or an outcome:
 --   {outcome = "out", label, x, y, ticks, cap}: out of the fire, standing at
@@ -865,8 +873,10 @@ end
 --     no fire found) or the reason changes. It keeps trying silently,
 --     RETRY_TICKS apart, at once when the situation changes (situation());
 --   * enemies: one anchor per fire episode (st.keep_anchor), from the first
---     try that finds fire until a try finds none (or it drives, respawns or
---     a job takes over), so repeated tries can't creep toward an enemy;
+--     try that finds fire until no fire was found for ANCHOR_CALM_TICKS in a
+--     row (or it drives, respawns or a job takes over); every step checks
+--     enemies against the anchor and against its own origin, so repeated
+--     steps can't creep toward an enemy;
 --   * the events go to the companion's own ring (events.push_own, ADR 0003);
 --   * stopped on a rail out of the fire: reported once, without a retry
 --     promise (out of the fire there is nothing to retry; the agent moves it);
@@ -876,6 +886,9 @@ end
 --     and a new body starts fresh.
 -- No return: once out the companion stays where it stepped to.
 M.RETRY_TICKS = 60
+-- a fire episode (one enemy anchor) ends after this long with no fire under
+-- the companion; driving, a new body and a job end it at once
+M.ANCHOR_CALM_TICKS = 600
 
 local function idle_root()
   storage.step_out_idle = storage.step_out_idle or {}
@@ -952,7 +965,7 @@ local function refused(name, c, rec, r)
       .. "the reason changes or it gets out", name, r.detail)
   end
   pcall(events.push_own, "step_out_refused", text,
-    { companion = name, reason = r.kind, cause = r.cause, refusals = r.why, routine = r.kind ~= "on_rail" })
+    { companion = name, reason = r.kind, cause = r.cause, refusals = r.why })
 end
 
 local function out(name, rec, r)
@@ -972,7 +985,9 @@ local function out(name, rec, r)
     r.x, r.y), { companion = name, ticks = r.ticks, routine = true })
 end
 
--- One tick for the idle companion `name` with body c (nil: no body).
+-- One tick for the idle companion `name` with body c (nil: no body). Returns
+-- true when it made a full try (no fire found, or a step-out ended either
+-- way), false while a step is under way, nil while it waits.
 function M.idle(name, c)
   local root = idle_root()
   if c == nil then
@@ -997,13 +1012,20 @@ function M.idle(name, c)
   -- which reports it as an error (M.idle_error)
   local r = M.tick(rec.st, c)
   if r == nil then
-    -- no fire (or driving): the fire episode is over; a later refusal is news again
-    rec.reported, rec.st.anchor = nil, nil
-    return
+    -- no fire (or driving): a later refusal is news again. The fire episode
+    -- (its enemy anchor) ends once no fire was found for ANCHOR_CALM_TICKS
+    -- in a row, at once when it drives; a spitter spitting again within
+    -- that time doesn't start a new anchor where the last step ended.
+    rec.reported = nil
+    local okd, driving = pcall(function() return c.vehicle ~= nil end)
+    rec.calm_since = rec.calm_since or game.tick
+    if (okd and driving) or game.tick - rec.calm_since >= M.ANCHOR_CALM_TICKS then rec.st.anchor = nil end
+    return true
   end
-  if type(r) ~= "table" then return end
-  if r.outcome == "out" then return out(name, rec, r) end
-  return refused(name, c, rec, r)
+  rec.calm_since = nil
+  if type(r) ~= "table" then return false end
+  if r.outcome == "out" then out(name, rec, r) else refused(name, c, rec, r) end
+  return true
 end
 
 -- A job takes the companion (it has an active job or a queue): the whole
@@ -1012,9 +1034,11 @@ end
 -- job's own guard starts fresh. Interim rule until the handover (#107).
 function M.idle_drop(name, c)
   local rec = storage.step_out_idle and storage.step_out_idle[name]
-  if not rec then return end
-  M.release(rec.st, c)
-  storage.step_out_idle[name] = nil
+  if rec then
+    M.release(rec.st, c)
+    storage.step_out_idle[name] = nil
+  end
+  return true
 end
 
 -- tasks.on_tick caught an error in M.idle (path "idle") or M.idle_drop
@@ -1063,8 +1087,10 @@ function M.idle_waits(name)
   return e ~= nil and e.retry_at ~= nil and game.tick < e.retry_at
 end
 
--- The idle check (path "idle") or the drop ("drop") ran without an error: a
--- later error there is news.
+-- The idle check (path "idle") made a full try, or the drop ("drop") ran,
+-- without an error: a later error there is news. A tick that only held a
+-- step under way doesn't count (an error on the next tick of every step
+-- would be reported again and again).
 function M.idle_ok(name, path)
   local errs = storage.step_out_idle_errors and storage.step_out_idle_errors[name]
   if type(errs) == "table" and errs[path] then errs[path] = nil end

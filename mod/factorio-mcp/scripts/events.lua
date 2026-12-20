@@ -30,7 +30,8 @@ end
 -- results never blocks an attack. M.push_own puts other frequent events of
 -- one companion there too (the idle step-out's, #106). A full companion ring
 -- drops its oldest attacker event, else its oldest routine event (marked
--- `routine`), else its oldest event; a push always succeeds. Both stores
+-- `routine`: a plain idle step-out; refusals and summaries are said once and
+-- are not), else its oldest event; a push always succeeds. Both stores
 -- share the id counter; readers merge them by id (M.all). An older mod sees
 -- only the main ring.
 local function attacked_ring(ev, name)

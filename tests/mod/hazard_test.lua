@@ -2548,7 +2548,7 @@ do -- (r2-1) a new episode (no fire found in between) anchors afresh where it st
   run(60)
   check(out_of_acid(c.position) and #events_of("stepped_out") == 1, "anchor: first episode out")
   p1.valid = false
-  run(5) -- a try finds no fire: the episode is over
+  run(605) -- no fire found for 600 ticks in a row: the episode is over
   -- carried much closer to the spitter (a belt), then acid again; only north is open, which dips
   -- 0.2 toward the spitter: allowed against the new episode's start, not against the old one
   c.position = { x = 5.5, y = 0.5 }
@@ -2625,6 +2625,88 @@ do -- (r2-6) an error while a job drops the idle state says so, not "while idle"
   check(#all == 1 and has(all[1].text, "a job took over") and not has(all[1].text, "while idle")
     and status_of(id) == "done", "drop error: the text fits a companion with a job (" .. tostring(all[1] and all[1].text)
     .. ")")
+end
+
+do -- (r3-1) spits after every successful step-out: the anchor holds, no creep toward the worm
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local worm = ent({ name = "big-worm-turret", type = "turret", force = ef, position = { x = 5.5, y = -39.5 },
+    prototype = { attack_parameters = { range = 48 } } })
+  water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x > 0.4) end -- only east
+  idle_lane()
+  local d0 = dist({ x = 0.5, y = 0.5 }, worm.position)
+  local m0 = #moves + 1
+  local spits, still, prev = 0, 0, { x = c.position.x, y = c.position.y }
+  for _ = 1, 8000 do
+    run(1)
+    if dist(prev, c.position) < 1e-9 then still = still + 1 else still = 0 end
+    prev = { x = c.position.x, y = c.position.y }
+    -- out and standing for half a second: the spitter's next puddle lands right under it
+    if still >= 30 and out_of_acid(c.position) and spits < 40 then
+      acid(c.position.x, c.position.y)
+      spits, still = spits + 1, 0
+    end
+  end
+  check(spits >= 1 and #events_of("stepped_out") >= 1, "anchor across spits: it stepped out and was spat on again ("
+    .. spits .. ")")
+  local r = events_of("step_out_refused")[1]
+  check(r and has(r.text, "enemy "), "anchor across spits: the next step on toward the worm is refused ("
+    .. tostring(r and r.text) .. ")")
+  check(closest_to(worm.position, m0) >= d0 - 0.25 - 0.01, "anchor across spits: never more than 0.25 closer than "
+    .. "where the first spit hit it (" .. string.format("%.2f", d0 - closest_to(worm.position, m0)) .. " closer)")
+end
+
+do -- (r3-2) the anchor never loosens the step's own rule: an enemy near the current spot, far from the anchor
+  local _, _ = boxed_in() -- the episode's anchor: (0.5, 0.5)
+  ent({ name = "small-biter", type = "unit", force = ef, position = { x = 0.5, y = -5 },
+    prototype = { attack_parameters = { range = 1 } } }) -- the nearest enemy seen from the anchor
+  local e = ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 17.5, y = 0.5 },
+    prototype = { attack_parameters = { range = 1 } } }) -- far from the anchor, out of its range there
+  first_refusal()
+  -- still in the same episode: carried onto another puddle, 7 tiles from the spitter, only east open
+  c.position = { x = 10.5, y = 0.5 }
+  acid(10.5, 0.5)
+  water = function(p) return not (math.abs(p.y - 0.5) < 1e-6 and p.x >= 10.5 - 1e-6) end
+  local m0 = #moves + 1
+  run(60)
+  check(closest_to(e.position, m0) >= 7 - 0.25 - 1e-6, "anchor and own origin: never more than 0.25 closer to the "
+    .. "enemy nearest now (" .. string.format("%.2f", 7 - closest_to(e.position, m0)) .. " closer)")
+end
+
+do -- (r3-4) an error on the 2nd tick of every step is reported once
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  idle_lane()
+  local real, n = step_out.tick, 0
+  step_out.tick = function(st, body, sb)
+    n = n + 1
+    if n % 2 == 0 then error("__factorio-mcp__/scripts/actions/step_out.lua:700: second tick broke", 0) end
+    return real(st, body, sb)
+  end
+  run(400)
+  step_out.tick = real
+  local all = events_of("step_out_refused")
+  check(n >= 6 and #all == 1, "error mid-step: reported once (" .. #all .. " reports, " .. n .. " ticks tried)")
+end
+
+do -- (r3-5) non-routine events in the companion ring survive a flood of routine idle step-outs
+  reset(0.5, 0.5)
+  events.push_own("step_out_refused", "rail", { companion = "Tim", reason = "on_rail", cause = "step" })
+  events.push_own("step_out_refused", "error", { companion = "Tim", reason = "error", cause = "error" })
+  events.push_own("step_out_refused", "no way", { companion = "Tim", reason = "no_way", cause = "step" })
+  events.push_own("stepped_out", "summary", { companion = "Tim", capped = { count = 41, seconds = 50 } })
+  events.push("attacked", "ground", { companion = "Tim", ground = true })
+  for i = 1, 60 do events.push_own("stepped_out", "routine " .. i, { companion = "Tim", routine = true }) end
+  local seen = {}
+  for _, e in ipairs(events.all()) do seen[e.text] = true end
+  check(seen.rail and seen.error and seen["no way"] and seen.summary and seen.ground,
+    "ring: refusals, the cap summary and a ground attack outlive 60 routine step-outs")
+end
+
+do -- (r3-3) the idle path marks only plain step-outs routine: refusals and the cap summary are not
+  boxed_in()
+  local r = first_refusal(80) -- past the wait an earlier case's internal error left for this name
+  check(r and not r.routine, "routine: a refusal is not routine")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))

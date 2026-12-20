@@ -435,7 +435,8 @@ local function idle_call(fn, name, path)
   end
   local ok, err = pcall(fn, name, c)
   if ok then
-    pcall(step_out.idle_ok, name, path)
+    -- err is fn's result here: true after a full try (see step_out.idle)
+    if err == true then pcall(step_out.idle_ok, name, path) end
   else
     pcall(step_out.idle_error, name, c, err, path)
   end
