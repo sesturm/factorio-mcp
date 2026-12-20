@@ -2744,5 +2744,74 @@ do -- (r4-2) ground attacks never evict a refusal from the companion ring
     "ring: a refusal and the cap summary outlive 45 ground attacks")
 end
 
+do -- (cr-1) in and out of a vehicle during the refusal wait: the episode is over, the same refusal is news again
+  boxed_in()
+  local r = first_refusal()
+  local t1 = r and r.tick or game.tick
+  c.vehicle = { name = "car" }
+  run(3)
+  c.vehicle = nil
+  run(10)
+  check(game.tick < t1 + 60 and #events_of("step_out_refused") == 2,
+    "vehicle in the wait: the same refusal is reported again (" .. #events_of("step_out_refused") .. ")")
+end
+
+do -- (cr-1) in and out of a vehicle during the refusal wait: the old anchor is gone
+  boxed_in() -- anchor (0.5, 0.5)
+  ent({ name = "small-spitter", type = "unit", force = ef, position = { x = 20.5, y = -2 },
+    prototype = { attack_parameters = { range = 1 } } })
+  first_refusal()
+  c.vehicle = { name = "car" }
+  run(3)
+  c.vehicle = nil
+  -- carried closer to the spitter, acid again, only north open: 0.2 toward it from here
+  c.position = { x = 5.5, y = 0.5 }
+  water = function(p) return not (math.abs(p.x - 5.5) < 1e-6 and p.y <= 0.5 + 1e-6) end
+  acid(5.5, 0.5)
+  run(60)
+  check(out_of_acid(c.position) and c.position.y < 0, "vehicle in the wait: measured from the new episode, not the "
+    .. "old anchor (" .. tostring((events_of("step_out_refused")[2] or {}).text) .. ")")
+end
+
+-- an internal error on the next engine tick, then the engine as usual
+local function one_engine_error()
+  local real = step_out.tick
+  step_out.tick = function()
+    step_out.tick = real
+    error("__factorio-mcp__/scripts/actions/step_out.lua:700: once", 0)
+  end
+end
+
+do -- (cr-2) a new body within the error wait steps out at once
+  reset(0.5, 0.5)
+  idle_lane()
+  run(70) -- past any earlier case's wait
+  one_engine_error()
+  run(1)
+  local t_err = game.tick
+  check(#events_of("step_out_refused") == 1, "error wait: the error was reported")
+  c.unit_number = c.unit_number + 5000 -- respawned
+  acid(0.5, 0.5)
+  local m0 = #moves + 1
+  run(5)
+  check(moved_since(m0) and game.tick < t_err + 60, "error wait: the new body steps out at once")
+end
+
+do -- (cr-2) a job within the error wait: the idle check after it is not delayed
+  reset(0.5, 0.5)
+  idle_lane()
+  run(70)
+  one_engine_error()
+  run(1)
+  local t_err = game.tick
+  local id = enqueue({ type = "walk_to", target = { x = 0.5, y = 0.5 }, need = 1 })
+  run(2)
+  check(status_of(id) == "done", "error wait: the job ran")
+  acid(0.5, 0.5)
+  local m0 = #moves + 1
+  run(5)
+  check(moved_since(m0) and game.tick < t_err + 60, "error wait: after the job the idle check runs at once")
+end
+
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
 os.exit(failures == 0 and 0 or 1)

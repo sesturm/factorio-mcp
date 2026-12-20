@@ -430,7 +430,7 @@ end
 local function idle_call(fn, name, path)
   local c = companion.get(name)
   if path == "idle" then
-    local okw, waiting = pcall(step_out.idle_waits, name)
+    local okw, waiting = pcall(step_out.idle_waits, name, c)
     if okw and waiting then return end
   end
   local ok, err = pcall(fn, name, c)

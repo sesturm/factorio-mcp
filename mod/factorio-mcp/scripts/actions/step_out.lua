@@ -1001,6 +1001,13 @@ function M.idle(name, c)
     rec.st.count_out, rec.st.keep_anchor = true, true
     root[name] = rec
   end
+  -- driving ends the fire episode at once, also during the refusal wait
+  -- (changed() only looks at fire and hits): the anchor, the reported
+  -- reasons and the wait go, the engine below stands back for the driver
+  local okd, driving = pcall(function() return c.vehicle ~= nil end)
+  if okd and driving then
+    rec.st.anchor, rec.reported, rec.retry_at, rec.seen, rec.calm_since = nil, nil, nil, nil, nil
+  end
   if rec.retry_at then
     if game.tick < rec.retry_at then
       local okc, moved_on = pcall(changed, rec.seen, c)
@@ -1018,7 +1025,6 @@ function M.idle(name, c)
     -- again within that time (a felt hit lasts 30 ticks, so the fire
     -- flickers between spits) neither starts a new anchor where the last
     -- step ended nor makes the same refusal news again.
-    local okd, driving = pcall(function() return c.vehicle ~= nil end)
     rec.calm_since = rec.calm_since or game.tick
     if (okd and driving) or game.tick - rec.calm_since >= M.ANCHOR_CALM_TICKS then
       rec.st.anchor, rec.reported = nil, nil
@@ -1036,6 +1042,9 @@ end
 -- the reported reason, the cap note and the step window go too) and the
 -- job's own guard starts fresh. Interim rule until the handover (#107).
 function M.idle_drop(name, c)
+  -- the idle check's error wait and text belong to the idle state too
+  local errs = storage.step_out_idle_errors and storage.step_out_idle_errors[name]
+  if type(errs) == "table" then errs.idle = nil end
   local rec = storage.step_out_idle and storage.step_out_idle[name]
   if rec then
     M.release(rec.st, c)
@@ -1069,7 +1078,7 @@ function M.idle_error(name, c, err, path)
   local text = M.clean_error(err)
   local errs = errors_of(name)
   local last = errs[path]
-  errs[path] = { text = text, retry_at = path == "idle" and game.tick + M.RETRY_TICKS or nil }
+  errs[path] = { text = text, retry_at = path == "idle" and game.tick + M.RETRY_TICKS or nil, body = c and body_id(c) }
   if last and last.text == text then return end
   local msg
   if path == "drop" then
@@ -1083,11 +1092,18 @@ function M.idle_error(name, c, err, path)
   pcall(events.push_own, "step_out_refused", msg, { companion = name, reason = "error", cause = "error" })
 end
 
--- Is the idle check of `name` waiting after an internal error?
-function M.idle_waits(name)
+-- Is the idle check of `name` (body c) waiting after an internal error? The
+-- wait and the remembered text belong to the body that had the error: a new
+-- body (respawn) starts without them.
+function M.idle_waits(name, c)
   local errs = storage.step_out_idle_errors and storage.step_out_idle_errors[name]
   local e = type(errs) == "table" and errs.idle
-  return e ~= nil and e.retry_at ~= nil and game.tick < e.retry_at
+  if not e then return false end
+  if c and e.body ~= body_id(c) then
+    errs.idle = nil
+    return false
+  end
+  return e.retry_at ~= nil and game.tick < e.retry_at
 end
 
 -- The idle check (path "idle") made a full try, or the drop ("drop") ran,
