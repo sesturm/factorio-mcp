@@ -183,7 +183,8 @@ end
 -- way or already in, is never followed: it was planned from somewhere else.
 -- Bounded (A.3), per walk: a new start at least PROGRESS_MIN closer to the
 -- goal than closest_start (the beginning or the last such start) is progress
--- and clears both counts; one within the runner's reach counts nothing;
+-- and clears both counts (nothing else clears them); one within the
+-- runner's reach counts nothing;
 -- otherwise one after the walk had set off (followed a path or walked
 -- straight) since its last start is fruitless, one before that is waiting.
 -- One more than MAX_RESTARTS of either fails the walk at its next step.
@@ -200,7 +201,7 @@ local function restart(state, c)
   if not learned.closest_start or d <= learned.closest_start - PROGRESS_MIN then
     learned.closest_start, learned.fruitless, learned.waiting = d, 0, 0
   elseif set_off then
-    learned.fruitless, learned.waiting = (learned.fruitless or 0) + 1, 0
+    learned.fruitless = (learned.fruitless or 0) + 1
   else
     learned.waiting = (learned.waiting or 0) + 1
   end
@@ -240,7 +241,7 @@ function M.restart_all(task, c)
   end
 end
 
-local FRUITLESS_TEXT = "kept stepping out of fire or acid: the walk started over %d times since it last got closer, "
+local FRUITLESS_TEXT = "kept stepping out of fire or acid: the walk started over %d times after it had set off, "
   .. "and none of these starts was at least %.1f tiles closer to its goal than its closest earlier start"
 local WAITING_TEXT = "kept stepping out of fire or acid: the walk started over %d times, each time before it had set "
   .. "off toward its goal"

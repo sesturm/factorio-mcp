@@ -443,7 +443,7 @@ do -- the walk's bound after holds by the step-out guard (#108): skipped as unre
   local a, b, c = boiler(10, 0, 0), boiler(20, 0, 0), boiler(30, 0, 0)
   reset({ a, b, c }, { coal = 30 })
   unreachable["20,0"] = true
-  unreachable_why = "kept stepping out of fire or acid: the walk started over 9 times since it last got closer, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start"
+  unreachable_why = "kept stepping out of fire or acid: the walk started over 9 times after it had set off, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start"
   local r = run({ item = "coal", entity_name = "boiler", area = area(), count = 30 })
   check(r.status == "done" and has(r.detail, "unreachable (1): boiler (20.0, 0.0)"),
     "step-out bound: the target is skipped as unreachable (" .. tostring(r.detail) .. ")")

@@ -2344,7 +2344,7 @@ do -- 5b. bounded: pushed back each time it sets off, a single-target job fails,
   local on_tick, holds = acid_while_walking(20)
   run2_until_done(id, 20000, on_tick)
   local st, detail = status_of(id)
-  check(st == "failed" and detail == "couldn't get in range: kept stepping out of fire or acid: the walk started over 9 times since it last got closer, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start",
+  check(st == "failed" and detail == "couldn't get in range: kept stepping out of fire or acid: the walk started over 9 times after it had set off, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start",
     string.format("hold/bounded walk: the job fails after 9 fruitless new starts (%s, %d holds: %s)", st, holds(),
     tostring(detail)))
   check(holds() == 9, "hold/bounded walk: on the 9th, no later (" .. holds() .. ")")
@@ -2564,8 +2564,38 @@ do -- 14. a job over several targets skips the one it can't get in range of and 
   local on_tick, holds = acid_while_walking(9)
   run2_until_done(id, 20000, on_tick)
   local st, detail = status_of(id)
-  check(st == "done" and has(detail, "reached 1, skipped 1: couldn't get in range: kept stepping out of fire or acid: the walk started over 9 times since it last got closer, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start"),
+  check(st == "done" and has(detail, "reached 1, skipped 1: couldn't get in range: kept stepping out of fire or acid: the walk started over 9 times after it had set off, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start"),
     "hold/skip: the first target is skipped with the reason, the second reached (" .. tostring(detail) .. ")")
+end
+
+do -- 15. waiting and fruitless starts mixed: the walk fails at the 9th of one kind, a fruitless start doesn't clear the waiting count
+  reset2(0.5, 0.5)
+  spitter_east(70.5) -- every step out goes west, away from the goal
+  pf_delay = 60
+  local id = enqueue2({ type = "insert", target = { x = 30.5, y = 0.5 }, reach = 2 })
+  local fire, holds, back_at, back_tick = nil, 0, { x = 0.5, y = 0.5 }, game.tick
+  local s0 = stepped_count()
+  run2_until_done(id, 20000, function()
+    if fire and fire.valid then
+      if stepped_count() - s0 >= holds then -- handed back: out of it
+        fire.valid = false
+        back_at, back_tick = { x = c.position.x, y = c.position.y }, game.tick
+      end
+      return
+    end
+    -- odd holds while it still waits for its path, even ones after it set off
+    local waiting_turn = holds % 2 == 0
+    if (waiting_turn and game.tick - back_tick >= 10)
+      or (not waiting_turn and dist(c.position, back_at) >= 0.3) then
+      holds = holds + 1
+      fire = puddle(c.position.x, c.position.y)
+    end
+  end)
+  local st, detail = status_of(id)
+  check(st == "failed" and detail == "couldn't get in range: kept stepping out of fire or acid: the walk started "
+    .. "over 9 times, each time before it had set off toward its goal",
+    string.format("hold/mixed: fails at the 9th waiting start (%s, %d holds: %s)", st, holds, tostring(detail)))
+  check(holds == 17, "hold/mixed: 9 waiting and 8 fruitless starts, no more (" .. holds .. " holds)")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))

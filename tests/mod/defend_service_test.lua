@@ -800,7 +800,7 @@ do -- the walker's failure is named by a short fixed reason, never its raw text
     { why = nil, want = "no path" },
     { why = "something new (20.0, 0.0)", want = "walk failed" },
     -- the walk's bound after holds by the step-out guard (#108)
-    { why = "kept stepping out of fire or acid: the walk started over 9 times since it last got closer, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start", want = "kept stepping out of fire or acid" },
+    { why = "kept stepping out of fire or acid: the walk started over 9 times after it had set off, and none of these starts was at least 0.5 tiles closer to its goal than its closest earlier start", want = "kept stepping out of fire or acid" },
     { why = "kept stepping out of fire or acid: the walk started over 9 times, each time before it had set off toward its goal", want = "kept stepping out of fire or acid" },
   }
   for _, case in ipairs(cases) do
