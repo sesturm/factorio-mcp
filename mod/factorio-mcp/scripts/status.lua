@@ -8,6 +8,7 @@
 -- It is shown under each agent's camera window (/follow-cam, /follow-cams).
 -- Agents never read it back.
 local companion = require("scripts.companion")
+local walk = require("scripts.actions.walk")
 
 local M = {}
 
@@ -68,10 +69,12 @@ function M.activity(name)
     elseif t.item then s = string.format("waiting for %d %s", t.count or 1, tostring(t.item))
     else s = "waiting" end
   end
-  -- waiting for the engine pathfinder (any walker inside the job)
-  local w = t._walk or (t._approach and t._approach.walk) or (t._aside and t._aside.walk)
-  if w and (w.phase == "waiting" or w.phase == "retry_wait") and w.request_tick then
-    s = s .. string.format(", waiting for a path (%d s)", math.floor((game.tick - w.request_tick) / 60))
+  -- waiting for the engine pathfinder (walk_to's walk, a walk to reach or out of a footprint)
+  for _, w in ipairs(walk.each_walker(t, true)) do
+    if (w.phase == "waiting" or w.phase == "retry_wait") and w.request_tick then
+      s = s .. string.format(", waiting for a path (%d s)", math.floor((game.tick - w.request_tick) / 60))
+      break
+    end
   end
   if queued > 0 then s = s .. string.format(" (+%d queued)", queued) end
   return s

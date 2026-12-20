@@ -65,7 +65,9 @@ Model of the world:
 - Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
   drive_to, or follow_player while it walks) whose character stands in one first walks straight to a safe spot
   nearby, never more than 0.25 tiles closer to the nearest visible enemy or to one whose range reaches it, and
-  never into the range of another (enemies within about 68 tiles, ranges capped at 60), then goes on; it fails
+  never into the range of another (enemies within about 68 tiles, ranges capped at 60), then goes on (mod 0.5.0+: a held
+  job's walk starts over from where the character stands; a walk that keeps being stepped out fails with "kept stepping
+  out of fire or acid"); it fails
   with the reason when there is none or it is still in fire after 5 s (already out by then, it just stops there). A job steps out at most 40 times within 60 s, whatever put it in fire (one spitter on a waiting
   character makes about 20); the 41st step-out still happens, then the job fails and you decide. A character in a
   vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+).

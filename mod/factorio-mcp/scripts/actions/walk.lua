@@ -86,7 +86,7 @@ local function request_path(state, c, task_id)
     radius = math.max(state.arrive_within, 0.5),
     can_open_gates = true,
     entity_to_ignore = c,
-    path_resolution_modifier = state.coarse and -2 or 0, -- coarse: faster over long distances
+    path_resolution_modifier = state.learned.coarse and -2 or 0, -- coarse: faster over long distances
     -- the engine's path cache answers repeat trips fast; a re-path after
     -- getting stuck bypasses it to see new obstacles
     pathfind_flags = { cache = not state.no_cache, prefer_straight_paths = true },
@@ -140,18 +140,40 @@ local function prune_results()
   end
 end
 
--- (Re)initialize a walker. `state` must be a plain table stored on the task;
--- all fields are plain data. The first step() issues the pathfinder request.
-function M.begin(state, c, target, arrive_within)
-  -- Walking tasks take over from driving: hop out first.
-  pcall(function()
-    if c.driving then c.driving = false end
-  end)
+-- What a walk learned (see reset). A walk begun before #108 kept these
+-- fields on the state itself: they move into `learned` the first time it is
+-- needed, before anything reads or resets them; its counts of new starts
+-- begin fresh.
+local LEGACY_LEARNED = { "coarse", "escapes", "escape_failed", "escaped", "unread", "unread_note" }
+local function learned_of(state)
+  local learned = state.learned
+  if type(learned) ~= "table" then
+    learned = {}
+    for _, k in ipairs(LEGACY_LEARNED) do
+      learned[k] = state[k]
+      state[k] = nil
+    end
+    state.learned = learned
+  end
+  return learned
+end
+
+-- A fresh walk to target: no request, no path, no clocks. `learned` is what
+-- the walk found out so far and keeps across a new start after a hold
+-- (#108): whether it needs the coarse search, its escapes from buildings
+-- (bounded per walk) and the notes about them, its unread checks, and its
+-- new starts (closest_start, fruitless, waiting; see restart).
+-- in_reach_within: the distance at which the runner itself counts the goal
+-- as reached (approach: reach; fight and defend: range - 1), at least
+-- arrive_within.
+local function reset(state, target, arrive_within, in_reach_within, learned)
   for k in pairs(state) do
     state[k] = nil
   end
+  state.learned = learned or {}
   state.target = { x = target.x, y = target.y }
   state.arrive_within = math.max(tonumber(arrive_within) or 1.0, 0.1)
+  state.in_reach_within = math.max(tonumber(in_reach_within) or state.arrive_within, state.arrive_within)
   state.phase = "request"
   state.retries = 0
   state.requests = 0
@@ -159,13 +181,102 @@ function M.begin(state, c, target, arrive_within)
   state.deadline = nil -- set when the character starts moving (waiting for a path doesn't count)
 end
 
+-- (Re)initialize a walker. `state` must be a plain table stored on the task;
+-- all fields are plain data. The first step() issues the pathfinder request.
+-- A runner that keeps a walker in a new place in its task adds that place to
+-- WALKER_PLACES below, or the walk won't start over after a hold.
+function M.begin(state, c, target, arrive_within, in_reach_within)
+  -- Walking tasks take over from driving: hop out first.
+  pcall(function()
+    if c.driving then c.driving = false end
+  end)
+  reset(state, target, arrive_within, in_reach_within)
+  pcall(function() state.learned.closest_start = math.sqrt(dist_sq(c.position, state.target)) end)
+end
+
+-- After a hold in which the step-out guard walked the character out of fire
+-- (#108), the walk starts over from where the character stands: a new path
+-- request and new clocks (deadline, progress, off-course, stuck), as if it
+-- began here; what it learned stays. The old request's answer, still on its
+-- way or already in, is never followed: it was planned from somewhere else.
+-- Bounded (A.3), per walk: a new start at least PROGRESS_MIN closer to the
+-- goal than closest_start (the beginning or the last such start) is progress
+-- and clears both counts (nothing else clears them); one within the
+-- runner's reach counts nothing;
+-- otherwise one after the walk had set off (followed a path or walked
+-- straight) since its last start is fruitless, one before that is waiting.
+-- One more than MAX_RESTARTS of either fails the walk at its next step.
+-- A walk not stepped since its last start (kept aside) counts nothing.
+M.MAX_RESTARTS = 8
+local function restart(state, c)
+  M.forget(state)
+  local learned = learned_of(state)
+  local stepped, set_off = state.stepped_since_start, state.set_off_since_start
+  reset(state, state.target, state.arrive_within, state.in_reach_within, learned)
+  if not (stepped and c) then return end
+  local d = math.sqrt(dist_sq(c.position, state.target))
+  if d <= state.in_reach_within then return end
+  if not learned.closest_start or d <= learned.closest_start - PROGRESS_MIN then
+    learned.closest_start, learned.fruitless, learned.waiting = d, 0, 0
+  elseif set_off then
+    learned.fruitless = (learned.fruitless or 0) + 1
+  else
+    learned.waiting = (learned.waiting or 0) + 1
+  end
+end
+
+-- Where runners keep their walkers in a task: walk_to (exempt from the
+-- step-out guard, listed for the status line), approach.ensure and
+-- step_aside, fight (its walk and its retreat), defend_area, follow_player.
+-- Only these places are searched, so no client parameter is taken for a
+-- walker.
+-- `status`: the places the status line looks at for "waiting for a path";
+-- fight and defend keep their pursuit walk while they shoot, so theirs would
+-- claim a wait that isn't there.
+local WALKER_PLACES = { { "_walk", status = true }, { "_approach", "walk", status = true },
+  { "_aside", "walk", status = true }, { "_fight", "walk" }, { "_fight", "retreat" }, { "_def", "walk" },
+  { "_follow", "walk" } }
+local function is_walker(t)
+  return type(t) == "table" and type(t.phase) == "string"
+end
+
+-- The walkers inside a task, each once, in WALKER_PLACES order; with
+-- for_status only those at the status line's places.
+function M.each_walker(task, for_status)
+  local out, seen = {}, {}
+  for _, place in ipairs(WALKER_PLACES) do
+    local t = (place.status or not for_status) and task or nil
+    for _, key in ipairs(place) do t = type(t) == "table" and t[key] or nil end
+    if is_walker(t) and not seen[t] then
+      seen[t] = true
+      out[#out + 1] = t
+    end
+  end
+  return out
+end
+
+-- The step-out guard handed `task` back after walking the character out of
+-- fire: every walker in it starts over (restart above). c: the character,
+-- or nil without a body (nothing is counted then).
+function M.restart_all(task, c)
+  for _, w in ipairs(M.each_walker(task)) do
+    if type(w.target) == "table" then restart(w, c) end
+  end
+end
+
+local FRUITLESS_TEXT = "kept stepping out of fire or acid: the walk started over %d times after it had set off, "
+  .. "and none of these starts was at least %.1f tiles closer to its goal than its closest earlier start"
+local WAITING_TEXT = "kept stepping out of fire or acid: the walk started over %d times, each time before it had set "
+  .. "off toward its goal"
+
 -- Advance the walker one tick. Returns nil while moving, "arrived" once within
 -- arrive_within of the target, or {failed = "reason"} when it gives up.
 local function fail(state, c, reason)
   if state.request_id then storage.path_requests[state.request_id] = nil end
   c.walking_state = { walking = false }
-  if state.escape_failed then reason = reason .. " (before that: " .. state.escape_failed .. ")" end
-  if state.unread_note then reason = reason .. " (" .. state.unread_note .. ")" end
+  local learned = state.learned
+  if learned.escape_failed then reason = reason .. " (before that: " .. learned.escape_failed .. ")" end
+  if learned.unread_note then reason = reason .. " (" .. learned.unread_note .. ")" end
   return { failed = reason }
 end
 
@@ -183,8 +294,8 @@ end
 local COARSE_MIN_DIST = 40
 local function no_path(state, c, why, task_id, try_coarse)
   local d = math.sqrt(dist_sq(c.position, state.target))
-  if try_coarse and d > COARSE_MIN_DIST and not state.coarse then
-    state.coarse = true
+  if try_coarse and d > COARSE_MIN_DIST and not state.learned.coarse then
+    state.learned.coarse = true
     state.requests = 0
     request_path(state, c, task_id)
     return nil
@@ -305,9 +416,9 @@ local UNREAD_NOTE = "the check whether I stood against something couldn't be rea
 local OVERLAP_HALF = 0.2 - 0.01 -- really inside a box, not merely against it
 
 escape_needed = function(state, c)
-  if (state.escapes or 0) >= MAX_ESCAPES then return false end
+  if (state.learned.escapes or 0) >= MAX_ESCAPES then return false end
   local e = solid_at(c, c.position)
-  if e == UNKNOWN then return (state.unread or 0) < MAX_UNREAD_TICKS end
+  if e == UNKNOWN then return (state.learned.unread or 0) < MAX_UNREAD_TICKS end
   return e ~= nil
 end
 
@@ -328,8 +439,8 @@ end
 -- would have failed anyway; that failure then names the escape.
 give_up = function(state, c, why)
   state.escape = nil
-  state.escapes = MAX_ESCAPES
-  state.escape_failed = why
+  state.learned.escapes = MAX_ESCAPES
+  state.learned.escape_failed = why
   c.walking_state = { walking = false }
   state.phase = "request"
   return nil
@@ -353,19 +464,19 @@ local function escape(state, c)
   if not state.escape then
     local e = solid_at(c, c.position)
     if e == UNKNOWN then
-      state.unread = (state.unread or 0) + 1
-      if state.unread < MAX_UNREAD_TICKS then
+      state.learned.unread = (state.learned.unread or 0) + 1
+      if state.learned.unread < MAX_UNREAD_TICKS then
         c.walking_state = { walking = false }
         return "walking" -- stand and look again next tick
       end
-      state.unread_note = UNREAD_NOTE
+      state.learned.unread_note = UNREAD_NOTE
       e = nil
     end
     if not e then
       state.phase = "request"
       return nil
     end
-    state.escapes = (state.escapes or 0) + 1
+    state.learned.escapes = (state.learned.escapes or 0) + 1
     local what = describe(c, e)
     local spot = escape_spot(c, e)
     if not spot then
@@ -378,11 +489,11 @@ local function escape(state, c)
   local s = state.escape
   local gone = not (s.blocker and s.blocker.valid) -- taken down meanwhile
   if gone and solid_at(c, c.position) == nil then
-    state.escaped = string.format("%s I was stuck against was taken down meanwhile", s.what)
+    state.learned.escaped = string.format("%s I was stuck against was taken down meanwhile", s.what)
   elseif dist_sq(c.position, s.spot) <= ESCAPE_ARRIVE_SQ then
     -- there, give or take the last step: anything still touching is for the
     -- next check before the request (bounded by MAX_ESCAPES)
-    state.escaped = string.format("first stepped away from %s I was stuck against", s.what)
+    state.learned.escaped = string.format("first stepped away from %s I was stuck against", s.what)
   elseif game.tick < s.until_tick then
     c.walking_state = { walking = true, direction = direction_toward(c.position, s.spot) }
     return "walking"
@@ -398,6 +509,8 @@ end
 
 function M.step(state, c, task_id)
   local pos = c.position
+  learned_of(state)
+  state.stepped_since_start = true
   if game.tick % 3600 == 0 then prune_results() end
 
   if dist_sq(pos, state.target) <= state.arrive_within * state.arrive_within then
@@ -406,16 +519,16 @@ function M.step(state, c, task_id)
       -- every non-moving solid entity is checked for a real overlap (not
       -- just the first one touching), whatever order the scan returns
       local e = solid_at(c, pos, nil, OVERLAP_HALF)
-      if e == UNKNOWN and (state.unread or 0) + 1 < MAX_UNREAD_TICKS then
-        state.unread = (state.unread or 0) + 1
+      if e == UNKNOWN and (state.learned.unread or 0) + 1 < MAX_UNREAD_TICKS then
+        state.learned.unread = (state.learned.unread or 0) + 1
         c.walking_state = { walking = false }
         return nil -- look again next tick
       end
       state.inside_checked = true
       if e == UNKNOWN then
-        state.unread = (state.unread or 0) + 1
-        state.unread_note = UNREAD_NOTE
-      elseif e and (state.escapes or 0) < MAX_ESCAPES then
+        state.learned.unread = (state.learned.unread or 0) + 1
+        state.learned.unread_note = UNREAD_NOTE
+      elseif e and (state.learned.escapes or 0) < MAX_ESCAPES then
         state.phase = "escape"
       end
     end
@@ -423,6 +536,12 @@ function M.step(state, c, task_id)
       c.walking_state = { walking = false }
       return "arrived"
     end
+  end
+  local learned = state.learned
+  if (learned.fruitless or 0) > M.MAX_RESTARTS then
+    return fail(state, c, string.format(FRUITLESS_TEXT, learned.fruitless, PROGRESS_MIN))
+  elseif (learned.waiting or 0) > M.MAX_RESTARTS then
+    return fail(state, c, string.format(WAITING_TEXT, learned.waiting))
   end
   if state.deadline and game.tick > state.deadline then
     local remaining = math.sqrt(dist_sq(pos, state.target))
@@ -524,6 +643,8 @@ function M.step(state, c, task_id)
     return nil
   end
 
+  -- following/straight: the walk has set off (for counting new starts)
+  state.set_off_since_start = true
   -- following/straight: a deadline for the walk, from the distance left
   if not state.deadline then
     local d0 = math.sqrt(dist_sq(pos, state.target))
@@ -647,7 +768,7 @@ function M.tick(task)
   end
   local r = M.step(task._walk, c, task.id)
   if r == "arrived" then
-    local w = task._walk
+    local w = learned_of(task._walk)
     local note = (w.escaped and (" — " .. w.escaped) or "") .. (w.unread_note and (" — note: " .. w.unread_note) or "")
     if task._walk.blocked_goal then
       return { status = "done", detail = string.format(

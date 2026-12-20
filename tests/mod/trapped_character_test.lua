@@ -504,7 +504,7 @@ do
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
   run_walk(task, c, 1)
-  check(#requests == 1 and requests[1].start.x == 4.1 and task._walk.escaped == nil,
+  check(#requests == 1 and requests[1].start.x == 4.1 and task._walk.learned.escaped == nil,
     "no spot with a gap: no 'stepped clear' claim; the request goes out from where it stands")
   no_path_answer()
   local r = run_walk(task, c, 2)
@@ -530,7 +530,7 @@ do
   run_walk(task, c, 1)
   surface.find_non_colliding_position = real
   local st = requests[1] and requests[1].start
-  check(st and furnace_gap(st) > 0.2 and task._walk.escaped ~= nil, string.format(
+  check(st and furnace_gap(st) > 0.2 and task._walk.learned.escaped ~= nil, string.format(
     "nearest spots rejected: a spot farther out is found and the path starts clear (gap %.2f)", st and furnace_gap(st) or -1))
 end
 
@@ -579,7 +579,7 @@ do
   end
   check(held and r == nil and #requests == 1,
     "flush with a neighbour at the spot: no failure, the walk asks for its path ('" .. tostring(r and r.detail) .. "')")
-  check((task._walk.escapes or 0) >= 2,
+  check((task._walk.learned.escapes or 0) >= 2,
     "…and the new neighbour got its own escape check before that first request")
 end
 
@@ -592,10 +592,26 @@ do
   builder = c
   local task = { target = { x = 20.5, y = 4.5 } }
   walk.start(task)
-  task._walk.escapes = 3
+  task._walk.learned.escapes = 3
   game.tick = game.tick + 1
   walk.tick(task)
   check(#requests == 1 and requests[1].start.x == 4.1, "after 3 escapes in one walk no further escape is started")
+end
+
+-- 3g'. a walk begun before #108 keeps its escape count on the state itself: still bounded
+do
+  reset()
+  requests = {}
+  surface.create_entity({ name = "stone-furnace", position = { x = 3, y = 4 } })
+  local c = character("Builder", 4.1, 4)
+  builder = c
+  local task = { target = { x = 20.5, y = 4.5 } }
+  walk.start(task)
+  task._walk.learned = nil -- as the older mod left it
+  task._walk.escapes = 3
+  game.tick = game.tick + 1
+  walk.tick(task)
+  check(#requests == 1 and requests[1].start.x == 4.1, "old walk with 3 escapes: no further escape is started")
 end
 
 -- 3k. a spot whose surroundings can't be read is not taken as an escape target
