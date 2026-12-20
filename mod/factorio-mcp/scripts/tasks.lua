@@ -60,6 +60,18 @@ local runners = {
   set_train_stop = configure.set_train_stop,
 }
 
+-- The partial result of a started job ended from outside its own result,
+-- appended to the framework's detail when the runner can tell without acting
+-- (a read-only progress(task), see distribute).
+local function with_partial(task, detail)
+  local r = runners[task.type]
+  if r and r.progress then
+    local ok, done = pcall(r.progress, task)
+    if ok and type(done) == "string" and done ~= "" then return detail .. "; before that: " .. done end
+  end
+  return detail
+end
+
 -- One lane (queue + active) per companion; tasks in different lanes run in
 -- the same tick, so companions genuinely work in parallel.
 local function lane(name)
@@ -94,7 +106,10 @@ local function record(task, status, detail)
   }
 end
 
-local function finish(task, status, detail)
+-- `framework`: the detail is the framework's, not the runner's own result;
+-- a job that doesn't end done then gets its partial result (with_partial).
+local function finish(task, status, detail, framework)
+  if framework and status ~= "done" then detail = with_partial(task, detail or "") end
   if task._pick_note then detail = (detail or "") .. " — NOTE: " .. task._pick_note end
   -- a job that ends early undoes its engine-side work (e.g. queued crafts)
   if status ~= "done" then
@@ -378,15 +393,8 @@ local function step_lane(name, l)
   elseif guard == "hold" then
     return
   elseif type(guard) == "table" then
-    -- the runner's tick is skipped: say what it already did, when it can
-    -- tell without acting (a read-only progress(task), see distribute)
-    local detail = guard.detail
-    local r = runners[task.type]
-    if r and r.progress then
-      local okp, done = pcall(r.progress, task)
-      if okp and type(done) == "string" and done ~= "" then detail = detail .. "; before that: " .. done end
-    end
-    finish(task, guard.status, detail)
+    -- the runner's tick is skipped: the framework says what it already did
+    finish(task, guard.status, guard.detail, true)
     return
   end
 
