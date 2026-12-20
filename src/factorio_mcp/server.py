@@ -61,7 +61,7 @@ Model of the world:
   Attacks (mod 0.5.0+): at most one event per cause (damage type and cause) per 5 s, a new cause at once; at most
   4 attacker causes per 5 s, more are counted as "+N more causes not reported" on your next attack event; ground
   acid and fire are exempt from that cap. Result footers always show every retained job line and the non-attack events tagged with your character; the rest fills up to 20 lines (ground attacks,
-  then other events, then attacks) and the header says what was left out.
+  then other events, then step-outs of your character without a job, then attacks) and the header says what was left out.
 - Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
   drive_to, or follow_player while it walks) whose character stands in one first walks straight to a safe spot
   nearby, never more than 0.25 tiles closer to the nearest visible enemy or to one whose range reaches it, and
@@ -70,8 +70,9 @@ Model of the world:
   character makes about 20); the 41st step-out still happens, then the job fails and you decide. A character in a
   vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+). A character without a job
   steps out the same way, as no job (nothing in job_status): the event says "while idle"; with no allowed way it
-  stays and reports step_out_refused with the reason, tries again after 1 s or at once when the fire under it
-  changes, and it never walks back by itself (mod 0.5.0+; older mods leave an idle character standing).
+  stays, reports step_out_refused with the reason once (again only if the reason changes or after it got out) and
+  keeps trying every second; stopped on a rail it says so and you move it off. It never walks back by itself
+  (mod 0.5.0+; older mods leave an idle character standing).
 """
 
 # FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a

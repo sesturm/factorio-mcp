@@ -79,6 +79,7 @@ def test_instructions_say_idle_characters_step_out_too():
     assert "A character without a job steps out the same way" in flat
     assert '"while idle"' in flat and "step_out_refused" in flat
     assert "never walks back by itself" in flat
+    assert "with the reason once" in flat and "keeps trying every second" in flat
 
 
 def test_standing_in_a_fire_whose_position_is_unknown():
