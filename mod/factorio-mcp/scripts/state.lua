@@ -39,6 +39,9 @@ function M.init()
   -- "reply pending" notes of interrupted tool calls, per character (see
   -- scripts/pending.lua): { by_companion = { [name] = { notes = {...}, dropped = n } } }
   storage.pending = storage.pending or { by_companion = {} }
+  -- where ground fire (spitter acid) hit each character body lately (see
+  -- scripts/hazards.lua): { [unit_number] = { {tick, x, y, name}, ... } }
+  storage.hazard_hits = storage.hazard_hits or {}
 end
 
 return M

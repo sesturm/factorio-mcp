@@ -13,7 +13,7 @@ local M = {}
 local MAX_PLACES = 40
 local BELT_GAP = 1.5
 
-local BELT_TYPES = { "transport-belt", "underground-belt", "splitter", "loader", "loader-1x1", "linked-belt", "lane-splitter" }
+local BELT_TYPES = require("scripts.belt_types").LIST
 local CHEST_TYPES = { container = true, ["logistic-container"] = true, ["linked-container"] = true, ["infinity-container"] = true }
 local CRAFTER_TYPES = { ["assembling-machine"] = true, furnace = true, ["rocket-silo"] = true }
 local FUELED_TYPES = { ["mining-drill"] = true, boiler = true, reactor = true, furnace = true, ["assembling-machine"] = true,

@@ -540,12 +540,16 @@ local function advance(task, d, c)
   resplit(d, c)
 end
 
-local function report(d)
+local function report(d, interrupted)
   local requested = d.requested
+  local unvisited = 0
   if d.fill_to then
     -- the need as counted at each visit (plan-time need where never visited)
     requested = 0
-    for _, t in ipairs(d.targets) do requested = requested + t.want end
+    for _, t in ipairs(d.targets) do
+      requested = requested + t.want
+      if not (t.counted or t.got ~= nil) and t.want > 0 then unvisited = unvisited + 1 end
+    end
   end
   local short = requested - d.inserted
   local served, no_share = 0, 0
@@ -564,7 +568,9 @@ local function report(d)
     end
   end
   local parts = {}
-  local asked = d.fill_to and string.format("missing up to fill_to %d (counted at each visit)", d.fill_to)
+  local asked = d.fill_to and string.format("missing up to fill_to %d (counted at each visit%s)", d.fill_to,
+    unvisited > 0 and string.format("; %d target(s) not visited%s: their need is an estimate from the plan",
+      unvisited, interrupted and " yet" or "") or "")
     or "requested"
   local head = string.format("inserted %d of %d %s %s into %d of %d %s target(s); you held %d at the start",
     d.inserted, requested, d.item, asked, served, d.matched, d.label, d.held)
@@ -588,6 +594,14 @@ local function report(d)
   for _, s in ipairs(d.skipped) do if s.reason ~= "already at fill_to" then needed = true end end
   if d.inserted == 0 and needed then return { status = "failed", detail = detail } end
   return { status = "done", detail = detail }
+end
+
+-- What went out so far, for a job ended from outside its tick (the
+-- step-out guard); reads only. nil while nothing went in.
+function M.progress(task)
+  local d = task._d
+  if d and d.inserted > 0 then return report(d, true).detail end
+  return nil
 end
 
 local function skip(d, t, reason)
@@ -650,6 +664,7 @@ function M.tick(task)
         -- in reach: check again right now, then insert what the game takes
         local h
         inv, reason, h = recheck(d, t, c)
+        t.counted = true
         if reason == "already at fill_to" then t.want = 0 end
         local n = t.share
         if inv and d.fill_to then

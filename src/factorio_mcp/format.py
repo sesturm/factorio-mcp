@@ -28,6 +28,39 @@ def dir_name(d: int) -> str:
     return DIR_NAMES.get(d, f"direction {d}")
 
 
+def hazard_line(hz: dict[str, Any]) -> str:
+    """Damaging ground fire around the character (get_state "hazards", mod 0.5.0+)."""
+    radius = hz.get("radius", 8)
+    if hz.get("unreadable"):
+        return f"Ground fire within {radius} tiles: unknown ({hz['unreadable']})."
+    fires = as_list(hz.get("fires"))
+    n = int(hz.get("count", len(fires)) or 0)
+    # "acid" only when every fire is listed and is acid (the list is capped)
+    acid = bool(fires) and n == len(fires) and all("acid" in str(f.get("label", "")) for f in fires)
+    noun = ("acid puddle" if acid else "ground fire") + ("" if n == 1 else "s")
+    st = hz.get("standing_in")
+
+    def at(f: dict[str, Any]) -> str:
+        # a fire whose position couldn't be read gets no made-up coordinates
+        return "(position unknown)" if f.get("x") is None else f"at ({f.get('x')}, {f.get('y')})"
+
+    if st and st.get("felt"):
+        # hurt by a fire right here, no puddle centre close by (a fed puddle burns wide)
+        around = f"; {n} {noun} within {radius} tiles" if n else ""
+        return f"HAZARD: taking {st.get('label')} damage where you stand ({st.get('x')}, {st.get('y')}){around}."
+    if st:
+        return f"HAZARD: standing in {st.get('label')} {at(st)}; {n} {noun} within {radius} tiles."
+    unknown = int(hz.get("position_unknown") or 0)
+    near = next((f for f in fires if f.get("x") is not None), None)
+    head = f"{noun[0].upper()}{noun[1:]} within {radius} tiles: {n}"
+    if near is None:
+        return f"{head} (position unknown)."
+    where = f"{near.get('label')} {at(near)}"
+    if unknown:
+        return f"{head} ({unknown} at an unknown position; nearest known {hz.get('nearest_distance')} tiles, {where})."
+    return f"{head} (nearest {hz.get('nearest_distance')} tiles, {where})."
+
+
 def state(s: dict[str, Any]) -> str:
     lines: list[str] = []
     c = s.get("companion")
@@ -82,6 +115,9 @@ def state(s: dict[str, Any]) -> str:
                 bits.append(f"nearest {round(e['nearest_distance'])} tiles away")
             bits.append(f"{e.get('spawners', 0)} spawner(s) in view")
             lines.append("Enemies: " + ", ".join(bits) + ".")
+    hz = s.get("hazards")
+    if hz:
+        lines.append(hazard_line(hz))
     r = s.get("research")
     if r:
         lines.append(f"Researching {r['current']} ({round(r['progress'] * 100)}%).")

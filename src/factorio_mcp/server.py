@@ -58,6 +58,17 @@ Model of the world:
   show as '?' in scan_area. Enemies are only reported while visible. Walk goals must be explored or within the
   exploration radius of your character.
 - get_events / wait_for_events report your jobs finishing or failing, attacks on your character, research finished.
+  Attacks (mod 0.5.0+): at most one event per cause (damage type and cause) per 5 s, a new cause at once; at most
+  4 attacker causes per 5 s, more are counted as "+N more causes not reported" on your next attack event; ground
+  acid and fire are exempt from that cap. Result footers always show every retained job line and the non-attack events tagged with your character; the rest fills up to 20 lines (ground attacks,
+  then other events, then attacks) and the header says what was left out.
+- Spitter and worm acid and flames on the ground hurt. look_around shows them within 8 tiles; a job (not walk_to,
+  drive_to, or follow_player while it walks) whose character stands in one first walks straight to a safe spot
+  nearby, never more than 0.25 tiles closer to the nearest visible enemy or to one whose range reaches it, and
+  never into the range of another (enemies within about 68 tiles, ranges capped at 60), then goes on; it fails
+  with the reason when there is none or it is still in fire after 5 s (already out by then, it just stops there). A job steps out at most 40 times within 60 s, whatever put it in fire (one spitter on a waiting
+  character makes about 20); the 41st step-out still happens, then the job fails and you decide. A character in a
+  vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+).
 """
 
 # FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a

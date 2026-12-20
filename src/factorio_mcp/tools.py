@@ -374,6 +374,55 @@ def distribute_plan_text(plan: dict[str, Any], prefix: str = "Plan: ") -> str:
     return "\n".join(lines)
 
 
+FOOTER_EVENTS = 20
+
+
+def footer_class(e: dict[str, Any]) -> str:
+    """Footer priority of an event: "own" (job results, deaths, anything else of
+    the character's own that isn't an attack) is always shown; then "ground"
+    (attacks by acid or fire on the ground), "other" (force-wide events), and
+    "attacked" (attacks by an attacker)."""
+    kind = str(e.get("kind") or "")
+    if kind == "attacked":
+        return "ground" if e.get("ground") else "attacked"
+    if kind.startswith("job_") or kind == "died" or e.get("companion") is not None:
+        return "own"
+    return "other"
+
+
+FOOTER_FILL_ORDER = ("ground", "other", "attacked")
+
+
+def footer_events(
+    evs: list[dict[str, Any]], limit: int = FOOTER_EVENTS
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """The events the footer prints, in their original order, and how many were
+    left out per class: every "own" event always (a job result is never cut),
+    then the room left of `limit` filled class by class (ground, other,
+    attacked), newest first within each."""
+    classes = [footer_class(e) for e in evs]
+    keep = {i for i, c in enumerate(classes) if c == "own"}
+    room = max(limit - len(keep), 0)
+    for cls in FOOTER_FILL_ORDER:
+        for i in range(len(evs) - 1, -1, -1):
+            if room <= 0:
+                break
+            if classes[i] == cls:
+                keep.add(i)
+                room -= 1
+    left_out = {cls: 0 for cls in FOOTER_FILL_ORDER}
+    for i, c in enumerate(classes):
+        if i not in keep:
+            left_out[c] += 1
+    return [e for i, e in enumerate(evs) if i in keep], left_out
+
+
+def footer_left_out_text(left_out: dict[str, int]) -> str:
+    names = {"ground": "ground attack", "other": "other event", "attacked": "attack"}
+    parts = [f"{n} {names[c]} line{'s' if n != 1 else ''}" for c, n in left_out.items() if n]
+    return f" (left out: {', '.join(parts)})" if parts else ""
+
+
 def register(app: MCPServer, game: Game) -> None:
     async def inbox() -> str:
         """Unread chat (players and other agents) since this character's cursor, as a
@@ -389,8 +438,9 @@ def register(app: MCPServer, game: Game) -> None:
             failed = any(e.get("kind") == "job_failed" for e in evs)
             if failed:
                 game.new_queue()
-            more = f" (last 20 of {len(evs)})" if len(evs) > 20 else ""
-            out += f"\n\nEvents since your last call{more}:\n" + event_lines(evs[-20:])
+            shown, left_out = footer_events(evs)
+            more = footer_left_out_text(left_out)
+            out += f"\n\nEvents since your last call{more}:\n" + event_lines(shown)
             if failed:
                 out += "\n(Jobs queued after a failed job were cancelled. Your next job starts a new queue.)"
         if msgs:
@@ -571,7 +621,9 @@ def register(app: MCPServer, game: Game) -> None:
 
     @tool("Your character's position, inventory, equipment and jobs, plus what it knows around it: players and other "
           "agent characters in view, resource patches and trees on explored ground, your force's buildings with "
-          "status counts, visible enemies, research, power and top production.")
+          "status counts, visible enemies, research, power and top production. Mod 0.5.0+: damaging ground fire "
+          "(spitter or worm acid, flames) within 8 tiles, enemy puddles only while visible, and a HAZARD line when you "
+          "stand in it.")
     async def look_around(radius: Annotated[float, Field(ge=5, le=150, description="tiles, default 40")] = 40) -> str:
         return fmt.state(await game.call("get_state", {"radius": radius}))
 
@@ -1293,7 +1345,12 @@ def register(app: MCPServer, game: Game) -> None:
         return chat_lines(msgs[-50:]) if msgs else f"No new chat (last id {r.get('last_id')})."
 
     @tool("Events since your last read (or since since_id): your jobs finishing or failing, your character attacked "
-          "or killed, research finished, supply warnings of duties.")
+          "or killed, research finished, supply warnings of duties. Mod 0.5.0+: an attack names the damage type and "
+          "cause (\"taking acid damage from the ground (spitter acid)\", an unseen or unknown cause says so), at "
+          "most one event per cause (damage type and cause) per 5 s; a new cause gets its own event at once, read "
+          "or not; at most 4 attacker causes per 5 s, a further new attacker is dropped and counted as \"+N more causes not "
+          "reported\" on your next attack event (ground acid and fire are exempt from that cap); a job that stepped out of ground fire "
+          "reports \"moved out of ...\".")
     async def get_events(since_id: Annotated[int | None, Field(ge=0)] = None) -> str:
         b = await game.bridge()
         r = await b.read_events(since_id)

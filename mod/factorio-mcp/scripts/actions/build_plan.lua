@@ -292,11 +292,19 @@ M.insert_items = insert_items
 
 -- --------------------------------------------------------------- progress
 
-local function summary(task)
+-- `queued`: the job hasn't seen its crafts finish (they may have finished
+-- meanwhile; an ending job tries to cancel the rest, which needs inventory
+-- room), so their state is unknown
+local function summary(task, queued)
   local s = string.format("placed %d/%d", task._placed, #task.steps)
   if task._auto_crafted > 0 then
-    s = s .. string.format(" (prepared %d missing building item%s)",
-      task._auto_crafted, task._auto_crafted == 1 and "" or "s")
+    local n, plural = task._auto_crafted, task._auto_crafted ~= 1
+    if queued then
+      s = s .. string.format(" (%d building item%s %s queued for crafting to cover missing ones (state unknown when "
+        .. "the job ended))", n, plural and "s" or "", plural and "were" or "was")
+    else
+      s = s .. string.format(" (prepared %d building item%s for missing ones)", n, plural and "s" or "")
+    end
   end
   local f = task._failures
   if #f > 0 then
@@ -309,6 +317,21 @@ local function summary(task)
       s = s .. string.format("; … and %d more failures", #f - MAX_FAILURES_LISTED)
     end
   end
+  return s
+end
+
+-- What was done so far, for a job ended from outside its tick (the
+-- step-out guard): placed, prepared, trees and rocks cleared; reads only.
+-- nil while none of that happened.
+function M.progress(task)
+  if type(task._placed) ~= "number" or type(task._failures) ~= "table" then return nil end
+  local cleared = type(task._cleared) == "number" and task._cleared or 0
+  local prepared = type(task._auto_crafted) == "number" and task._auto_crafted or 0
+  if task._placed == 0 and #task._failures == 0 and cleared == 0 and prepared == 0 then return nil end
+  -- still waiting for its crafts: they are queued (M.stop tries to cancel
+  -- them when the guard ends the job, which needs inventory room)
+  local s = summary(task, task._waiting_for_crafts == true)
+  if cleared > 0 then s = s .. string.format("; cleared %d trees/rocks in the way", cleared) end
   return s
 end
 
