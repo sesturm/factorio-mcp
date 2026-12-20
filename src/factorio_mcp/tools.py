@@ -383,10 +383,13 @@ def footer_class(e: dict[str, Any]) -> str:
     (attacks by acid or fire on the ground), "other" (force-wide events), "idle"
     (step-outs of a character without a job: stepped_out without a job id and
     step_out_refused, up to 40 a minute, so they never outrank job results or
-    force-wide alerts), and "attacked" (attacks by an attacker)."""
+    force-wide alerts; a refusal the agent must act on, reason on_rail or
+    error, stays "own"), and "attacked" (attacks by an attacker)."""
     kind = str(e.get("kind") or "")
     if kind == "attacked":
         return "ground" if e.get("ground") else "attacked"
+    if kind == "step_out_refused" and e.get("reason") in ("on_rail", "error"):
+        return "own"  # the agent has to act: move it off the rail, or look at the error
     if kind == "step_out_refused" or (kind == "stepped_out" and e.get("job_id") is None):
         return "idle"
     if kind.startswith("job_") or kind == "died" or e.get("companion") is not None:

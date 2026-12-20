@@ -84,3 +84,15 @@ def test_header_names_idle_step_out_lines():
 
     assert footer_left_out_text({"ground": 0, "other": 0, "idle": 3, "attacked": 0}) == (
         " (left out: 3 idle step-out lines)")
+
+
+def test_refusals_that_need_action_stay_class_one():
+    from factorio_mcp.tools import footer_class
+
+    assert footer_class(ev(1, "step_out_refused", companion="Tim", reason="on_rail")) == "own"
+    assert footer_class(ev(2, "step_out_refused", companion="Tim", reason="error")) == "own"
+    assert footer_class(ev(3, "step_out_refused", companion="Tim", reason="no_way")) == "idle"
+    assert footer_class(ev(4, "stepped_out", companion="Tim")) == "idle"
+    evs = [ev(5, "step_out_refused", companion="Tim", reason="on_rail")] + [ev(i, "destroyed") for i in range(6, 40)]
+    shown, _ = footer_events(evs)
+    assert shown[0]["id"] == 5
