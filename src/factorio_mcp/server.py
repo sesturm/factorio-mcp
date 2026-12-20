@@ -71,7 +71,7 @@ Model of the world:
   vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+). A character without a job
   steps out the same way, as no job (nothing in job_status): the event says "while idle"; with no allowed way it
   stays and reports step_out_refused with the reason, tries again after 1 s or at once when the fire under it
-  changes, and it never walks back by itself.
+  changes, and it never walks back by itself (mod 0.5.0+; older mods leave an idle character standing).
 """
 
 # FACTORIO_MCP_INSTRUCTIONS=short: only the rules whose violation costs a
