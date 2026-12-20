@@ -428,7 +428,7 @@ end
 local function refusal(c, s, v, from, dx, dy, len)
   -- enemies where they are now, measured from the fixed origin: one that
   -- runs up lowers its own floor, the character drifting changes nothing
-  local foe, foe_d = nearest(v.enemies, s.origin)
+  local foe, foe_d = nearest(v.enemies, s.enemy_origin or s.origin)
   -- Each enemy's rule for this way, set from where the character stands:
   -- not below its floor (from the origin), or, already below it (it drifted,
   -- or the enemy ran up), only moving away (never closer than now). So our
@@ -443,7 +443,7 @@ local function refusal(c, s, v, from, dx, dy, len)
   local foe_rule = foe and rule(foe, foe_d - ENEMY_SLACK)
   local rules = {}
   for k, e in ipairs(v.enemies) do
-    local r, d_o = e.range + RANGE_MARGIN, dist(s.origin, e)
+    local r, d_o = e.range + RANGE_MARGIN, dist(s.enemy_origin or s.origin, e)
     -- out of its range at the origin: never into it; else its floor
     if d_o > r then rules[k] = rule(e, r, true) else rules[k] = rule(e, d_o - ENEMY_SLACK) end
   end
@@ -566,6 +566,12 @@ end
 --   st.unread  read failures in a row per kind (scan, route, rail)
 --   st.count_out  set by the owner: count only step-outs that end out
 --              (see count_step); unset, every step-out counts when it starts
+--   st.keep_anchor  set by the owner: the first step of a fire episode keeps
+--              its origin as st.anchor, and every later step measures enemies
+--              against that anchor instead of its own origin (s.enemy_origin),
+--              so repeated tries can't creep toward an enemy; the owner ends
+--              the episode by clearing st.anchor. Unset (a job): every step
+--              measures enemies against its own origin
 -- M.new_state() makes an empty one. M.tick(st, c) returns nil (nothing to
 -- do), "hold" (stepping out: the owner doesn't act this tick) or an outcome:
 --   {outcome = "out", label, x, y, ticks, cap}: out of the fire, standing at
@@ -786,6 +792,10 @@ function M.tick(st, c, stand_back)
     local origin = { x = c.position.x, y = c.position.y }
     s = { label = hazards.label(fire.name), origin = origin, started = game.tick,
       deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
+    if st.keep_anchor then
+      st.anchor = st.anchor or origin
+      s.enemy_origin = st.anchor
+    end
     -- one step-out too many in the window: this one still happens; the
     -- outcome carries the cap, the owner decides (a job ends, A.3)
     if not st.count_out then s.cap = count_step(st) end
@@ -844,16 +854,20 @@ end
 -- the state is the companion's, in storage.step_out_idle[name], never a job:
 -- nothing shows in job_status, no queue is blocked or cancelled.
 --   * out: stepped_out "<name> moved out of <fire> to (x, y) while idle"
---     (no job id). Only step-outs that end out count toward MAX_STEPS
+--     (no job id). Only step-outs that end out (off rails) count toward MAX_STEPS
 --     (st.count_out); at the mark one summary event (capped = {count,
 --     seconds}), then no single events until a step-out comes without the
 --     cap; it keeps stepping out either way (no job to end, A.3 holds per
 --     step: STEP_TICKS, MAX_REPICKS);
 --   * a failed step, or ground, route or rails unreadable: step_out_refused
---     with the reason, once: the same reason (kind and counts per kind) is
---     not reported again until the companion is out of the fire (a step-out,
---     or no fire found) or the reason changes. It keeps trying silently,
+--     with the reason, once: the same reason (cause and kind) is not
+--     reported again until the companion is out of the fire (a step-out, or
+--     no fire found) or the reason changes. It keeps trying silently,
 --     RETRY_TICKS apart, at once when the situation changes (situation());
+--   * enemies: one anchor per fire episode (st.keep_anchor), from the first
+--     try that finds fire until a try finds none (or it drives, respawns or
+--     a job takes over), so repeated tries can't creep toward an enemy;
+--   * the events go to the companion's own ring (events.push_own, ADR 0003);
 --   * stopped on a rail out of the fire: reported once, without a retry
 --     promise (out of the fire there is nothing to retry; the agent moves it);
 --   * a body or vehicle that can't be read: given up quietly (the engine held
@@ -914,11 +928,10 @@ function M.clean_error(err)
   return (tostring(err):gsub("^__[%w%-_]+__/[%w%-_/%.]+:%d+: ", ""))
 end
 
--- What makes two refusals the same reason: the kind and the counts per kind.
+-- What makes two refusals the same reason: cause and kind (the counts per
+-- kind flip as puddles and biters come and go; the text shows them anyway).
 local function reason_key(r)
-  local w = type(r.why) == "table" and r.why or {}
-  return string.format("%s|%s|%s|%s|%s|%s", tostring(r.cause), tostring(r.kind), tostring(w.fire), tostring(w.enemy),
-    tostring(w.blocked), tostring(w.unknown))
+  return tostring(r.cause) .. "|" .. tostring(r.kind)
 end
 
 local function refused(name, c, rec, r)
@@ -938,8 +951,8 @@ local function refused(name, c, rec, r)
     text = string.format("%s didn't step out while idle: %s; it keeps trying every second and reports again only if "
       .. "the reason changes or it gets out", name, r.detail)
   end
-  pcall(events.push, "step_out_refused", text,
-    { companion = name, reason = r.kind, cause = r.cause, refusals = r.why })
+  pcall(events.push_own, "step_out_refused", text,
+    { companion = name, reason = r.kind, cause = r.cause, refusals = r.why, routine = r.kind ~= "on_rail" })
 end
 
 local function out(name, rec, r)
@@ -947,7 +960,7 @@ local function out(name, rec, r)
   if r.cap then
     if rec.capped then return end
     rec.capped = true
-    pcall(events.push, "stepped_out", string.format("%s stood in %s again and again while idle: stepped out %d "
+    pcall(events.push_own, "stepped_out", string.format("%s stood in %s again and again while idle: stepped out %d "
       .. "times within %d s, now at (%.1f, %.1f); it keeps stepping out, and further step-outs are not reported one "
       .. "by one until fewer than %d fall within %d s", name, r.label, r.cap.count + 1, r.cap.seconds, r.x, r.y,
       M.MAX_STEPS, M.STEPS_WINDOW_TICKS / 60),
@@ -955,8 +968,8 @@ local function out(name, rec, r)
     return
   end
   rec.capped = nil
-  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f) while idle", name, r.label, r.x,
-    r.y), { companion = name, ticks = r.ticks })
+  pcall(events.push_own, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f) while idle", name, r.label,
+    r.x, r.y), { companion = name, ticks = r.ticks, routine = true })
 end
 
 -- One tick for the idle companion `name` with body c (nil: no body).
@@ -970,7 +983,7 @@ function M.idle(name, c)
   local rec = root[name]
   if not rec or rec.body ~= id then
     rec = { body = id, st = M.new_state() }
-    rec.st.count_out = true
+    rec.st.count_out, rec.st.keep_anchor = true, true
     root[name] = rec
   end
   if rec.retry_at then
@@ -980,12 +993,14 @@ function M.idle(name, c)
     end
     rec.retry_at, rec.seen = nil, nil
   end
-  local ok, r = pcall(M.tick, rec.st, c)
-  if not ok then
-    M.release(rec.st, c)
-    r = failure("unread", "scan", M.GROUND_UNREADABLE .. M.clean_error(r))
+  -- an error in the engine is no read failure: it goes up to tasks.on_tick,
+  -- which reports it as an error (M.idle_error)
+  local r = M.tick(rec.st, c)
+  if r == nil then
+    -- no fire (or driving): the fire episode is over; a later refusal is news again
+    rec.reported, rec.st.anchor = nil, nil
+    return
   end
-  if r == nil then rec.reported = nil return end -- no fire (or driving): a later refusal is news again
   if type(r) ~= "table" then return end
   if r.outcome == "out" then return out(name, rec, r) end
   return refused(name, c, rec, r)
@@ -1002,29 +1017,57 @@ function M.idle_drop(name, c)
   storage.step_out_idle[name] = nil
 end
 
--- tasks.on_tick caught an error in M.idle or M.idle_drop: the step under way
--- is released (the body stops, the idle state is dropped) and the error is
--- reported as step_out_refused (reason "error"), once per error text per
--- companion, so a lasting error can't flood the events. M.idle_ok clears it.
-function M.idle_error(name, c, err)
+-- tasks.on_tick caught an error in M.idle (path "idle") or M.idle_drop
+-- (path "drop"): the step under way is released (the body stops, the idle
+-- state is dropped) and the error is reported as step_out_refused (reason
+-- "error"), once per error text, path and companion, so a lasting error
+-- can't flood the events. After an error in the idle check the next one comes
+-- RETRY_TICKS later at the earliest (M.idle_waits). M.idle_ok clears it.
+local function errors_of(name)
+  storage.step_out_idle_errors = storage.step_out_idle_errors or {}
+  local e = storage.step_out_idle_errors[name]
+  if type(e) ~= "table" then
+    e = {}
+    storage.step_out_idle_errors[name] = e
+  end
+  return e
+end
+
+function M.idle_error(name, c, err, path)
   local root = idle_root()
   local rec = root[name]
   if rec then pcall(M.release, rec.st, c) end
   if c then stand(c) end
   root[name] = nil
   local text = M.clean_error(err)
-  storage.step_out_idle_errors = storage.step_out_idle_errors or {}
-  if storage.step_out_idle_errors[name] == text then return end
-  storage.step_out_idle_errors[name] = text
-  pcall(events.push, "step_out_refused", string.format("%s can't check for fire while idle, so it doesn't step out: "
-    .. "internal error: %s; reported once until it works again", name, text),
-    { companion = name, reason = "error", cause = "error" })
+  local errs = errors_of(name)
+  local last = errs[path]
+  errs[path] = { text = text, retry_at = path == "idle" and game.tick + M.RETRY_TICKS or nil }
+  if last and last.text == text then return end
+  local msg
+  if path == "drop" then
+    msg = string.format("%s: a job took over, but its idle step-out couldn't be dropped: internal error: %s; the "
+      .. "body was stopped and the job runs with its own step-out guard; reported again only after a different error "
+      .. "or a drop that worked", name, text)
+  else
+    msg = string.format("%s doesn't step out while idle: internal error in its fire check: %s; it tries again every "
+      .. "second and reports again only after a different error or a check that worked", name, text)
+  end
+  pcall(events.push_own, "step_out_refused", msg, { companion = name, reason = "error", cause = "error" })
 end
 
--- The idle check (or the drop) ran without an error: a later error is news.
-function M.idle_ok(name)
-  local errs = storage.step_out_idle_errors
-  if errs and errs[name] then errs[name] = nil end
+-- Is the idle check of `name` waiting after an internal error?
+function M.idle_waits(name)
+  local errs = storage.step_out_idle_errors and storage.step_out_idle_errors[name]
+  local e = type(errs) == "table" and errs.idle
+  return e ~= nil and e.retry_at ~= nil and game.tick < e.retry_at
+end
+
+-- The idle check (path "idle") or the drop ("drop") ran without an error: a
+-- later error there is news.
+function M.idle_ok(name, path)
+  local errs = storage.step_out_idle_errors and storage.step_out_idle_errors[name]
+  if type(errs) == "table" and errs[path] then errs[path] = nil end
 end
 
 -- The companion is retired: its idle state goes with it.

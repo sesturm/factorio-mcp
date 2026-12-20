@@ -425,14 +425,19 @@ end
 
 -- The idle step-out's entry points (#106): an error never stops the loop
 -- for the other companions and never vanishes either: the step is released
--- and the error reported once (step_out.idle_error).
-local function idle_call(fn, name)
+-- and the error reported once (step_out.idle_error); the idle check then
+-- waits a second before it runs again.
+local function idle_call(fn, name, path)
   local c = companion.get(name)
+  if path == "idle" then
+    local okw, waiting = pcall(step_out.idle_waits, name)
+    if okw and waiting then return end
+  end
   local ok, err = pcall(fn, name, c)
   if ok then
-    pcall(step_out.idle_ok, name)
+    pcall(step_out.idle_ok, name, path)
   else
-    pcall(step_out.idle_error, name, c, err)
+    pcall(step_out.idle_error, name, c, err, path)
   end
 end
 
@@ -450,7 +455,7 @@ function M.on_tick()
       companion.set_context(name)
       -- interim until #107 hands it over: a job drops an idle step-out under
       -- way, and its own guard starts fresh
-      idle_call(step_out.idle_drop, name)
+      idle_call(step_out.idle_drop, name, "drop")
       step_lane(name, l)
     end
   end
@@ -459,7 +464,7 @@ function M.on_tick()
   for _, name in ipairs(companion.names()) do
     if not busy[name] then
       companion.set_context(name)
-      idle_call(step_out.idle, name)
+      idle_call(step_out.idle, name, "idle")
     end
   end
   companion.set_context(nil)

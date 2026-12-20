@@ -27,10 +27,12 @@ end
 -- "attacked" events live in one ring per companion (attacked_by[name],
 -- MAX_ATTACKED each), apart from the main ring: a flood of attacks never
 -- pushes out a job result or another character's events, and a pile of job
--- results never blocks an attack. A full companion ring drops its oldest
--- attacker event, else its oldest event; a push always succeeds. Both
--- stores share the id counter; readers merge them by id (M.all). An older
--- mod sees only the main ring.
+-- results never blocks an attack. M.push_own puts other frequent events of
+-- one companion there too (the idle step-out's, #106). A full companion ring
+-- drops its oldest attacker event, else its oldest routine event (marked
+-- `routine`), else its oldest event; a push always succeeds. Both stores
+-- share the id counter; readers merge them by id (M.all). An older mod sees
+-- only the main ring.
 local function attacked_ring(ev, name)
   if type(ev.attacked_by) ~= "table" then ev.attacked_by = {} end
   local ring = ev.attacked_by[name]
@@ -41,21 +43,26 @@ local function attacked_ring(ev, name)
   return ring
 end
 
-function M.push(kind, text, extra)
+local function push(kind, text, extra, own)
   local ev = buffer()
   local e = { id = ev.next_id, tick = game.tick, kind = kind, text = text }
   if extra then
     for k, v in pairs(extra) do e[k] = v end
   end
   ev.next_id = ev.next_id + 1
-  if kind == "attacked" and e.companion ~= nil then
+  if (kind == "attacked" or own) and e.companion ~= nil then
     local ring = attacked_ring(ev, e.companion)
     while #ring >= MAX_ATTACKED do
-      local victim = 1
+      local victim
       for i, x in ipairs(ring) do
-        if not x.ground then victim = i break end
+        if x.kind == "attacked" and not x.ground then victim = i break end
       end
-      table.remove(ring, victim)
+      if not victim then
+        for i, x in ipairs(ring) do
+          if x.routine then victim = i break end
+        end
+      end
+      table.remove(ring, victim or 1)
     end
     ring[#ring + 1] = e
     return
@@ -65,6 +72,12 @@ function M.push(kind, text, extra)
     table.remove(ev.list, 1)
   end
 end
+
+function M.push(kind, text, extra) return push(kind, text, extra, false) end
+
+-- Into the companion's own ring (extra.companion names it), like "attacked":
+-- frequent events of one companion never evict the main ring's job results.
+function M.push_own(kind, text, extra) return push(kind, text, extra, true) end
 
 -- Every event in both stores, by id (oldest first).
 function M.all()
