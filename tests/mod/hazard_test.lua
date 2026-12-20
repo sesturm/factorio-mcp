@@ -265,6 +265,7 @@ runner.insert, runner.extract = runner, runner
 runner.set_chest_limit, runner.set_logistic_request, runner.set_inserter_filter, runner.set_train_stop =
   runner, runner, runner, runner
 package.loaded["scripts.actions.walk"] = runner -- the walk_to runner
+runner.restart_all = function() end -- the stub runners keep no walker states (#108)
 package.loaded["scripts.belts"] = { measure = runner }
 for _, m in ipairs({ "follow", "mine", "build", "craft", "transfer", "distribute", "refuel", "drive", "build_plan",
   "deconstruct", "fight", "configure", "defend", "build_blueprint", "wait_until", "say", "pickup", "repair",
@@ -2025,6 +2026,15 @@ package.loaded["scripts.tasks"] = nil
 package.loaded["scripts.actions.walk"] = nil
 package.loaded["scripts.actions.approach"] = nil
 package.loaded["scripts.actions.wait_until"] = nil
+package.loaded["scripts.actions.fight"] = nil
+package.loaded["scripts.actions.vehicle_fight"] = { in_vehicle = function() return nil end }
+package.loaded["scripts.equipment"] = package.loaded["scripts.equipment"] or {}
+package.loaded["scripts.equipment"].current_gun = function() return "pistol" end
+defines.inventory = defines.inventory or {}
+defines.inventory.character_ammo = 9
+defines.shooting.shooting_enemies = 1
+prototypes.item = prototypes.item or {}
+prototypes.item.pistol = { attack_parameters = { range = 15 } }
 package.loaded["scripts.vision"].check_walk_goal = function() end -- the goals here are explored
 package.loaded["scripts.items"] = package.loaded["scripts.items"] or {}
 _G.log = _G.log or function() end
@@ -2043,7 +2053,34 @@ local reach_runner = {
     return r
   end,
 }
-package.loaded["scripts.actions.transfer"] = { insert = reach_runner, extract = reach_runner }
+-- a job that keeps a walker aside (begun, never walked) and just counts its
+-- own ticks: done after `need` of them
+local aside_runner = {
+  start = function(t)
+    t._def = { walk = {} }
+    walk.begin(t._def.walk, package.loaded["scripts.companion"].get(), { x = 30.5, y = 0.5 }, 1)
+  end,
+  tick = function(t)
+    t.n = (t.n or 0) + 1
+    if t.n >= t.need then return { status = "done", detail = "did it" } end
+  end,
+}
+package.loaded["scripts.actions.transfer"] = { insert = reach_runner, extract = aside_runner }
+-- a job that walks to `goal` until within `within` (a short walk like
+-- step_aside's), done on arrival
+local near_runner = {
+  start = function(t)
+    t._aside = { walk = {} }
+    walk.begin(t._aside.walk, package.loaded["scripts.companion"].get(), t.goal, t.within)
+  end,
+  tick = function(t)
+    local r = walk.step(t._aside.walk, package.loaded["scripts.companion"].get(), t.id)
+    if r == "arrived" then return { status = "done", detail = "arrived" } end
+    if type(r) == "table" then return { status = "failed", detail = r.failed } end
+  end,
+}
+package.loaded["scripts.actions.build"] = { place = near_runner, rotate = runner, set_recipe = runner,
+  set_splitter = runner }
 storage.tasks = { next_id = 1, records = {}, by_companion = {}, failed_chains = {} }
 storage.path_requests, storage.path_results = {}, {}
 local tasks2 = require("scripts.tasks")
@@ -2052,16 +2089,21 @@ local pf_requests, pf_next, pf_delay, pf_plan = {}, 5000, 5, nil
 surface.request_path = function(spec)
   pf_next = pf_next + 1
   pf_requests[#pf_requests + 1] = { id = pf_next, n = #pf_requests + 1, due = game.tick + pf_delay,
-    start = { x = spec.start.x, y = spec.start.y }, goal = { x = spec.goal.x, y = spec.goal.y } }
+    start = { x = spec.start.x, y = spec.start.y }, goal = { x = spec.goal.x, y = spec.goal.y },
+    coarse = spec.path_resolution_modifier == -2 }
   return pf_next
 end
 local function deliver()
   for _, r in ipairs(pf_requests) do
     if not r.done and game.tick >= r.due then
       r.done = true
-      local pts = (pf_plan and pf_plan(r)) or { r.start, r.goal }
-      local path = {}
-      for k, p in ipairs(pts) do path[k] = { position = { x = p.x, y = p.y } } end
+      local pts = { r.start, r.goal }
+      if pf_plan then pts = pf_plan(r) end
+      local path -- false from the plan: the pathfinder found no path
+      if pts then
+        path = {}
+        for k, p in ipairs(pts) do path[k] = { position = { x = p.x, y = p.y } } end
+      end
       walk.on_path_finished({ id = r.id, path = path })
     end
   end
@@ -2122,7 +2164,7 @@ do -- control: without a hold the detour is walked within the deadline
   pf_plan = detour
   local id = enqueue2({ type = "insert", target = { x = 10.5, y = 0.5 }, reach = 2 })
   local t_move
-  local ticks = run2_until_done(id, 4000, function()
+  run2_until_done(id, 4000, function()
     if not t_move and (c.position.x ~= 0.5 or c.position.y ~= 0.5) then t_move = game.tick - 1 end
   end)
   local walked = game.tick - (t_move or game.tick)
@@ -2137,7 +2179,7 @@ do -- 1. a held job whose old walk deadline would have expired re-paths and arri
   reset2(0.5, 0.5)
   pf_plan = detour
   local id = enqueue2({ type = "insert", target = { x = 10.5, y = 0.5 }, reach = 2 })
-  local t_move, fire, handed_back
+  local t_move, fire, handed_back, back_at
   local s0 = stepped_count()
   run2_until_done(id, 5000, function()
     if not t_move and (c.position.x ~= 0.5 or c.position.y ~= 0.5) then t_move = game.tick - 1 end
@@ -2148,6 +2190,7 @@ do -- 1. a held job whose old walk deadline would have expired re-paths and arri
     if fire and fire.valid and stepped_count() > s0 then
       fire.valid = false -- the acid is gone once it is out
       handed_back = game.tick
+      back_at = { x = c.position.x, y = c.position.y }
     end
   end)
   local st, detail = status_of(id)
@@ -2155,9 +2198,9 @@ do -- 1. a held job whose old walk deadline would have expired re-paths and arri
     "hold/approach 1: the hold lasted past the old walk deadline")
   check(st == "done", "hold/approach 1: the job doesn't fail on the old deadline, it arrives ("
     .. tostring(detail) .. ")")
-  check(#pf_requests >= 2 and pf_requests[#pf_requests].start.x == pf_requests[#pf_requests].start.x
-    and dist(pf_requests[#pf_requests].start, { x = 0.5, y = 0.5 }) > 1,
-    "hold/approach 1: after the hold it asked for a new path from where it stood")
+  local fresh = pf_requests[#pf_requests]
+  check(#pf_requests == 2 and back_at and fresh.start.x == back_at.x and fresh.start.y == back_at.y,
+    "hold/approach 1: after the hold it asked for one new path, from where the step out ended")
 end
 
 do -- 2. a 6-tile escape doesn't count as walking off course (twice in one approach)
@@ -2165,7 +2208,6 @@ do -- 2. a 6-tile escape doesn't count as walking off course (twice in one appro
   spitter_east(70.5)
   local id = enqueue2({ type = "insert", target = { x = 30.5, y = 0.5 }, reach = 2 })
   local fires, s0 = {}, stepped_count()
-  local min_x_after = math.huge
   run2_until_done(id, 6000, function()
     local n = #fires
     if (n == 0 and c.position.x >= 5.5) or (n == 1 and not fires[1].valid and c.position.x >= 10.5) then
@@ -2248,10 +2290,163 @@ do -- 5. bounded: acid every 2.5 s on a companion that waits for slow paths ends
   local st, detail = status_of(id)
   check(st == "failed", string.format("hold/bounded: repeated holds still end the job (%s after %d ticks, %d step-outs)",
     st, ticks, stepped_count() - s0))
-  check(has(detail, "couldn't get in range: kept stepping out of fire or acid"),
+  check(has(detail, "couldn't get in range: kept stepping out of fire or acid: the walk started over 9 times in a "
+    .. "row and no new start was at least 0.5 tiles closer to its goal than its walk's closest earlier start; at ("),
     "hold/bounded: the reason names the step-outs (" .. tostring(detail) .. ")")
   check(not has(detail, "again and again"), "hold/bounded: not the step-out cap (fewer than 40 a minute)")
   check(dist(c.position, { x = 30.5, y = 0.5 }) > 2, "hold/bounded: it really is out of reach")
+end
+
+do -- 6. holds that only wait on an unreadable check (nothing moved) don't start the walk over
+  reset2(0.5, 0.5)
+  pf_delay = 400
+  local id = enqueue2({ type = "insert", target = { x = 20.5, y = 0.5 }, reach = 2 })
+  run2(1)
+  for _ = 1, 12 do
+    run2(20)
+    scan_breaks = true -- the ground can't be read: the guard holds the job (at most 3 ticks)
+    run2(2)
+    scan_breaks = false
+  end
+  local st, detail = status_of(id)
+  check(st == "pending", "hold/unread: 12 short unread holds don't end the job (" .. tostring(detail) .. ")")
+  run2_until_done(id, 3000)
+  st, detail = status_of(id)
+  check(st == "done", "hold/unread: the job arrives (" .. tostring(detail) .. ")")
+  check(#pf_requests == 1, "hold/unread: the path asked for before the holds is kept (" .. #pf_requests .. " requests)")
+end
+
+do -- 7. a walk that needed the coarse search keeps searching coarse after a hold
+  reset2(0.5, 0.5)
+  pf_plan = function(r)
+    if r.n == 1 then return false end -- the fine search finds nothing over this distance
+    return { r.start, r.goal }
+  end
+  local id = enqueue2({ type = "insert", target = { x = 60.5, y = 0.5 }, reach = 2 })
+  for _ = 1, 50 do
+    run2(1)
+    if #pf_requests >= 2 then break end
+  end
+  check(#pf_requests == 2 and pf_requests[2].coarse, "hold/coarse: after 'no path' it searches coarse")
+  local fire = puddle(c.position.x, c.position.y)
+  local s0 = stepped_count()
+  run2_until_done(id, 4000, function()
+    if fire.valid and stepped_count() > s0 then fire.valid = false end
+  end)
+  local st, detail = status_of(id)
+  check(#pf_requests == 3 and pf_requests[3].coarse, "hold/coarse: the new start after the hold searches coarse "
+    .. "again (" .. #pf_requests .. " requests)")
+  check(st == "done", "hold/coarse: and the job arrives (" .. tostring(detail) .. ")")
+end
+
+-- a gun with ammo for fight
+local function armed()
+  c.get_inventory = function() return { { valid_for_read = true, count = 50 } } end
+end
+local function biter(x, y)
+  return ent({ name = "small-biter", type = "unit", force = ef, position = { x = x, y = y },
+    prototype = { attack_parameters = { range = 1 } } })
+end
+
+do -- 8. fight's walk starts over after a hold: the path planned from the acid is not followed
+  reset2(0.5, 0.5)
+  armed()
+  local b = biter(25.5, 0.5)
+  pf_delay = 8
+  pf_plan = function(r)
+    if r.n == 1 then return { r.start, { x = r.start.x, y = r.start.y - 10 }, r.goal } end
+    return { r.start, r.goal }
+  end
+  local id = enqueue2({ type = "fight", radius = 30 })
+  run2(1) -- fight's walk asks for its first path
+  local first = pf_requests[1]
+  local fire = puddle(c.position.x, c.position.y)
+  local s0 = stepped_count()
+  local back_y, min_y
+  local in_range = false
+  for _ = 1, 1500 do
+    run2(1)
+    if fire.valid and stepped_count() > s0 then
+      fire.valid = false
+      back_y = c.position.y
+      min_y = back_y
+    end
+    if back_y then min_y = math.min(min_y, c.position.y) end
+    if dist(c.position, b.position) <= 14 then in_range = true break end
+  end
+  check(first ~= nil and first.done and back_y ~= nil, "hold/fight: the first answer arrived during the hold")
+  check(back_y and min_y >= back_y - 1, "hold/fight: the path planned from the acid is not followed")
+  check(#pf_requests >= 2 and in_range, "hold/fight: a new path, and the companion gets in gun range ("
+    .. #pf_requests .. " requests)")
+  tasks2.cancel({ task_id = id })
+end
+
+do -- 9. bounded for fight: a re-picked target doesn't start the count over
+  reset2(0.5, 0.5)
+  armed()
+  spitter_east(70.5)
+  biter(18.5, 0.5)
+  pf_delay = 50
+  pf_plan = function() return false end -- no path to it: fight drops the target and picks it again
+  local id = enqueue2({ type = "fight" })
+  local fire
+  local ticks = run2_until_done(id, 6000, function(i)
+    if i % 150 == 0 then
+      if fire then fire.valid = false end
+      fire = puddle(c.position.x, c.position.y)
+    end
+  end)
+  local st, detail = status_of(id)
+  check(st == "failed" and has(detail, "couldn't get in range: kept stepping out of fire or acid: the walk started "
+    .. "over 9 times in a row"), string.format("hold/fight bounded: the fight ends with the reason (%s after %d "
+    .. "ticks: %s)", st, ticks, tostring(detail)))
+  check(#pf_requests > 9, "hold/fight bounded: fight picked its target again and again (" .. #pf_requests .. ")")
+  if st == "pending" then tasks2.cancel({ task_id = id }) end
+end
+
+do -- 10. the 9th fruitless start doesn't fail a job whose walk already stands within reach
+  -- Its goal is 3.27 tiles off, reach 3.23: out of reach where it starts.
+  -- Eight step-outs north and south (out of reach, no closer), then one west:
+  -- 3.20 tiles off, within reach but not 0.5 closer than the start.
+  reset2(0.5, 0.5)
+  local sp = spitter_east(40.5)
+  pf_delay = 200 -- it never walks between the holds
+  local id = enqueue2({ type = "place", goal = { x = -0.8, y = 3.5 }, within = 3.23 })
+  local fire
+  local holds = 0
+  run2_until_done(id, 3000, function(i)
+    if i % 150 == 0 and holds < 9 then
+      if fire then fire.valid = false end
+      holds = holds + 1
+      if holds == 9 then
+        sp.position = { x = 40.5, y = 0.5 } -- the way out goes west
+      else
+        sp.position = { x = 0.5, y = holds % 2 == 1 and 40.5 or -39.5 } -- north, then south
+      end
+      fire = puddle(c.position.x, c.position.y)
+    end
+  end)
+  local st, detail = status_of(id)
+  check(holds == 9 and stepped_count() >= 9 and math.abs(c.position.x + 1.9) < 0.01 and math.abs(c.position.y - 0.5) < 0.01,
+    string.format("hold/in reach: nine step-outs, the last one west (%d, at %.2f, %.2f)", stepped_count(),
+      c.position.x, c.position.y))
+  check(st == "done", "hold/in reach: the job is done, not failed (" .. tostring(detail) .. ")")
+end
+
+do -- 11. a walker a job keeps aside (begun, not walked) starts over but isn't counted
+  reset2(0.5, 0.5)
+  spitter_east(70.5)
+  local id = enqueue2({ type = "extract", need = 600 })
+  local fire
+  run2_until_done(id, 3000, function(i)
+    if i % 40 == 0 and i <= 480 then
+      if fire then fire.valid = false end
+      fire = puddle(c.position.x, c.position.y)
+    end
+  end)
+  local st, detail = status_of(id)
+  check(stepped_count() >= 12, "hold/aside: twelve step-outs (" .. stepped_count() .. ")")
+  check(st == "done", "hold/aside: the job isn't ended by a walker it never walked (" .. tostring(detail) .. ")")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))

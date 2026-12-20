@@ -806,6 +806,12 @@ function M.stop(task)
   M.release(st, st.step and companion.get() or nil)
 end
 
+-- Is a step-out under way in the job (not just a hold on a check that
+-- couldn't be read)? For the task loop (#108).
+function M.stepping(task)
+  return type(task._step_out) == "table" and task._step_out.step ~= nil
+end
+
 -- Returns nil (run the job's tick), "hold" (the character is stepping out;
 -- skip the runner this tick) or {status = "failed", detail = ...}.
 function M.guard(task, c)

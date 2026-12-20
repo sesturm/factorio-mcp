@@ -112,7 +112,6 @@ local WALK_REASONS = {
   { "got stuck at", "blocked" },
   { "the pathfinder found no path", "no path" },
   { "the pathfinder's path didn't lead to the goal", "no path" },
-  { "kept stepping out of fire or acid", "kept stepping out of fire" },
 }
 local function walk_reason(text)
   if type(text) ~= "string" then return "walk failed" end
