@@ -31,7 +31,8 @@ end
 -- one companion there too (the idle step-out's, #106). A full companion ring
 -- drops its oldest attacker event, else its oldest routine event (marked
 -- `routine`: a plain idle step-out; refusals and summaries are said once and
--- are not), else its oldest event; a push always succeeds. Both stores
+-- are not), else its oldest ground attack, else its oldest event; a push
+-- always succeeds. Both stores
 -- share the id counter; readers merge them by id (M.all). An older mod sees
 -- only the main ring.
 local function attacked_ring(ev, name)
@@ -61,6 +62,11 @@ local function push(kind, text, extra, own)
       if not victim then
         for i, x in ipairs(ring) do
           if x.routine then victim = i break end
+        end
+      end
+      if not victim then
+        for i, x in ipairs(ring) do
+          if x.kind == "attacked" then victim = i break end
         end
       end
       table.remove(ring, victim or 1)

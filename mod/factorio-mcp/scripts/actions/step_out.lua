@@ -869,8 +869,8 @@ end
 --     step: STEP_TICKS, MAX_REPICKS);
 --   * a failed step, or ground, route or rails unreadable: step_out_refused
 --     with the reason, once: the same reason (cause and kind) is not
---     reported again until the companion is out of the fire (a step-out, or
---     no fire found) or the reason changes. It keeps trying silently,
+--     reported again until the reason changes, a step-out ended out, it
+--     drives, or no fire was found for ANCHOR_CALM_TICKS in a row. It keeps trying silently,
 --     RETRY_TICKS apart, at once when the situation changes (situation());
 --   * enemies: one anchor per fire episode (st.keep_anchor), from the first
 --     try that finds fire until no fire was found for ANCHOR_CALM_TICKS in a
@@ -962,7 +962,7 @@ local function refused(name, c, rec, r)
       .. "and won't move by itself: move it off the rail", name, r.detail)
   else
     text = string.format("%s didn't step out while idle: %s; it keeps trying every second and reports again only if "
-      .. "the reason changes or it gets out", name, r.detail)
+      .. "the reason changes, after it got out, or after 10 s clear of fire", name, r.detail)
   end
   pcall(events.push_own, "step_out_refused", text,
     { companion = name, reason = r.kind, cause = r.cause, refusals = r.why })
@@ -1012,14 +1012,17 @@ function M.idle(name, c)
   -- which reports it as an error (M.idle_error)
   local r = M.tick(rec.st, c)
   if r == nil then
-    -- no fire (or driving): a later refusal is news again. The fire episode
-    -- (its enemy anchor) ends once no fire was found for ANCHOR_CALM_TICKS
-    -- in a row, at once when it drives; a spitter spitting again within
-    -- that time doesn't start a new anchor where the last step ended.
-    rec.reported = nil
+    -- no fire (or driving). The fire episode (its enemy anchor, and the
+    -- reasons already reported) ends once no fire was found for
+    -- ANCHOR_CALM_TICKS in a row, at once when it drives: a spitter spitting
+    -- again within that time (a felt hit lasts 30 ticks, so the fire
+    -- flickers between spits) neither starts a new anchor where the last
+    -- step ended nor makes the same refusal news again.
     local okd, driving = pcall(function() return c.vehicle ~= nil end)
     rec.calm_since = rec.calm_since or game.tick
-    if (okd and driving) or game.tick - rec.calm_since >= M.ANCHOR_CALM_TICKS then rec.st.anchor = nil end
+    if (okd and driving) or game.tick - rec.calm_since >= M.ANCHOR_CALM_TICKS then
+      rec.st.anchor, rec.reported = nil, nil
+    end
     return true
   end
   rec.calm_since = nil

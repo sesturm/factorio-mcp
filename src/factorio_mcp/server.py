@@ -71,7 +71,8 @@ Model of the world:
   character makes about 20); the 41st step-out still happens, then the job fails and you decide. A character in a
   vehicle doesn't step out, nor does a fight at low health (it retreats) (mod 0.5.0+). A character without a job
   steps out the same way, as no job (nothing in job_status): the event says "while idle"; with no allowed way it
-  stays, reports step_out_refused with the reason once (again only if the reason changes or after it got out) and
+  stays, reports step_out_refused with the reason once (again only if the reason changes, after it got out, or after
+  10 s clear of fire) and
   keeps trying every second; stopped on a rail it says so and you move it off. It never walks back by itself
   (mod 0.5.0+; older mods leave an idle character standing).
 """

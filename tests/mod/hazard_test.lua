@@ -2113,7 +2113,7 @@ do -- (4) no way out: step_out_refused with a reason, reported once while the re
     and has(r.text, "while idle") and has(r.text, "no safe straight way out"),
     "refused: the event names the companion and the reason (" .. tostring(r and r.text) .. ")")
   check(r and type(r.refusals) == "table" and r.refusals.blocked == 8, "refused: the refusals per kind come along")
-  check(r and has(r.text, "it keeps trying every second and reports again only if the reason changes or it gets out")
+  check(r and has(r.text, "it keeps trying every second and reports again only if the reason changes, after it got out, or after 10 s clear of fire")
     and not has(r.text, "tries again in"), "refused: the text says it keeps trying and when it reports again")
   run(600)
   check(#events_of("step_out_refused") == 1, "refused: the same reason is reported once (" .. #events_of("step_out_refused")
@@ -2178,11 +2178,11 @@ do -- (4) out, and boxed in again right away for the same reason: reported again
     .. #events_of("step_out_refused") .. ")")
 end
 
-do -- (4) the acid goes away by itself after a refusal, and it gets boxed in again: reported again
+do -- (4) the acid goes away by itself after a refusal, 10 s clear of fire, boxed in again: reported again
   local puddle = boxed_in()
   first_refusal()
   puddle.valid = false
-  run(61) -- the retry finds no fire
+  run(61 + 600) -- the retry finds no fire, and none for 600 ticks after it
   acid(0.5, 0.5)
   run(61)
   check(#events_of("step_out_refused") == 2, "refused: boxed in again after the acid left is reported again ("
@@ -2707,6 +2707,41 @@ do -- (r3-3) the idle path marks only plain step-outs routine: refusals and the 
   boxed_in()
   local r = first_refusal(80) -- past the wait an earlier case's internal error left for this name
   check(r and not r.routine, "routine: a refusal is not routine")
+end
+
+do -- (r4-1) spits 2.5 s apart (the fire flickers between them): the refusal is reported once
+  reset(0.5, 0.5)
+  water = function(p) return dist(p, { x = 0.5, y = 0.5 }) > 0.3 end -- boxed in
+  idle_lane()
+  for i = 1, 12 do
+    hazards.record_hit(c, "acid-splash-fire-spitter-small") -- a spit lands on it, felt for 30 ticks
+    run(150)
+  end
+  local all = events_of("step_out_refused")
+  check(#all == 1, "flicker: one refusal across 12 spits 150 ticks apart (" .. #all .. ")")
+end
+
+do -- (r4-1) clear of fire for 10 s, then boxed in again: reported again
+  reset(0.5, 0.5)
+  water = function(p) return dist(p, { x = 0.5, y = 0.5 }) > 0.3 end
+  idle_lane()
+  hazards.record_hit(c, "acid-splash-fire-spitter-small")
+  run(700)
+  hazards.record_hit(c, "acid-splash-fire-spitter-small")
+  run(5)
+  check(#events_of("step_out_refused") == 2, "calm: after 10 s without fire the same refusal is news again ("
+    .. #events_of("step_out_refused") .. ")")
+end
+
+do -- (r4-2) ground attacks never evict a refusal from the companion ring
+  reset(0.5, 0.5)
+  events.push_own("step_out_refused", "refused once", { companion = "Tim", reason = "no_way", cause = "step" })
+  events.push_own("stepped_out", "summary once", { companion = "Tim", capped = { count = 41, seconds = 50 } })
+  for i = 1, 45 do events.push("attacked", "ground " .. i, { companion = "Tim", ground = true }) end
+  local seen = {}
+  for _, e in ipairs(events.all()) do seen[e.text] = true end
+  check(seen["refused once"] and seen["summary once"] and seen["ground 45"],
+    "ring: a refusal and the cap summary outlive 45 ground attacks")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
