@@ -60,17 +60,31 @@ local runners = {
   set_train_stop = configure.set_train_stop,
 }
 
--- The partial result of a started job ended from outside its own result,
--- appended to the framework's detail when the runner can tell without acting
--- (a read-only progress(task), see distribute).
+-- Runners that cannot change the game: a stopped one has nothing to report.
+-- Every other runner, a new one included, counts as changing the game.
+local CHANGES_NOTHING = { walk_to = true, follow_player = true, wait_until = true, say = true, measure_belt = true }
+
+function M.changes_nothing(task_type)
+  return CHANGES_NOTHING[task_type] == true
+end
+
+-- The partial result of a started job ended from outside its own result
+-- (cancel, replace, a tick that raised, the step-out guard), appended to the
+-- framework's detail. Read before the runner's stop (cleanup must not change
+-- it). progress(task) is read-only and returns a non-empty string, totals
+-- first; nil or an error inside it means unknown, and unknown is said.
 local function with_partial(task, detail)
+  if CHANGES_NOTHING[task.type] then return detail end
   local r = runners[task.type]
   if r and r.progress then
     local ok, done = pcall(r.progress, task)
     if ok and type(done) == "string" and done ~= "" then return detail .. "; before that: " .. done end
   end
-  return detail
+  return detail .. "; what it already did is not reported for " .. tostring(task.type) .. " — check the game"
 end
+
+local CANCELLED_RUNNING = "cancelled while running"
+local CANCELLED_QUEUED = "cancelled before it started"
 
 -- One lane (queue + active) per companion; tasks in different lanes run in
 -- the same tick, so companions genuinely work in parallel.
@@ -172,13 +186,13 @@ local function cancel_lane(name)
   local l = lane(name)
   local n = 0
   for _, q in ipairs(l.queue) do
-    record(q, "cancelled", "")
+    record(q, "cancelled", CANCELLED_QUEUED)
     n = n + 1
   end
   l.queue = {}
   if l.active then
     companion.set_context(name)
-    finish(l.active, "cancelled", "")
+    finish(l.active, "cancelled", CANCELLED_RUNNING, true)
     n = n + 1
   end
   return n
@@ -318,13 +332,13 @@ function M.cancel(params)
   if not id then error("cancel requires task_id or all=true") end
   local l = lane(me)
   if l.active and l.active.id == id then
-    finish(l.active, "cancelled", "")
+    finish(l.active, "cancelled", CANCELLED_RUNNING, true)
     return { cancelled = 1 }
   end
   for i, q in ipairs(l.queue) do
     if q.id == id then
       table.remove(l.queue, i)
-      record(q, "cancelled", "")
+      record(q, "cancelled", CANCELLED_QUEUED)
       return { cancelled = 1 }
     end
   end
@@ -388,7 +402,7 @@ local function step_lane(name, l)
   -- (#96); the runner waits while the character walks clear.
   local gok, guard = pcall(step_out.guard, task, companion.get())
   if not gok then
-    finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard))
+    finish(task, "failed", "couldn't check the ground under me for acid or fire: " .. clean(guard), true)
     return
   elseif guard == "hold" then
     return
@@ -400,7 +414,7 @@ local function step_lane(name, l)
 
   local ok, result = pcall(runners[task.type].tick, task)
   if not ok then
-    finish(task, "failed", clean(result))
+    finish(task, "failed", clean(result), true)
   elseif result then
     finish(task, result.status, result.detail)
   end
