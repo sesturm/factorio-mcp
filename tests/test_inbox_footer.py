@@ -61,7 +61,7 @@ def test_header_names_each_class():
 
 def test_idle_step_outs_never_push_out_force_alerts_or_job_lines():
     idle = [ev(i, "stepped_out", companion="Tim") for i in range(1, 41)]
-    refused = [ev(41, "step_out_refused", companion="Tim", reason="no_way")]
+    refused = [ev(41, "stepped_out", companion="Tim")]
     alerts = [ev(42, "under_attack"), ev(43, "destroyed")]
     jobs = [ev(44, "job_done", companion="Tim", job_id=7), ev(45, "stepped_out", companion="Tim", job_id=8)]
     shown, left_out = footer_events(idle + refused + alerts + jobs)
@@ -91,8 +91,19 @@ def test_refusals_that_need_action_stay_class_one():
 
     assert footer_class(ev(1, "step_out_refused", companion="Tim", reason="on_rail")) == "own"
     assert footer_class(ev(2, "step_out_refused", companion="Tim", reason="error")) == "own"
-    assert footer_class(ev(3, "step_out_refused", companion="Tim", reason="no_way")) == "idle"
+    assert footer_class(ev(3, "step_out_refused", companion="Tim", reason="no_way")) == "own"  # said once only
     assert footer_class(ev(4, "stepped_out", companion="Tim")) == "idle"
     evs = [ev(5, "step_out_refused", companion="Tim", reason="on_rail")] + [ev(i, "destroyed") for i in range(6, 40)]
     shown, _ = footer_events(evs)
     assert shown[0]["id"] == 5
+
+
+def test_one_shot_idle_events_stay_class_one():
+    from factorio_mcp.tools import footer_class
+
+    summary = ev(1, "stepped_out", companion="Tim", capped={"count": 41, "seconds": 50})
+    assert footer_class(summary) == "own"  # after it, step-outs are silent
+    assert footer_class(ev(2, "step_out_refused", companion="Tim", reason="timeout")) == "own"
+    evs = [summary] + [ev(i, "destroyed") for i in range(3, 40)]
+    shown, _ = footer_events(evs)
+    assert shown[0]["id"] == 1

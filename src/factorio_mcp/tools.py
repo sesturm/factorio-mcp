@@ -381,17 +381,15 @@ def footer_class(e: dict[str, Any]) -> str:
     """Footer priority of an event: "own" (job results, deaths, anything else of
     the character's own that isn't an attack) is always shown; then "ground"
     (attacks by acid or fire on the ground), "other" (force-wide events), "idle"
-    (step-outs of a character without a job: stepped_out without a job id and
-    step_out_refused, up to 40 a minute, so they never outrank job results or
-    force-wide alerts; a refusal the agent must act on, reason on_rail or
-    error, stays "own"), and "attacked" (attacks by an attacker)."""
+    (routine step-outs of a character without a job: stepped_out without a
+    job id, up to 40 a minute, so they never outrank job results or force-wide
+    alerts; step_out_refused and the cap summary are reported once and stay
+    "own"), and "attacked" (attacks by an attacker)."""
     kind = str(e.get("kind") or "")
     if kind == "attacked":
         return "ground" if e.get("ground") else "attacked"
-    if kind == "step_out_refused" and e.get("reason") in ("on_rail", "error"):
-        return "own"  # the agent has to act: move it off the rail, or look at the error
-    if kind == "step_out_refused" or (kind == "stepped_out" and e.get("job_id") is None):
-        return "idle"
+    if kind == "stepped_out" and e.get("job_id") is None and not e.get("capped"):
+        return "idle"  # a routine idle step-out; refusals and the cap summary are said once: own
     if kind.startswith("job_") or kind == "died" or e.get("companion") is not None:
         return "own"
     return "other"
