@@ -79,6 +79,10 @@
 -- with no body at all (dead) the guard stands back. The runner resumes
 -- where it left off once the character is out; however the job ends,
 -- M.stop stops the character and drops the step.
+--
+-- The step-out itself (M.tick) runs on a state its owner hands in and
+-- reports what happened; M.guard is the job as that owner: it decides which
+-- jobs are left alone, fails the job and words the event (see "the engine").
 local hazards = require("scripts.hazards")
 local vision = require("scripts.vision")
 local events = require("scripts.events")
@@ -548,40 +552,57 @@ local function pick(c, s, v)
   return nil, why
 end
 
--- Read failures hold the step (the character stands), then fail the job
--- with the reason (A.2, A.3). Two counters: the body and the ground under
--- it, and the way out (fire and enemies around).
-local function hold_unread(task, c, counter, text)
+-- ---------------------------------------------------------------- the engine
+-- The engine works on a state its owner hands in, not on a job (#105): a job
+-- today (M.guard below), any other owner the same way. One table, so it can be
+-- handed on whole:
+--   st.step    the step-out under way, or nil: {label, origin, started,
+--              deadline, body, picks, stuck, cap, dir, dx, dy, target, last,
+--              still, ref, at_start}
+--   st.steps   the ticks of the recent step-outs (the MAX_STEPS window)
+--   st.unread  read failures in a row per kind (scan, route, rail)
+-- M.new_state() makes an empty one. M.tick(st, c) returns nil (nothing to
+-- do), "hold" (stepping out: the owner doesn't act this tick) or an outcome:
+--   {outcome = "out", label, x, y, ticks, cap}: out of the fire, standing at
+--     (x, y); cap = {count, seconds} when this step-out was one more than
+--     MAX_STEPS within the window (it still happened);
+--   {outcome = "failed", cause, detail}: cause "unread" (something couldn't be
+--     read for MAX_UNREAD_TICKS) or "step" (no way, too many picks, out of
+--     time, stopped on a rail); the character stands.
+-- The engine pushes no event and fails nothing: what an outcome means, and
+-- how it is worded, is the owner's.
+
+function M.new_state() return { steps = {}, unread = {} } end
+
+local function failure(cause, detail) return { outcome = "failed", cause = cause, detail = detail } end
+
+-- Read failures hold the step (the character stands), then fail it with the
+-- reason (A.2, A.3). Separate counters: the body and the ground under it
+-- (scan), the way out (route: fire and enemies around), the rails (rail).
+local function hold_unread(st, c, kind, text)
   if c then stand(c) end
-  task[counter] = (task[counter] or 0) + 1
-  if task[counter] >= MAX_UNREAD_TICKS then
-    task[counter] = nil
-    task._hazard = nil
-    return failed(text)
+  st.unread[kind] = (st.unread[kind] or 0) + 1
+  if st.unread[kind] >= MAX_UNREAD_TICKS then
+    st.unread[kind] = nil
+    st.step = nil
+    return failure("unread", text)
   end
   return "hold"
 end
 
-local function unread_route(task, c, why)
-  return hold_unread(task, c, "_hazard_unread_route", "couldn't check the way out of the fire: " .. why)
+local function unread_route(st, c, why)
+  return hold_unread(st, c, "route", "couldn't check the way out of the fire: " .. why)
 end
 
-local function unread_scan(task, c, text)
-  return hold_unread(task, c, "_hazard_unread_scan", text)
+local function unread_scan(st, c, text)
+  return hold_unread(st, c, "scan", text)
 end
 
-local function done(task, c, s)
-  task._hazard = nil
+local function done(st, c, s)
+  st.step = nil
   stand(c)
-  local pos = { x = c.position.x, y = c.position.y }
-  local stop = s.cap and string.format("standing in %s again and again: stepped out %d times in %d s; stopped "
-    .. "(out at (%.1f, %.1f))", s.label, s.cap.count, s.cap.seconds, pos.x, pos.y)
-  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) %s",
-    companion.context(), s.label, pos.x, pos.y, tostring(task.id), tostring(task.type),
-    stop and "stops: it stood in fire too often" or "goes on"),
-    { companion = companion.context(), job_id = task.id, ticks = game.tick - s.started })
-  if stop then return failed(stop) end
-  return nil
+  return { outcome = "out", label = s.label, x = c.position.x, y = c.position.y, ticks = game.tick - s.started,
+    cap = s.cap }
 end
 
 -- Is the character on a rail? nil: that can't be read.
@@ -591,47 +612,48 @@ local function on_rail(c)
   return #r > 0
 end
 
--- The rails under the character couldn't be read: it stands, then the job
+-- The rails under the character couldn't be read: it stands, then the step
 -- fails with that (no rail contact is claimed).
-local function unread_rail(task, c)
-  return hold_unread(task, c, "_hazard_unread_rail", string.format(
+local function unread_rail(st, c)
+  return hold_unread(st, c, "rail", string.format(
     "couldn't check the rails under me at (%.1f, %.1f)", c.position.x, c.position.y))
 end
 
--- Out of the fire: done, unless it still stands on a rail; then the job
+-- Out of the fire: done, unless it still stands on a rail; then the step
 -- fails with that (it never ends a step on the track).
-local function finish_out(task, c, s)
+local function finish_out(st, c, s)
   local rail = on_rail(c)
-  if rail == nil then return unread_rail(task, c) end
-  task._hazard_unread_rail = nil
-  if not rail then return done(task, c, s) end
-  task._hazard = nil
+  if rail == nil then return unread_rail(st, c) end
+  st.unread.rail = nil
+  if not rail then return done(st, c, s) end
+  st.step = nil
   stand(c)
-  return failed(string.format("out of %s, but stopped on a rail at (%.1f, %.1f): no safe straight way off it",
+  return failure("step", string.format("out of %s, but stopped on a rail at (%.1f, %.1f): no safe straight way off it",
     s.label, c.position.x, c.position.y))
 end
 
-local function fail_step(task, c, s, text)
-  task._hazard = nil
+local function fail_step(st, c, s, text)
+  st.step = nil
   stand(c)
-  return failed(string.format("standing in %s at (%.1f, %.1f); %s", s.label, c.position.x, c.position.y, text))
+  return failure("step", string.format("standing in %s at (%.1f, %.1f); %s", s.label, c.position.x, c.position.y,
+    text))
 end
 
 -- Choose a direction from where the character stands (the first time, or
 -- after the way closed). `fire` is what it stands in now (nil when out).
--- Returns false when the step walks on, else true and what the guard returns.
-local function repick(task, c, s, v, fire)
+-- Returns false when the step walks on, else true and what the engine returns.
+local function repick(st, c, s, v, fire)
   stand(c)
   if s.picks > M.MAX_REPICKS then
-    if not fire then return true, finish_out(task, c, s) end
-    return true, fail_step(task, c, s, string.format("couldn't walk out: the way kept closing (%d new picks)",
+    if not fire then return true, finish_out(st, c, s) end
+    return true, fail_step(st, c, s, string.format("couldn't walk out: the way kept closing (%d new picks)",
       M.MAX_REPICKS))
   end
   s.picks = s.picks + 1
   local p, why = pick(c, s, v)
   if not p then
-    if not fire then return true, finish_out(task, c, s) end -- already out: the step ends where it stands
-    return true, fail_step(task, c, s, string.format("no safe straight way out within %s tiles (fire %d, enemy %d, "
+    if not fire then return true, finish_out(st, c, s) end -- already out: the step ends where it stands
+    return true, fail_step(st, c, s, string.format("no safe straight way out within %s tiles (fire %d, enemy %d, "
       .. "blocked %d, unknown %d)", tostring(M.RAY_MAX), why.fire, why.enemy, why.blocked, why.unknown))
   end
   s.dir, s.dx, s.dy, s.target = p.dir, p.dx, p.dy, p.target
@@ -646,17 +668,17 @@ local function left_of(c, s)
 end
 
 -- One tick of a step under way. `fire` is what the character stands in now.
-local function step(task, c, s, fire)
+local function step(st, c, s, fire)
   if game.tick > s.deadline then
-    if not fire then return finish_out(task, c, s) end
-    return fail_step(task, c, s, string.format("couldn't walk out within %d s", M.STEP_TICKS / 60))
+    if not fire then return finish_out(st, c, s) end
+    return fail_step(st, c, s, string.format("couldn't walk out within %d s", M.STEP_TICKS / 60))
   end
   local v, vwhy = look(c, s)
-  if not v then return unread_route(task, c, vwhy) end
-  task._hazard_unread_route = nil
+  if not v then return unread_route(st, c, vwhy) end
+  st.unread.route = nil
 
   if not s.dir then
-    local stop, value = repick(task, c, s, v, fire)
+    local stop, value = repick(st, c, s, v, fire)
     if stop then return value end
   else
     -- the body doesn't move (pushed against something): pick again
@@ -669,21 +691,91 @@ local function step(task, c, s, fire)
       if awhy then return "hold" end -- unknown: the next tick's ground check counts it (bounded)
       if not again then
         local rail = on_rail(c)
-        if rail == nil then return unread_rail(task, c) end
-        task._hazard_unread_rail = nil
-        if not rail then return done(task, c, s) end
+        if rail == nil then return unread_rail(st, c) end
+        st.unread.rail = nil
+        if not rail then return done(st, c, s) end
       end
       -- still in fire, or out of it but on a rail: a new way from here
-      local stop, value = repick(task, c, s, v, again)
+      local stop, value = repick(st, c, s, v, again)
       if stop then return value end
     elseif s.still >= STUCK_TICKS or refusal(c, s, v, v.here, s.dx, s.dy, left_of(c, s)) then
-      local stop, value = repick(task, c, s, v, fire)
+      local stop, value = repick(st, c, s, v, fire)
       if stop then return value end
     end
   end
   c.walking_state = { walking = true, direction = defines.direction[s.dir] }
   return "hold"
 end
+
+-- Counts this step-out; returns {count, seconds} of the earlier ones when it
+-- is one more than MAX_STEPS within the window, else nil.
+local function count_step(st)
+  local recent = {}
+  for _, t in ipairs(st.steps) do
+    if game.tick - t < M.STEPS_WINDOW_TICKS then recent[#recent + 1] = t end
+  end
+  local cap
+  if #recent >= M.MAX_STEPS then
+    cap = { count = #recent, seconds = math.ceil((game.tick - recent[1]) / 60) }
+  end
+  recent[#recent + 1] = game.tick
+  st.steps = recent
+  return cap
+end
+
+-- Drops the step under way (the character c, when given and a step was under
+-- way, stops) and the read-failure counters; the step count in the window stays.
+function M.release(st, c)
+  if st.step and c then stand(c) end
+  st.step = nil
+  st.unread = {}
+end
+
+-- One tick of the engine for the character c (see the block above for what
+-- it returns). stand_back(c), when given, is the owner's own reason to stay
+-- out this tick (asked only after the body and the vehicle were read); like
+-- a driver, it drops the step under way.
+function M.tick(st, c, stand_back)
+  st.steps, st.unread = st.steps or {}, st.unread or {}
+  -- no body at all (dead): nothing stands in fire
+  if c == nil then return nil end
+  -- a body that can't be read: don't act blind (A.2)
+  local okv, valid = pcall(function() return c.valid end)
+  if not (okv and valid) then
+    return unread_scan(st, nil, "couldn't read my character (it is invalid)")
+  end
+  local okd, driving = pcall(function() return c.vehicle ~= nil end)
+  if not okd then return unread_scan(st, c, "couldn't read whether I'm in a vehicle") end
+  if driving or (stand_back and stand_back(c)) then
+    -- a driver doesn't take ground acid the same way
+    M.release(st, c)
+    return nil
+  end
+  local s = st.step
+  -- a new body (death and respawn) starts over
+  if s and s.body ~= body_id(c) then s = nil end
+  local fire, why = hazards.standing_in(c)
+  if why then return unread_scan(st, c, "couldn't check the ground under me for acid or fire: " .. why) end
+  st.unread.scan = nil
+
+  if not s then
+    st.step = nil
+    if not fire then return nil end
+    local origin = { x = c.position.x, y = c.position.y }
+    s = { label = hazards.label(fire.name), origin = origin, started = game.tick,
+      deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
+    -- one step-out too many in the window: this one still happens; the
+    -- outcome carries the cap, the owner decides (a job ends, A.3)
+    s.cap = count_step(st)
+    st.step = s
+  end
+  return step(st, c, s, fire)
+end
+
+-- ---------------------------------------------------------------- in a job
+-- The job's side: which jobs are left alone, what an outcome means for the
+-- job (a failure fails it, the cap ends it once out) and the job's wording of
+-- the stepped_out event. The state lives on the task as task._step_out.
 
 -- fight below its flee_below health retreats by itself: that walk away
 -- wins over stepping out (an unreadable health doesn't count as low)
@@ -696,28 +788,9 @@ end
 -- The job ended (done, failed, cancelled, also from outside the guard): the
 -- character stops and the step is dropped.
 function M.stop(task)
-  if task._hazard then
-    local c = companion.get()
-    if c then stand(c) end
-  end
-  task._hazard = nil
-  task._hazard_unread_scan, task._hazard_unread_route, task._hazard_unread_rail = nil, nil, nil
-end
-
--- Counts this step-out; returns {count, seconds} of the earlier ones when it
--- is one more than MAX_STEPS within the window, else nil.
-local function count_step(task)
-  local recent = {}
-  for _, t in ipairs(task._hazard_steps or {}) do
-    if game.tick - t < M.STEPS_WINDOW_TICKS then recent[#recent + 1] = t end
-  end
-  local cap
-  if #recent >= M.MAX_STEPS then
-    cap = { count = #recent, seconds = math.ceil((game.tick - recent[1]) / 60) }
-  end
-  recent[#recent + 1] = game.tick
-  task._hazard_steps = recent
-  return cap
+  local st = task._step_out
+  if not st then return end
+  M.release(st, st.step and companion.get() or nil)
 end
 
 -- Returns nil (run the job's tick), "hold" (the character is stepping out;
@@ -726,41 +799,20 @@ function M.guard(task, c)
   if M.EXEMPT[task.type] then return nil end
   -- follow_player walks by itself while it catches up; standing by the player it is guarded
   if task.type == "follow_player" and type(task._follow) == "table" and task._follow.walk then return nil end
-  -- no body at all (dead): nothing stands in fire; a job that needs a body
-  -- says so itself, one that doesn't (say) goes on
-  if c == nil then return nil end
-  -- a body that can't be read: the job doesn't act blind (A.2)
-  local okv, valid = pcall(function() return c.valid end)
-  if not (okv and valid) then
-    return unread_scan(task, nil, "couldn't read my character (it is invalid)")
-  end
-  local okd, driving = pcall(function() return c.vehicle ~= nil end)
-  if not okd then return unread_scan(task, c, "couldn't read whether I'm in a vehicle") end
-  if driving or fight_retreating(task, c) then
-    -- a driver doesn't take ground acid the same way; a fight at low health
-    -- runs its own retreat
-    M.stop(task)
-    return nil
-  end
-  local s = task._hazard
-  -- a new body (death and respawn) starts over
-  if s and s.body ~= body_id(c) then s = nil end
-  local fire, why = hazards.standing_in(c)
-  if why then return unread_scan(task, c, "couldn't check the ground under me for acid or fire: " .. why) end
-  task._hazard_unread_scan = nil
-
-  if not s then
-    task._hazard = nil
-    if not fire then return nil end
-    local origin = { x = c.position.x, y = c.position.y }
-    s = { label = hazards.label(fire.name), origin = origin, started = game.tick,
-      deadline = game.tick + M.STEP_TICKS, body = body_id(c), picks = 0, stuck = stuck_in(c, origin) }
-    -- one step-out too many in the window: this one still happens, then the
-    -- job ends with the reason (A.3)
-    s.cap = count_step(task)
-    task._hazard = s
-  end
-  return step(task, c, s, fire)
+  task._step_out = task._step_out or M.new_state()
+  -- a fight at low health runs its own retreat
+  local r = M.tick(task._step_out, c, function(body) return fight_retreating(task, body) end)
+  if type(r) ~= "table" then return r end
+  if r.outcome ~= "out" then return failed(r.detail) end
+  -- out of the fire: the job goes on, or (one step-out too many) stops
+  local stop = r.cap and string.format("standing in %s again and again: stepped out %d times in %d s; stopped "
+    .. "(out at (%.1f, %.1f))", r.label, r.cap.count, r.cap.seconds, r.x, r.y)
+  pcall(events.push, "stepped_out", string.format("%s moved out of %s to (%.1f, %.1f); job #%s (%s) %s",
+    companion.context(), r.label, r.x, r.y, tostring(task.id), tostring(task.type),
+    stop and "stops: it stood in fire too often" or "goes on"),
+    { companion = companion.context(), job_id = task.id, ticks = r.ticks })
+  if stop then return failed(stop) end
+  return nil
 end
 
 return M

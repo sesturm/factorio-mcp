@@ -102,7 +102,7 @@ local function finish(task, status, detail)
     if r and r.stop then pcall(r.stop, task) end
   end
   -- a step out of ground fire under way drops its path request (#96)
-  if task._hazard then pcall(step_out.stop, task) end
+  if task._step_out then pcall(step_out.stop, task) end
   record(task, status, detail)
   local l = lane(task.companion or companion.DEFAULT)
   if l.active and l.active.id == task.id then

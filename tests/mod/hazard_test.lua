@@ -814,7 +814,7 @@ do -- a worm whose range covers the origin, and the way closing again and again:
   local spoiled = {}
   for _ = 1, 400 do
     run(1)
-    local s = active() and active()._hazard
+    local s = active() and active()._step_out and active()._step_out.step
     -- acid lands on the target each time a new one is picked (up to 6 times): zig-zag
     if s and s.target and #spoiled < 6 then
       local k = s.target.x .. "," .. s.target.y
@@ -867,7 +867,7 @@ do -- the target catches acid on the way: a new direction within the same bound
   acid(0.5, 0.5)
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
   run(2)
-  local s = active()._hazard
+  local s = active()._step_out and active()._step_out.step
   local first = s and s.target
   if first then acid(first.x, first.y) end
   check(run_until_done(id) == "done", "new acid: the job finished after a new pick")
@@ -952,11 +952,11 @@ do -- a job cancelled mid-step: the character stops, the step is dropped
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
   run(2)
   local task = active()
-  check(task and task._hazard ~= nil, "cancel: a step is under way")
+  check(task and task._step_out and task._step_out.step ~= nil, "cancel: a step is under way")
   tasks.on_tick() -- the guard sets walking for this tick ...
   game.tick = game.tick + 1
   tasks.cancel({ task_id = id }) -- ... and the cancel comes in the same tick
-  check(task._hazard == nil and not (c.walking_state and c.walking_state.walking),
+  check(task._step_out.step == nil and not (c.walking_state and c.walking_state.walking),
     "cancel: stopped and dropped")
 end
 
@@ -1795,7 +1795,8 @@ do -- (CR2) carried onto the next belt tile mid-step: it still steps out; a belt
   local carried, m0 = false, nil
   for _ = 1, 400 do
     run(1)
-    if not carried and active() and active()._hazard and active()._hazard.dir then
+    if not carried and active() and active()._step_out and active()._step_out.step
+      and active()._step_out.step.dir then
       c.position = { x = 1.5, y = 0.5 } -- the belt carried it one tile on
       carried, m0 = true, #moves + 1
     end
@@ -1885,6 +1886,66 @@ do -- no fire: the runner ticks right away
   local id = enqueue({ type = "insert", target = { x = 0.5, y = 0.5 }, need = 1 })
   run(1)
   check(status_of(id) == "done", "no fire under the character: no delay")
+end
+
+-- ================================================================ 4. the engine on its own
+-- The step-out engine works on a state its owner hands in (no job): it
+-- reports what happened, the owner decides what that means (#105).
+local function drive_engine(st, max)
+  local holds, r = 0, nil
+  for _ = 1, max or 400 do
+    game.tick = game.tick + 1
+    r = step_out.tick(st, c)
+    engine_tick()
+    if r ~= "hold" then break end
+    holds = holds + 1
+  end
+  return r, holds
+end
+
+do -- a plain state, no job: the step-out runs and ends with a reported outcome
+  reset(0.5, 0.5)
+  acid(0.5, 0.5)
+  local m0 = #moves + 1
+  local st = step_out.new_state()
+  local r, holds = drive_engine(st)
+  check(holds >= 2 and type(r) == "table" and r.outcome == "out",
+    "engine: a plain state steps out and reports it (" .. tostring(type(r) == "table" and r.outcome or r) .. ")")
+  check(type(r) == "table" and r.label == "spitter acid" and math.abs(r.x - c.position.x) < 1e-9
+    and math.abs(r.y - c.position.y) < 1e-9 and r.ticks == holds and r.cap == nil,
+    "engine: the outcome names the fire, where it stands now and how long it took (" .. tostring(type(r) == "table" and r.ticks) .. " vs " .. holds .. ")")
+  check(out_of_acid(c.position), "engine: the character stands clear of the acid")
+  local path = {}
+  for i = m0, #moves do path[#path + 1] = moves[i] end
+  check(on_8_rays({ x = 0.5, y = 0.5 }, path), "engine: one straight line, as in a job")
+  check(#event_texts("stepped_out") == 0, "engine: pushes no event itself (the owner words it)")
+  game.tick = game.tick + 1
+  check(step_out.tick(st, c) == nil, "engine: out of the fire, nothing to do")
+end
+
+do -- no way out: the engine reports the failure; the owner decides
+  reset(0.5, 0.5)
+  for x = -10, 10, 2 do
+    for y = -10, 10, 2 do acid(x + 0.5, y + 0.5) end
+  end
+  local r = drive_engine(step_out.new_state())
+  check(type(r) == "table" and r.outcome == "failed" and has(r.detail, "no safe straight way out")
+    and has(r.detail, "fire 8"), "engine: no way out is reported (" .. tostring(type(r) == "table" and r.detail) .. ")")
+  check(#event_texts("stepped_out") == 0, "engine: no stepped_out event on a failure")
+end
+
+do -- the step count in the window lives in the state: the 41st step-out reports the cap
+  reset(0.5, 0.5)
+  local st = step_out.new_state()
+  local last
+  for _ = 1, step_out.MAX_STEPS + 1 do
+    c.position = { x = 0.5, y = 0.5 }
+    local puddle = acid(0.5, 0.5)
+    last = drive_engine(st)
+    puddle.valid = false
+  end
+  check(type(last) == "table" and last.outcome == "out" and type(last.cap) == "table"
+    and last.cap.count == step_out.MAX_STEPS, "engine: the 41st step-out still happens and reports the cap")
 end
 
 print(failures == 0 and "\nALL TESTS PASSED" or ("\n" .. failures .. " FAILURES"))
