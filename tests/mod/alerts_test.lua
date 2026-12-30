@@ -21,17 +21,23 @@ for n, v in pairs(S) do status_names[v] = n end
 _G.defines = { entity_status = S }
 _G.storage = {}
 _G.game = { tick = 1000 }
+_G.prototypes = { entity = { a = { type = "assembling-machine" }, b = { type = "electric-pole" } } }
 
 local found = {}
 local function make_surface(name, index)
-  return { name = name, index = index, find_entities_filtered = function() return found end }
+  return { name = name, index = index, valid = true, find_entities_filtered = function() return found end,
+    count_entities_filtered = function() return #found end,
+    get_chunks = function()
+      local n = 0
+      return function() n = n + 1 if n == 1 then return { x = 0, y = 0 } end end
+    end }
 end
 local nauvis = make_surface("nauvis", 1)
 local vulcanus = make_surface("vulcanus", 2)
 
-local character = { name = "agent", position = { x = 0, y = 0 }, surface = nauvis, force = { name = "player" } }
-local builder = { name = "builder", position = { x = 0, y = 0 }, surface = nauvis, force = { name = "player" } }
-local volcano_walker = { name = "v", position = { x = 0, y = 0 }, surface = vulcanus, force = { name = "player" } }
+local character = { name = "agent", position = { x = 0, y = 0 }, surface = nauvis, force = { name = "player", valid = true } }
+local builder = { name = "builder", position = { x = 0, y = 0 }, surface = nauvis, force = { name = "player", valid = true } }
+local volcano_walker = { name = "v", position = { x = 0, y = 0 }, surface = vulcanus, force = { name = "player", valid = true } }
 local function pick(name)
   if name == "builder" then return builder end
   if name == "v" then return volcano_walker end
@@ -47,10 +53,12 @@ package.loaded["scripts.companion"] = {
 }
 package.loaded["scripts.vision"] = {
   filter_known = function(entities) return entities end,
+  known_fn = function() return function() return true end end,
 }
 package.loaded["scripts.perceive"] = {}
 
 local alerts = require("scripts.alerts")
+local watch = require("scripts.watch")
 
 local function ent(status)
   return { valid = true, name = "assembling-machine-1", type = "assembling-machine",
@@ -75,13 +83,19 @@ raising.name = "x"
 raising.type = "assembling-machine"
 raising.position = { x = 0, y = 0 }
 
--- Counts are cached for 30 ticks, so every world change in a test is followed
--- by a tick advance past the cache TTL.
-local function advance() game.tick = game.tick + 31 end
+-- The counts come from the background watch: a world change in a test shows
+-- after the next complete pass over the surfaces.
+local function advance()
+  game.tick = game.tick + 31
+  watch.refresh(nauvis, character.force)
+  watch.refresh(vulcanus, volcano_walker.force)
+end
 
 -- ---------------------------------------------------------------- the digest
 
+check(alerts.line("agent") == nil and storage.alert_seen == nil, "before the first pass: nothing, and no baseline")
 found = many(S.no_power, 3)
+advance()
 check(alerts.line("agent") == nil, "first response takes the baseline silently")          -- agent: {no_power=3}
 check(alerts.line("agent") == nil, "steady state prints nothing")
 
@@ -135,16 +149,16 @@ check(alerts.line("builder") == "ALERTS: full-output 1 (+1 since your last call)
   .. "no-minable-resources 1 (+1), no-power 1 (+1), +2 more",
   "at most five categories, then +N more")                                               -- builder: 7 categories at 1
 
--- the counts cache: a world change within the TTL is invisible
+-- between two passes a world change is invisible
 found = {}
 advance()
 check(alerts.line("agent") == "ALERTS: no-fuel 0 (-5 since your last call)",
   "agent re-baselines for the cache test")                                               -- agent: {}
 found = many(S.no_power, 4)
-check(alerts.line("agent") == nil, "within the cache TTL the old counts still stand")
+check(alerts.line("agent") == nil, "until the next pass the old counts still stand")
 advance()
 check(alerts.line("agent") == "ALERTS: no-power 4 (+4 since your last call)",
-  "past the TTL the fresh counts apply")                                                 -- agent: {no_power=4}
+  "after it the fresh counts apply")                                                 -- agent: {no_power=4}
 
 -- per-surface baselines
 found = {}

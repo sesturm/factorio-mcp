@@ -5,6 +5,7 @@
 local here = (arg and arg[0] or "."):match("^(.*)/[^/]+$") or "."
 package.path = here .. "/../../mod/factorio-mcp/?.lua;" .. package.path
 
+_G.storage = {}
 local failures = 0
 local function check(cond, what)
   if cond then print("ok   " .. what) else failures = failures + 1 print("FAIL " .. what) end
@@ -40,19 +41,24 @@ local function net_stats(scale, consumers)
   return st
 end
 local poles = {
-  { name = "small-electric-pole", electric_network_id = 1,
+  { name = "small-electric-pole", valid = true, position = { x = 1, y = 1 }, electric_network_id = 1,
     electric_network_statistics = net_stats(1, { ["assembling-machine-2"] = 0.75, lab = 0.25, radar = 0 }) },
-  { name = "small-electric-pole", electric_network_id = 1,
+  { name = "small-electric-pole", valid = true, position = { x = 1, y = 1 }, electric_network_id = 1,
     electric_network_statistics = net_stats(1, {}) }, -- same network: counted once
-  { name = "medium-electric-pole", electric_network_id = 2,
+  { name = "medium-electric-pole", valid = true, position = { x = 1, y = 1 }, electric_network_id = 2,
     electric_network_statistics = net_stats(1, { lab = 1 }) },
 }
 local surface = { name = "nauvis", index = 1 }
+function surface.count_entities_filtered() return 1 end
+surface.get_chunks = function() local n = 0
+  return function() n = n + 1 if n == 1 then return { x = 0, y = 0 } elseif n == 2 then return { x = -4, y = 0 }
+    elseif n == 3 then return { x = -4, y = -4 } elseif n == 4 then return { x = 0, y = -4 } end end
+end
 function surface.find_entities_filtered(f)
   assert(f.type == "electric-pole")
   return poles
 end
-local character = { surface = surface, force = { name = "player" } }
+local character = { surface = surface, position = { x = 0, y = 0 }, force = { name = "player" } }
 package.loaded["scripts.companion"] = { require_companion = function() return character end }
 
 local stats = require("scripts.stats")

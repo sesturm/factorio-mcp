@@ -7,17 +7,16 @@
 -- Delta-based per character (and per surface): storage.alert_seen holds the
 -- counts as of that character's last response, so steady state is silent and
 -- a reconnecting agent is told what changed since they actually last called.
--- The counts themselves are shared and cached for CACHE_TTL_TICKS: the fleet
--- calls far more often than the world changes, and deltas only need
--- second-level freshness.
+-- The counts themselves come from the background watch (scripts/watch.lua):
+-- the fleet calls far more often than the world changes, deltas only need
+-- a few seconds' freshness, and a call must never go over the whole factory.
 local companion = require("scripts.companion")
-local vision = require("scripts.vision")
 local analyze = require("scripts.analyze")
 local power_watch = require("scripts.power_watch")
+local watch = require("scripts.watch")
 
 local M = {}
 
-local CACHE_TTL_TICKS = 30
 local MAX_ITEMS = 5
 
 -- The back-pressure class: waiting_for_space_in_destination is the expected
@@ -45,37 +44,6 @@ local function threshold(sname)
   local over = c.by_category[sname]
   if type(over) == "number" then return over end
   return c.min_delta
-end
-
--- cache[surface.index] = { tick = n, force = name, counts = {status -> n} }
-local cache = {}
-
-local function tally(surface, force)
-  -- Count-only version of map_warnings' sweep: same classification
-  -- (analyze.lua), same fog-of-war filter, no group lists or positions.
-  local status_names = analyze.status_names()
-  local counts = {}
-  for _, e in ipairs(vision.filter_known(surface.find_entities_filtered({ force = force }), surface, force)) do
-    if e.valid and e.type ~= "character" then
-      local ok, st = pcall(function() return e.status end)
-      if ok and st ~= nil then
-        local sname = status_names[st] or tostring(st)
-        if analyze.PROBLEM_STATUSES[sname] and not analyze.WORKING[sname] then
-          counts[sname] = (counts[sname] or 0) + 1
-        end
-      end
-    end
-  end
-  return counts
-end
-
-local function current_counts(surface, force)
-  local c = cache[surface.index]
-  if not c or c.force ~= force.name or game.tick - c.tick > CACHE_TTL_TICKS then
-    c = { tick = game.tick, force = force.name, counts = tally(surface, force) }
-    cache[surface.index] = c
-  end
-  return c.counts
 end
 
 local function copy(t)
@@ -130,8 +98,11 @@ end
 function M.line(name)
   local ok, line = pcall(function()
     local c = companion.require_companion(name)
+    -- nothing to say (and no baseline to take) before the first pass is through
+    local latest = watch.latest(c.surface, c.force)
+    if not latest then return nil end
+    local counts = latest.counts
     local parts, commit_power = power_parts(name, c)
-    local counts = current_counts(c.surface, c.force)
     local seen = storage.alert_seen
     if not seen then
       seen = {}

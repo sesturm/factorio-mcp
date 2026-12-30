@@ -7,6 +7,7 @@ local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local items = require("scripts.items")
 local area = require("scripts.area")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -26,21 +27,6 @@ local SEARCH_TYPES = {
 }
 
 local function r1(v) return math.floor(v * 10 + 0.5) / 10 end
-
--- find_entities_filtered refuses the whole filter over one entity type the
--- game doesn't know; fall back to one query per type then
-local function find_types(surface, filter, types)
-  filter.type = types
-  local ok, list = pcall(surface.find_entities_filtered, filter)
-  if ok then return list end
-  local out = {}
-  for _, t in ipairs(types) do
-    filter.type = t
-    local ok2, l = pcall(surface.find_entities_filtered, filter)
-    if ok2 then for _, e in ipairs(l) do out[#out + 1] = e end end
-  end
-  return out
-end
 
 local function inv_count(inv, spec)
   if not inv then return 0 end
@@ -110,8 +96,22 @@ local function hits_of(e, spec, name, quality)
   return out
 end
 
-function M.find_items(params)
-  local c = companion.require_companion()
+-- The first of these filters the game accepts: one unknown entity type makes
+-- it refuse the whole list, then the types are asked for one by one.
+local function usable_types(surface, types)
+  if pcall(surface.count_entities_filtered, { type = types, limit = 1, area = { { 0, 0 }, { 1, 1 } } }) then return types end
+  local out = {}
+  for _, t in ipairs(types) do
+    if pcall(surface.count_entities_filtered, { type = t, limit = 1, area = { { 0, 0 }, { 1, 1 } } }) then
+      out[#out + 1] = t
+    end
+  end
+  return out
+end
+
+function M.find_items(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local key = params.name
   if type(key) ~= "string" or key == "" then error('find_items needs an item name, e.g. {"name": "iron-plate"}') end
@@ -125,24 +125,25 @@ function M.find_items(params)
   if params.x1 or params.x or params.radius then
     a = area.parse(params, c, { default_radius = 64, max_radius = 1000, max_side = 2000, what = "find_items" })
   end
-  local function filter(t)
-    if a then t.area = a.box end
-    return t
-  end
-  local function inside(p) return a == nil or a.contains(p) end
+  local box = a and { a.x1, a.y1, a.x2, a.y2 } or nil
+  local inside = a and a.contains or nil
 
-  local places, by_kind, total, searched = {}, {}, 0, 0
+  local acc = job:state("acc", function() return { places = {}, by_kind = {}, total = 0, searched = 0, belts = {} } end)
+  local places, by_kind = acc.places, acc.by_kind
   local function record(kind, e, n, extra)
-    total = total + n
+    acc.total = acc.total + n
     by_kind[kind] = (by_kind[kind] or 0) + n
     local p = { kind = kind, name = e.name, x = r1(e.position.x), y = r1(e.position.y), count = n }
     if extra then for k, v in pairs(extra) do p[k] = v end end
     places[#places + 1] = p
   end
 
-  for _, e in ipairs(find_types(surface, filter({ force = force }), SEARCH_TYPES)) do
-    if e.valid and inside(e.position) then
-      searched = searched + 1
+  local types = job:once("types", 50, function()
+    return { holders = usable_types(surface, SEARCH_TYPES), belts = usable_types(surface, BELT_TYPES) }
+  end)
+  job:sweep("holders", { surface = surface, box = box, contains = inside, cost = 25,
+    filter = { force = force, type = types.holders }, visit = function(e)
+      acc.searched = acc.searched + 1
       for _, h in ipairs(hits_of(e, spec, name, quality)) do
         local extra = nil
         if h.kind == "character" then
@@ -153,24 +154,22 @@ function M.find_items(params)
         end
         record(h.kind, e, h.count, extra)
       end
-    end
-  end
+    end })
 
   -- belts: count per tile, then merge adjacent tiles into runs
-  local belt_hits = {}
-  for _, b in ipairs(find_types(surface, filter({ force = force }), BELT_TYPES)) do
-    if b.valid and inside(b.position) then
-      searched = searched + 1
+  local belt_hits = acc.belts
+  job:sweep("belts", { surface = surface, box = box, contains = inside, cost = 9,
+    filter = { force = force, type = types.belts }, visit = function(b, p)
+      acc.searched = acc.searched + 1
       local n = 0
       pcall(function()
         for i = 1, b.get_max_transport_line_index() do
           n = n + (b.get_transport_line(i).get_item_count(spec) or 0)
         end
       end)
-      if n > 0 then belt_hits[#belt_hits + 1] = { x = b.position.x, y = b.position.y, n = n, name = b.name } end
-    end
-  end
-  for _, g in ipairs(area.cluster(belt_hits, BELT_GAP)) do
+      if n > 0 then belt_hits[#belt_hits + 1] = { x = p.x, y = p.y, n = n, name = b.name } end
+    end })
+  area.cluster_sliced(job, "belt_runs", belt_hits, BELT_GAP, function(g)
     local n, sx, sy = 0, 0, 0
     local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
     local best = nil
@@ -181,31 +180,28 @@ function M.find_items(params)
       x2, y2 = math.max(x2, h.x), math.max(y2, h.y)
       if not best or h.n > best.n then best = h end
     end
-    total = total + n
+    acc.total = acc.total + n
     by_kind.belt = (by_kind.belt or 0) + n
     places[#places + 1] = { kind = "belt", name = best.name, x = r1(best.x), y = r1(best.y), count = n, tiles = #g,
       bbox = { x1 = r1(x1), y1 = r1(y1), x2 = r1(x2), y2 = r1(y2) } }
-  end
+  end)
 
   -- on the ground: explored ground only
-  local ground = {}
-  for _, e in ipairs(surface.find_entities_filtered(filter({ type = "item-entity" }))) do
-    if e.valid and inside(e.position) then ground[#ground + 1] = e end
-  end
-  for _, e in ipairs(vision.filter_known(ground, surface, force)) do
-    local n = stack_count(e.stack, name, quality)
-    if n > 0 then record("ground", e, n) end
-  end
+  job:sweep("ground", { surface = surface, box = box, contains = inside, cost = 4, filter = { type = "item-entity" },
+    chunk_ok = vision.known_fn(surface, force), visit = function(e)
+      local n = stack_count(e.stack, name, quality)
+      if n > 0 then record("ground", e, n) end
+    end })
 
-  table.sort(places, function(p, q)
+  job:once("ranked", 20 + 2 * #places, function() table.sort(places, function(p, q)
     if p.count ~= q.count then return p.count > q.count end
     return p.kind < q.kind
-  end)
+  end) end)
   local shown = {}
   for i = 1, math.min(#places, MAX_PLACES) do shown[i] = places[i] end
   return {
-    item = key, total = total, by_kind = by_kind, places = shown, place_count = #places,
-    more = math.max(0, #places - #shown), searched = searched, area = a and area.describe(a) or nil,
+    item = key, total = acc.total, by_kind = by_kind, places = shown, place_count = #places,
+    more = math.max(0, #places - #shown), searched = acc.searched, area = a and area.describe(a) or nil,
   }
 end
 

@@ -9,6 +9,7 @@
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local area = require("scripts.area")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -74,8 +75,9 @@ local WEAPONS = {
   { name = "artillery-turret", kind = "entity" },
 }
 
-function M.enemy_overview(params)
-  local c = companion.require_companion()
+function M.enemy_overview(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local a = area.parse(params, c, { default_radius = 320, max_radius = 1000, max_side = 2000, what = "enemy_overview" })
   local enemy = game.forces.enemy
@@ -87,17 +89,21 @@ function M.enemy_overview(params)
   if out.peaceful == nil then pcall(function() out.peaceful = game.peaceful_mode end) end
   pcall(function() out.expansion = game.map_settings.enemy_expansion.enabled end)
 
-  local static, units = {}, {}
-  for _, e in ipairs(surface.find_entities_filtered({ area = a.box, force = enemy, type = { "unit-spawner", "turret" } })) do
-    if e.valid and a.contains(e.position) then static[#static + 1] = e end
-  end
-  static = vision.filter_known(static, surface, force)
-  for _, e in ipairs(surface.find_entities_filtered({ area = a.box, force = enemy, type = "unit" })) do
-    if e.valid and a.contains(e.position) then units[#units + 1] = e end
-  end
-  units = vision.filter_visible(vision.filter_known(units, surface, force), surface, force)
+  -- plain records, not entities: a biter may die while the query is under way
+  local acc = job:state("acc", function() return { static = {}, units = {} } end)
+  local static, units = acc.static, acc.units
+  local box, known, seen_by = { a.x1, a.y1, a.x2, a.y2 }, vision.known_fn(surface, force), {}
+  local function rec(e, p) return { name = e.name, type = e.type, position = { x = p.x, y = p.y } } end
+  job:sweep("static", { surface = surface, box = box, contains = a.contains, chunk_ok = known, cost = 8,
+    filter = { force = enemy, type = { "unit-spawner", "turret" } },
+    visit = function(e, p) static[#static + 1] = rec(e, p) end })
+  job:sweep("units", { surface = surface, box = box, contains = a.contains, chunk_ok = known, cost = 6,
+    filter = { force = enemy, type = "unit" }, visit = function(e, p)
+      if vision.is_visible(surface, force, p, seen_by) then units[#units + 1] = rec(e, p) end
+    end })
 
   -- nests: clusters of spawners and worms
+  local nests = job:once("nests", 200 + 15 * #static, function()
   local pts = {}
   for i, e in ipairs(static) do pts[i] = { x = e.position.x, y = e.position.y } end
   local nests = {}
@@ -115,10 +121,12 @@ function M.enemy_overview(params)
     local center = { x = sx / #g, y = sy / #g }
     nests[#nests + 1] = { members = members, center = center, box = { x1 = x1, y1 = y1, x2 = x2, y2 = y2 }, units = {} }
   end
+  return nests
+  end)
 
   -- units: to the nearest nest within reach of its buildings, else roaming
-  local roaming = {}
-  for _, u in ipairs(units) do
+  local roaming = job:state("roaming")
+  job:each("assign", 2 + 0.3 * #nests, function() return units end, function(u)
     local best, bd = nil, nil
     for _, n in ipairs(nests) do
       local b = n.box
@@ -128,14 +136,13 @@ function M.enemy_overview(params)
       if d <= UNIT_REACH and (not bd or d < bd) then best, bd = n, d end
     end
     if best then best.units[#best.units + 1] = u else roaming[#roaming + 1] = u end
-  end
+  end)
 
   local spawn = { x = 0, y = 0 }
   pcall(function() local p = force.get_spawn_position(surface); if p then spawn = { x = p.x, y = p.y } end end)
 
-  local worm_ranges = {}
-  local result = {}
-  for _, n in ipairs(nests) do
+  local worm_ranges, result = job:state("worm_ranges"), job:state("result")
+  job:each("describe", 100, function() return nests end, function(n)
     local sp, wm, types = {}, {}, {}
     for _, e in ipairs(n.members) do
       types[e.name] = e.type
@@ -169,16 +176,12 @@ function M.enemy_overview(params)
       distance_character = math.floor(area.distance(n.center, c.position) + 0.5),
       distance_spawn = math.floor(area.distance(n.center, spawn) + 0.5),
     }
-    local best, bd = nil, nil
-    for _, e in ipairs(surface.find_entities_filtered({ position = { x = n.center.x, y = n.center.y }, radius = NEAREST_RADIUS, force = force })) do
-      if e.valid and e.type ~= "character" then
-        local d = area.distance(e.position, n.center)
-        if not bd or d < bd then best, bd = e, d end
-      end
-    end
+    local best, bd = slices.nearest(job, surface, n.center, NEAREST_RADIUS, { force = force },
+      function(e) return e.type ~= "character" end)
     if best then nest.nearest_own = { name = best.name, x = r1(best.position.x), y = r1(best.position.y), distance = math.floor(bd + 0.5) } end
     result[#result + 1] = nest
-  end
+  end)
+  -- nothing below pauses any more
   table.sort(result, function(p, q) return p.distance_character < q.distance_character end)
   local shown = {}
   for i = 1, math.min(#result, MAX_NESTS) do shown[i] = result[i] end

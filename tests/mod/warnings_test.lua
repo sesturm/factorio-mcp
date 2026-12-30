@@ -4,6 +4,7 @@
 local here = (arg and arg[0] or "."):match("^(.*)/[^/]+$") or "."
 package.path = here .. "/../../mod/factorio-mcp/?.lua;" .. package.path
 
+_G.storage = {}
 local failures = 0
 local function check(cond, what)
   if cond then print("ok   " .. what) else failures = failures + 1 print("FAIL " .. what) end
@@ -28,7 +29,7 @@ check(names[S.no_power] == "no_power", "map_warnings: analyze exports the status
 
 local character = {
   position = { x = 0, y = 0 },
-  surface = { name = "nauvis" },
+  surface = { name = "nauvis", index = 1 },
   force = { name = "player" },
 }
 package.loaded["scripts.companion"] = {
@@ -37,19 +38,17 @@ package.loaded["scripts.companion"] = {
 }
 
 local found -- what the surface query returns
+character.surface.count_entities_filtered = function() return #found end
+character.surface.get_chunks = function() local n = 0
+  return function() n = n + 1 if n == 1 then return { x = 0, y = 0 } elseif n == 2 then return { x = -4, y = 0 }
+    elseif n == 3 then return { x = -4, y = -4 } elseif n == 4 then return { x = 0, y = -4 } end end
+end
 character.surface.find_entities_filtered = function(filter)
   check(filter.force == character.force, "map_warnings: queries its own force")
   return found
 end
--- fog of war: the vision stub drops entities flagged as uncharted
 package.loaded["scripts.vision"] = {
-  filter_known = function(entities)
-    local out = {}
-    for _, e in ipairs(entities) do
-      if not e.in_fog then out[#out + 1] = e end
-    end
-    return out
-  end,
+  known_fn = function() return function(cx, cy) return not (cx == 3 and cy == 3) end end, -- chunk (3, 3) is in the fog
 }
 
 local warnings = require("scripts.warnings")
@@ -71,7 +70,7 @@ found = {
   ent("transport-belt", "transport-belt", S.normal, 1, 1),          -- healthy: skipped
   ent("inserter", "inserter", S.waiting_for_source_items, 1, 1),     -- idle, no warning icon: skipped
   ent("agent-7", "character", S.no_power, 0, 0),                     -- characters: skipped
-  ent("stone-furnace", nil, S.no_power, 99, 99, { in_fog = true }),  -- uncharted: skipped
+  ent("stone-furnace", nil, S.no_power, 99, 99),  -- uncharted: skipped
   ent("steel-furnace", nil, S.full_output, -1, 4),
 }
 local r = warnings.map_warnings({})

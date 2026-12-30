@@ -12,6 +12,7 @@ local items = require("scripts.items")
 local approach = require("scripts.actions.approach")
 local provenance = require("scripts.provenance")
 local vision = require("scripts.vision")
+local trains = require("scripts.trains")
 local compat = require("scripts.compat")
 
 local M = {}
@@ -263,7 +264,7 @@ local MAX_STOP_NAME = 199
 local NO_LIMIT = 4294967295 -- what the game reports for "no train limit"
 
 local function known_stops(c)
-  return vision.filter_known(c.surface.find_entities_filtered({ type = "train-stop", force = c.force }), c.surface, c.force)
+  return vision.filter_known(trains.stops(c.surface, c.force), c.surface, c.force)
 end
 
 function M.set_train_stop.start(task)

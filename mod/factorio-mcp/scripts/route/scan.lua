@@ -11,6 +11,7 @@ local vision = require("scripts.vision")
 local compat = require("scripts.compat")
 local companion = require("scripts.companion")
 local belt_types = require("scripts.belt_types")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -88,11 +89,18 @@ end
 -- opts = {surface, force, place_name (belt or pipe entity), ug_name,
 --         clear_obstacles, avoid = {{x1,y1,x2,y2},...}, planned = {{x,y,dir16},...},
 --         queued = false to ignore belts in build jobs, skip_lane = character whose jobs don't count}
-function M.build(opts, x1, y1, x2, y2)
+-- job: the grid is read over several ticks and its data kept in the job.
+function M.build(opts, x1, y1, x2, y2, job)
+  job = slices.job(job)
   local surface, force = opts.surface, opts.force
   local W, H = x2 - x1 + 1, y2 - y1 + 1
-  local g = { W = W, H = H, x0 = x1, y0 = y1, feed = {}, touch = {}, belt = {}, ug = {}, ug_dir = {}, belt_who = {}, feed_who = {},
-    fluid_src = {}, fluid_src_fluid = {}, fluid_src_who = {} }
+  local data = job:state("grid", function()
+    return { feed = {}, touch = {}, belt = {}, ug = {}, ug_dir = {}, belt_who = {}, feed_who = {},
+      fluid_src = {}, fluid_src_fluid = {}, fluid_src_who = {}, blocked = {}, soft = {}, avoid = {} }
+  end)
+  -- the grid itself has functions and metatables: made anew on every run
+  local g = { W = W, H = H, x0 = x1, y0 = y1 }
+  for k, v in pairs(data) do g[k] = v end
 
   local function idx(x, y)
     x, y = math.floor(x) - x1, math.floor(y) - y1
@@ -101,7 +109,7 @@ function M.build(opts, x1, y1, x2, y2)
   end
   g.idx = idx
 
-  local area = { { x1 - 1, y1 - 1 }, { x2 + 2, y2 + 2 } }
+  local box = { x1 - 1, y1 - 1, x2 + 2, y2 + 2 }
 
   -- A belt-like thing: its tiles are taken, and the tile it outputs into is fed.
   -- who = { kind = "belt"|"ghost"|"queued"|"planned", name, x, y, job, by }
@@ -140,21 +148,19 @@ function M.build(opts, x1, y1, x2, y2)
   end
 
   -- belts of every force
-  for _, e in ipairs(surface.find_entities_filtered({ area = area, type = BELT_TYPES })) do
+  job:sweep("grid_belts", { surface = surface, box = box, filter = { type = BELT_TYPES }, cost = 12, visit = function(e)
     local ug_type
     if e.type == "underground-belt" then ug_type = e.belt_to_ground_type end
     add_belt(e.type, e.name, e.position.x, e.position.y, e.direction, ug_type, { kind = "belt" })
-  end
+  end })
   -- ghosts of belts (robots or a blueprint will build them)
-  pcall(function()
-    for _, e in ipairs(surface.find_entities_filtered({ area = area, ghost_type = BELT_TYPES })) do
+  job:sweep("grid_ghosts", { surface = surface, box = box, filter = { ghost_type = BELT_TYPES }, cost = 12, visit = function(e)
       local ug_type
       if e.ghost_type == "underground-belt" then pcall(function() ug_type = e.belt_to_ground_type end) end
       add_belt(e.ghost_type, e.ghost_name, e.position.x, e.position.y, e.direction, ug_type, { kind = "ghost" })
-    end
-  end)
+  end })
   -- belts queued in build jobs (characters of this force on this surface), not built yet
-  if opts.queued ~= false then
+  if opts.queued ~= false then job:once("grid_queued", 100, function()
     for _, q in ipairs(M.queued_belts(surface, opts.skip_lane, force, { x1 - 1, y1 - 1, x2 + 2, y2 + 2 })) do
       local x, y = q.x, q.y
       if q.type ~= "splitter" then
@@ -164,10 +170,10 @@ function M.build(opts, x1, y1, x2, y2)
       end
       add_belt(q.type, q.name, x, y, q.dir16, q.ug_type, { kind = "queued", job = q.job, by = q.who })
     end
-  end
+  end) end
 
   -- inserters pick up / drop, drills drop: those tiles interact with anything placed there
-  for _, e in ipairs(surface.find_entities_filtered({ area = area, type = { "inserter", "mining-drill" } })) do
+  job:sweep("grid_droppers", { surface = surface, box = box, filter = { type = { "inserter", "mining-drill" } }, cost = 5, visit = function(e)
     local ok = pcall(function()
       if e.type == "inserter" then
         local i = idx(e.pickup_position.x, e.pickup_position.y)
@@ -177,15 +183,16 @@ function M.build(opts, x1, y1, x2, y2)
       if j then g.touch[j] = true end
     end)
     if not ok then end
-  end
+  end })
 
   -- fluid connections: record which tiles foreign connections point at, and
   -- the fluid each holds (or is filtered to; false = empty, so unknown)
   if opts.fluid then
-    for _, e in ipairs(surface.find_entities_filtered({ area = area })) do
+    job:sweep("grid_fluids", { surface = surface, box = box, filter = {}, cost = 3, visit = function(e)
       pcall(function()
         local nfb = compat.fluid_count(e)
         if nfb == 0 then return end
+        job:spend(20)
         if e.type == "pipe-to-ground" then
           local i = idx(e.position.x, e.position.y)
           if i then g.ug[i] = e.name end
@@ -209,11 +216,12 @@ function M.build(opts, x1, y1, x2, y2)
           end
         end
       end)
-    end
+    end })
   end
 
   -- agent-supplied areas to keep clear and belts planned but not built yet
-  local avoid = {}
+  local avoid = g.avoid
+  job:once("grid_planned", 200, function()
   for _, b in ipairs(opts.avoid or {}) do
     for x = math.floor(b[1]), math.ceil(b[3]) - 1 do
       for y = math.floor(b[2]), math.ceil(b[4]) - 1 do
@@ -228,10 +236,11 @@ function M.build(opts, x1, y1, x2, y2)
         { kind = "planned" })
     end
   end
+  end)
 
   -- lazy, memoized legality
   local known_chunk = {}
-  local soft_memo = {}
+  local blocked_memo, soft_memo = g.blocked, g.soft
   local function known(x, y)
     local k = math.floor(x / 32) .. "," .. math.floor(y / 32)
     local v = known_chunk[k]
@@ -246,6 +255,7 @@ function M.build(opts, x1, y1, x2, y2)
   local function check(i)
     local x, y = (i % W) + x1, math.floor(i / W) + y1
     if avoid[i] or not known(x, y) then return true end
+    job:spend(30)
     local pos = { x + 0.5, y + 0.5 }
     local fits = surface.can_place_entity({ name = opts.place_name, position = pos, direction = 0, force = force,
       build_check_type = defines.build_check_type.blueprint_ghost, forced = true })
@@ -260,7 +270,11 @@ function M.build(opts, x1, y1, x2, y2)
     return false
   end
   g.blocked = setmetatable({}, { __index = function(t, i)
-    local v = check(i)
+    local v = blocked_memo[i]
+    if v == nil then
+      v = check(i)
+      blocked_memo[i] = v
+    end
     rawset(t, i, v)
     return v
   end })

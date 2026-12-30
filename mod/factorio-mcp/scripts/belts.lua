@@ -15,6 +15,7 @@ local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local approach = require("scripts.actions.approach")
 local lanes_mod = require("scripts.lanes")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -58,16 +59,11 @@ local function lanes(e)
   return out, n, lines
 end
 
--- whether two LuaTransportLine objects are the same internal line (lines
--- can span multiple tiles). Falls back to identity when line_equals is
--- unavailable — then runs cannot be told apart and counting stays per-tile.
-local function same_line(a, b)
-  if a == nil or b == nil then return false end
-  local same = false
-  pcall(function() same = a:line_equals(b) end)
-  if not same then same = (a == b) end
-  return same
-end
+-- Whether two line objects are the same line. Only identity counts:
+-- line_equals is true for the whole belt run ahead (measured on 2.1.28:
+-- neighbouring tiles "equal" while their contents and lengths are per tile),
+-- so merging by it would drop most of a belt's items.
+local function same_line(a, b) return a ~= nil and a == b end
 
 -- Belt capacity per lane in items/s: speed (tiles/s) x 4 items per tile, x belt stacking.
 local function lane_capacity(e, force)
@@ -170,33 +166,43 @@ local function dead_end(c, e)
 end
 
 -- Walk one way from `start`, collecting belts in order (with a cap).
-local function walk(start, step, known)
-  local list, seen = {}, {}
-  local e = start
-  while e and e.valid and not seen[e.unit_number] and #list < MAX_TILES do
-    if not known(e.position) then break end
+-- st = the walk's saved state.
+local function walk(job, st, start, step, known)
+  if not st.list then st.list, st.seen, st.at = {}, {}, start end
+  local list, seen = st.list, st.seen
+  while st.at do
+    local e = st.at
+    if #list % 16 == 0 then job:check() end
+    if not (e.valid and not seen[e.unit_number] and #list < MAX_TILES and known(e.position)) then break end
+    job:spend(12)
     seen[e.unit_number] = true
     list[#list + 1] = e
-    e = step(e)[1]
+    st.at = step(e)[1]
   end
+  st.at = nil
   return list
 end
 
-function M.trace(params)
-  local c = companion.require_companion()
+function M.trace(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local p = params.position
   if type(p) ~= "table" or type(p.x) ~= "number" or type(p.y) ~= "number" then error("trace_belt needs x and y") end
   vision.require_known(c.surface, c.force, p, "the belt there")
-  local start = belt_at(c, p)
+  local start = job:once("start", 20, function() return belt_at(c, p) end)
   if not start then error(string.format("no belt at (%.1f, %.1f)", p.x, p.y)) end
+  if not start.valid then error("the belt was removed while it was traced") end
   local function known(q) return vision.is_known(c.surface, c.force, q) end
 
-  local down = walk(start, next_down, known)
-  local up_list = walk(start, next_up, known)
+  local down = walk(job, job:state("down"), start, next_down, known)
+  local up_list = walk(job, job:state("up"), start, next_up, known)
   -- the line in travel order: upstream (reversed, without start) + downstream
   local line = {}
   for i = #up_list, 2, -1 do line[#line + 1] = up_list[i] end
   for _, e in ipairs(down) do line[#line + 1] = e end
+  for _, e in ipairs(line) do
+    if not e.valid then error("the belt line changed while it was traced — trace it again") end
+  end
 
   local on_line = {}
   for i, e in ipairs(line) do on_line[math.floor(e.position.x) .. "," .. math.floor(e.position.y)] = i end
@@ -211,10 +217,13 @@ function M.trace(params)
   -- 61-tile segment, a 49-tile lab-spine leg read 1% full while holding
   -- 83%. A line can continue through a corner into the next leg; it carries
   -- its items and length to every leg it touches, counted once).
-  local legs, cur = {}, nil
+  local acc = job:state("acc", function() return { legs = {}, runs = { left = {}, right = {} }, feeds = {}, takes = {} } end)
+  local legs = acc.legs
   local cap = lane_capacity(start, c.force)
-  local runs = { left = {}, right = {} } -- unique internal lines per side
-  for _, e in ipairs(line) do
+  local runs = acc.runs -- unique internal lines per side
+  job:range("items", 1, #line, 40, function(k)
+    local e = line[k]
+    local cur = legs[#legs]
     local items, n, lines = lanes(e)
     local kind = e.type == "underground-belt" and ("underground " .. e.belt_to_ground_type)
       or (e.type == "splitter" and "splitter" or nil)
@@ -229,10 +238,12 @@ function M.trace(params)
     for _, side in ipairs({ "left", "right" }) do
       local l = lines[side]
       if l then
+        -- one line's tiles follow each other (a closed loop may end in the
+        -- line it began with)
         local entry
-        for _, r in ipairs(runs[side]) do
-          if same_line(r.line, l) then entry = r break end
-        end
+        local list = runs[side]
+        if #list > 0 and same_line(list[#list].line, l) then entry = list[#list]
+        elseif #list > 0 and same_line(list[1].line, l) then entry = list[1] end
         if not entry then
           local len
           pcall(function() len = l.line_length end)
@@ -243,7 +254,7 @@ function M.trace(params)
           entry.n = n[side]
         end
         entry.tiles = entry.tiles + 1
-        entry.leg_marks[cur] = true
+        entry.leg_marks[#legs] = true
       else
         -- no line object to compare (the read failed): count per tile
         for name, k in pairs(items[side] or {}) do
@@ -252,25 +263,35 @@ function M.trace(params)
         cur["n_" .. side] = cur["n_" .. side] + n[side]
       end
     end
-  end
-  for _, leg in ipairs(legs) do
+  end)
+  -- the runs under each leg
+  local under = job:once("under", 100 + 2 * #line, function()
+    local under = {}
+    for i = 1, #legs do under[i] = { left = {}, right = {} } end
+    for _, side in ipairs({ "left", "right" }) do
+      for _, r in ipairs(runs[side]) do
+        for i in pairs(r.leg_marks) do table.insert(under[i][side], r) end
+      end
+    end
+    return under
+  end)
+  job:range("legs", 1, #legs, 10, function(k)
+    local leg = legs[k]
     local sides = SIDES[leg.direction] or { "?", "?" }
     leg.left_side, leg.right_side = sides[1], sides[2]
     leg.moving = DIR[leg.direction] or tostring(leg.direction)
     for _, side in ipairs({ "left", "right" }) do
       local n, len = 0, 0
-      for _, r in ipairs(runs[side]) do
-        if r.leg_marks[leg] then
-          for name, k in pairs(r.items) do leg[side][name] = (leg[side][name] or 0) + k end
-          n = n + r.n
-          len = len + math.max(r.len or r.tiles, r.tiles, 1)
-        end
+      for _, r in ipairs(under[k][side]) do
+        for name, count in pairs(r.items) do leg[side][name] = (leg[side][name] or 0) + count end
+        n = n + r.n
+        len = len + math.max(r.len or r.tiles, r.tiles, 1)
       end
       leg["n_" .. side] = leg["n_" .. side] + n
       local denom = 4 * (len > 0 and len or leg.tiles)
       leg["fill_" .. side] = denom > 0 and math.floor(100 * leg["n_" .. side] / denom + 0.5) or 0
     end
-  end
+  end)
 
   -- feeders and takers: inserters and drills touching the line, side-loads
   local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
@@ -278,15 +299,15 @@ function M.trace(params)
     x1, y1 = math.min(x1, e.position.x), math.min(y1, e.position.y)
     x2, y2 = math.max(x2, e.position.x), math.max(y2, e.position.y)
   end
-  local feeds, takes = {}, {}
+  local feeds, takes = acc.feeds, acc.takes
   -- the lane each feeder fills (predict_lane's rules); a failed guess adds nothing
   local lw = lanes_mod.world(c.surface, c.force, nil)
   local function lane_note(f)
     local ok, v = pcall(f)
     return ok and v or ""
   end
-  for _, e in ipairs(c.surface.find_entities_filtered({ area = { { x1 - 4, y1 - 4 }, { x2 + 4, y2 + 4 } },
-    type = { "inserter", "mining-drill" } })) do
+  job:sweep("droppers", { surface = c.surface, box = { x1 - 4, y1 - 4, x2 + 4, y2 + 4 }, cost = 6,
+    filter = { type = { "inserter", "mining-drill" } }, visit = function(e)
     pcall(function()
       if e.type == "inserter" then
         if line_index(e.pickup_position) then
@@ -294,6 +315,7 @@ function M.trace(params)
         end
       end
       if line_index(e.drop_position) then
+        job:spend(100)
         feeds[#feeds + 1] = string.format("%s at (%.1f, %.1f)%s", e.name, e.position.x, e.position.y,
           lane_note(function()
             local r = lw:predict_dropper({ name = e.name, type = e.type, direction = e.direction or 0,
@@ -302,8 +324,9 @@ function M.trace(params)
           end))
       end
     end)
-  end
-  for idx, e in ipairs(line) do
+  end })
+  job:range("side_loads", 1, #line, 8, function(idx)
+    local e = line[idx]
     local prev = line[idx - 1]
     for _, s in ipairs(e.belt_neighbours.inputs or {}) do
       if not (prev and s == prev) and not line_index(s.position) then
@@ -319,9 +342,10 @@ function M.trace(params)
             end
             return nil
           end))
+        job:spend(100)
       end
     end
-  end
+  end)
 
   -- ends
   local first, last = line[1], line[#line]

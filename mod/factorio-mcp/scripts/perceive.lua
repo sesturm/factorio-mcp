@@ -9,6 +9,7 @@ local vision = require("scripts.vision")
 local items = require("scripts.items")
 local power_watch = require("scripts.power_watch")
 local hazards = require("scripts.hazards")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -44,17 +45,15 @@ local inventory_map = items.inventory_map
 
 -- Cluster resource entities into per-name patches: bucket into PATCH_CELL
 -- grid cells, then flood-fill cells that touch (8-neighbor) into one patch.
-local function cluster_resources(entities, origin)
-  local grids = {} -- resource name -> { ["cx,cy"] = cell }
-  for _, e in ipairs(entities) do
-    if e.valid then
+-- grids: resource name -> { ["cx,cy"] = cell }, filled one entity at a time.
+local function bucket_resource(grids, e, p)
       local grid = grids[e.name]
       if not grid then
         grid = {}
         grids[e.name] = grid
       end
-      local cx = math.floor(e.position.x / PATCH_CELL)
-      local cy = math.floor(e.position.y / PATCH_CELL)
+      local cx = math.floor(p.x / PATCH_CELL)
+      local cy = math.floor(p.y / PATCH_CELL)
       local key = cx .. "," .. cy
       local cell = grid[key]
       if not cell then
@@ -63,11 +62,11 @@ local function cluster_resources(entities, origin)
       end
       cell.count = cell.count + 1
       cell.amount = cell.amount + (e.amount or 0)
-      cell.sx = cell.sx + e.position.x
-      cell.sy = cell.sy + e.position.y
-    end
-  end
+      cell.sx = cell.sx + p.x
+      cell.sy = cell.sy + p.y
+end
 
+local function join_patches(grids, origin)
   local patches = {}
   for name, grid in pairs(grids) do
     local visited = {}
@@ -112,20 +111,19 @@ end
 
 -- Group same-force entities by prototype name with count, nearest position
 -- and a histogram of entity_status names (omitted when no entity reports one).
-local function structure_groups(entities, origin, status_names)
-  local groups = {}
-  for _, e in ipairs(entities) do
-    if e.valid and e.type ~= "character" then
-      local g = groups[e.name]
+local function group_structure(groups, e, p, origin, status_names)
+    if e.type ~= "character" then
+      local name = e.name
+      local g = groups[name]
       if not g then
-        g = { name = e.name, count = 0, _distance = math.huge, _statuses = {}, _seen_status = false }
-        groups[e.name] = g
+        g = { name = name, count = 0, _distance = math.huge, _statuses = {}, _seen_status = false }
+        groups[name] = g
       end
       g.count = g.count + 1
-      local d = distance(e.position, origin)
+      local d = distance(p, origin)
       if d < g._distance then
         g._distance = d
-        g.nearest = { x = round1(e.position.x), y = round1(e.position.y) }
+        g.nearest = { x = round1(p.x), y = round1(p.y) }
       end
       -- entity.status can throw on some types
       local ok, st = pcall(function() return e.status end)
@@ -135,8 +133,9 @@ local function structure_groups(entities, origin, status_names)
         g._seen_status = true
       end
     end
-  end
+end
 
+local function list_structures(groups)
   local list = {}
   for _, g in pairs(groups) do
     list[#list + 1] = g
@@ -155,28 +154,35 @@ end
 -- producers. Rates read via get_flow_count over the last minute, in joules.
 local MAX_POWER_NAMES = 50
 
-local function collect_power(surface, force, origin, radius, structures)
-  local poles = vision.filter_known(surface.find_entities_filtered({
-    position = origin,
-    radius = radius,
-    type = "electric-pole",
-    force = force,
-  }), surface, force)
-  if #poles == 0 then return nil end
+local GENERATOR_TYPES = { "generator", "burner-generator", "solar-panel", "fusion-generator",
+  "electric-energy-interface" }
 
+local function collect_power(surface, force, origin, radius, structures, job)
   -- Pick the network with the most poles in view.
-  local by_net, best_id, best_n = {}, nil, 0
-  for _, pole in ipairs(poles) do
-    local ok, id = pcall(function() return pole.electric_network_id end)
-    if ok and id then
-      by_net[id] = by_net[id] or { n = 0, pole = pole }
-      by_net[id].n = by_net[id].n + 1
-      if by_net[id].n > best_n then
-        best_id, best_n = id, by_net[id].n
+  local acc = job:state("power", function() return { by_net = {}, best_n = 0, cap_j = 0, gens = 0 } end)
+  local by_net = acc.by_net
+  job:sweep("power_poles", slices.circle(origin, radius, { surface = surface, cost = 5,
+    filter = { force = force, type = "electric-pole" }, chunk_ok = vision.known_fn(surface, force),
+    visit = function(pole)
+      local ok, id = pcall(function() return pole.electric_network_id end)
+      if ok and id then
+        by_net[id] = by_net[id] or { n = 0, pole = pole }
+        by_net[id].n = by_net[id].n + 1
+        if by_net[id].n > acc.best_n then acc.best_id, acc.best_n = id, by_net[id].n end
       end
-    end
-  end
+    end }))
+  local best_id = acc.best_id
   if not best_id then return nil end
+  -- Capacity: what the network's generators could deliver at most (the
+  -- production figure only follows demand, so it looks like a ceiling).
+  job:sweep("power_gens", { surface = surface, cost = 20, filter = { force = force, type = GENERATOR_TYPES },
+    visit = function(g)
+      local ok, id = pcall(function() return g.electric_network_id end)
+      if ok and id == best_id then
+        local okp, j = pcall(function() return g.prototype.get_max_energy_production(g.quality) end)
+        if okp and j then acc.cap_j = acc.cap_j + j acc.gens = acc.gens + 1 end
+      end
+    end })
   local networks = 0
   for _ in pairs(by_net) do networks = networks + 1 end
 
@@ -217,23 +223,10 @@ local function collect_power(surface, force, origin, radius, structures)
     out.top_consumers_kw = top
   end)
 
-  -- Capacity: what the network's generators could deliver at most (the
-  -- production figure only follows demand, so it looks like a ceiling).
-  pcall(function()
-    local cap_j, gens = 0, 0
-    for _, g in ipairs(surface.find_entities_filtered({ force = force, limit = 3000,
-      type = { "generator", "burner-generator", "solar-panel", "fusion-generator", "electric-energy-interface" } })) do
-      local ok, id = pcall(function() return g.electric_network_id end)
-      if ok and id == best_id then
-        local okp, j = pcall(function() return g.prototype.get_max_energy_production(g.quality) end)
-        if okp and j then cap_j = cap_j + j gens = gens + 1 end
-      end
-    end
-    if gens > 0 then
-      out.capacity_kw = math.floor(cap_j * 60 / 1000 + 0.5)
-      out.generators = gens
-    end
-  end)
+  if acc.gens > 0 then
+    out.capacity_kw = math.floor(acc.cap_j * 60 / 1000 + 0.5)
+    out.generators = acc.gens
+  end
 
   -- Machines starving for power right now (from the status histograms).
   local starving = 0
@@ -248,8 +241,8 @@ local function collect_power(surface, force, origin, radius, structures)
 end
 
 -- Shared with scripts/analyze.lua.
-function M.power_summary(surface, force, origin, radius, structures)
-  return collect_power(surface, force, origin, radius, structures)
+function M.power_summary(surface, force, origin, radius, structures, job)
+  return collect_power(surface, force, origin, radius, structures, slices.job(job))
 end
 
 -- Lightweight inventory peek (your own character only).
@@ -262,10 +255,41 @@ function M.check_inventory(params)
   }
 end
 
-function M.get_state(params)
+function M.get_state(params, job)
+  job = slices.job(job)
   local radius = math.max(1, math.min(tonumber(params.radius) or DEFAULT_RADIUS, MAX_RADIUS))
   local c = companion.require_companion()
-  local origin, surface, force = c.position, c.surface, c.force
+  local view = job:view(c)
+  local origin, surface, force = view.position, view.surface, view.force
+
+  -- The scans first; what they need is kept in the job, and everything after
+  -- them is read in the tick that answers.
+  local acc = job:state("acc", function() return { grids = {}, trees = 0, groups = {}, enemies = { spawners = 0 } } end)
+  local known = vision.known_fn(surface, force)
+  job:sweep("resources", slices.circle(origin, radius, { surface = surface, filter = { type = "resource" },
+    chunk_ok = known, cost = 6, visit = function(e, p) bucket_resource(acc.grids, e, p) end }))
+  job:sweep("trees", slices.circle(origin, radius, { surface = surface, filter = { type = "tree" },
+    chunk_ok = known, cost = 1, visit = function() acc.trees = acc.trees + 1 end }))
+  local status_names = {}
+  for name, value in pairs(defines.entity_status) do
+    status_names[value] = name
+  end
+  job:sweep("own", slices.circle(origin, radius, { surface = surface, filter = { force = force },
+    chunk_ok = known, cost = 5, visit = function(e, p) group_structure(acc.groups, e, p, origin, status_names) end }))
+  -- Enemies only count when visible right now (fog of war).
+  local seen_by = {}
+  job:sweep("enemies", slices.circle(origin, radius, { surface = surface, filter = { force = game.forces.enemy },
+    cost = 6, visit = function(e, p)
+      if not vision.is_visible(surface, force, p, seen_by) then return end
+      local t = e.type
+      if t == "unit-spawner" then acc.enemies.spawners = acc.enemies.spawners + 1 end
+      if t == "unit" or t == "unit-spawner" or t == "turret" or t == "spider-unit" or t == "segmented-unit" then
+        local d = distance(p, origin)
+        if not acc.nearest_enemy or d < acc.nearest_enemy then acc.nearest_enemy = d end
+      end
+    end }))
+  local structures = job:once("structures", 50, function() return list_structures(acc.groups) end)
+  local power = collect_power(surface, force, origin, radius, structures, job)
 
   local out = { tick = game.tick }
 
@@ -313,47 +337,18 @@ function M.get_state(params)
   end
   if #players > 0 then out.players = players end
 
-  local patches = cluster_resources(vision.filter_known(
-    surface.find_entities_filtered({ position = origin, radius = radius, type = "resource" }),
-    surface, force), origin)
+  local patches = join_patches(acc.grids, origin)
   if #patches > 0 then out.resource_patches = patches end
 
-  out.trees_nearby = #vision.filter_known(
-    surface.find_entities_filtered({ position = origin, radius = radius, type = "tree" }), surface, force)
-
-  local status_names = {}
-  for name, value in pairs(defines.entity_status) do
-    status_names[value] = name
-  end
-  local structures = structure_groups(vision.filter_known(
-    surface.find_entities_filtered({ position = origin, radius = radius, force = force }), surface, force),
-    origin, status_names)
+  out.trees_nearby = acc.trees
   if #structures > 0 then out.structures = structures end
-
-  local power = collect_power(surface, force, origin, radius, structures)
   if power then out.power = power end
   -- Power early warnings for the whole surface (not just the scan radius).
   local warnings = power_watch.active(surface, force)
   if #warnings > 0 then out.power_warnings = warnings end
 
-  -- Enemies only count when visible right now (fog of war).
-  local enemy_list = vision.filter_visible(surface.find_entities_filtered({
-    position = origin,
-    radius = radius,
-    force = game.forces.enemy,
-  }), surface, force)
-  local enemies = { spawners = 0 }
-  local nearest_d
-  for _, e in ipairs(enemy_list) do
-    if e.type == "unit-spawner" then enemies.spawners = enemies.spawners + 1 end
-    if e.type == "unit" or e.type == "unit-spawner" or e.type == "turret" or e.type == "spider-unit"
-      or e.type == "segmented-unit" then
-      local d = distance(e.position, origin)
-      if not nearest_d or d < nearest_d then nearest_d = d end
-    end
-  end
-  if nearest_d then enemies.nearest_distance = round_dist(nearest_d) end
-  out.enemies = enemies
+  if acc.nearest_enemy then acc.enemies.nearest_distance = round_dist(acc.nearest_enemy) end
+  out.enemies = acc.enemies
   -- Damaging ground fire (spitter acid, flames) within 8 tiles of the
   -- character and whether it stands in one (#96); enemy puddles only while
   -- visible. Not enemies: they never count above.

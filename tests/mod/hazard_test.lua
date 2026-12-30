@@ -70,6 +70,11 @@ local function wrap(e)
 end
 
 local surface = { index = 1, name = "nauvis" }
+surface.count_entities_filtered = function(f) return #surface.find_entities_filtered(f) end
+surface.get_chunks = function()
+  local n = 0
+  return function() n = n + 1 if n <= 4 then return { x = (n - 1) % 2 * 4 - 4, y = n > 2 and 0 or -4 } end end
+end
 surface.find_entities_filtered = function(f)
   if scan_breaks then error("scan broke") end
   if rail_scan_breaks and type(f.type) == "table" then
@@ -183,6 +188,7 @@ package.loaded["scripts.companion"] = {
 package.loaded["scripts.vision"] = {
   is_known = function(_, _, pos) return not unknown(pos) end,
   is_visible = function(_, _, pos) return not fogged(pos) end,
+  known_fn = function() return function() return true end end,
   filter_known = function(list)
     local out = {}
     for _, e in ipairs(list) do if e.valid and not unknown(e.position) then out[#out + 1] = e end end

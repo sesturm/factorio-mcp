@@ -53,4 +53,13 @@ data:extend({
     maximum_value = 16,
     order = "f",
   },
+  {
+    type = "int-setting",
+    name = "factorio-mcp-scan-budget",
+    setting_type = "runtime-global",
+    default_value = 3000,
+    minimum_value = 200,
+    maximum_value = 16000,
+    order = "g",
+  },
 })

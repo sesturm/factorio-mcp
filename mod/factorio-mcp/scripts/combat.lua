@@ -8,6 +8,7 @@ local companion = require("scripts.companion")
 local events = require("scripts.events")
 local vision = require("scripts.vision")
 local enemy_info = require("scripts.enemies")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -81,120 +82,129 @@ end
 
 -- Group enemy entities into position clusters: bucket into CLUSTER_CELL
 -- grid cells, then flood-fill 8-neighbour cells into one cluster.
-local function cluster_enemies(entities)
-  local cells = {}
-  for _, e in ipairs(entities) do
-    if e.valid then
-      local cx = math.floor(e.position.x / CLUSTER_CELL)
-      local cy = math.floor(e.position.y / CLUSTER_CELL)
+-- bucket_enemy fills the cells, cluster_cells joins them.
+local function bucket_enemy(cells, list, e, p)
+      local cx = math.floor(p.x / CLUSTER_CELL)
+      local cy = math.floor(p.y / CLUSTER_CELL)
       local key = cx .. "," .. cy
       local cell = cells[key]
       if not cell then
         cell = { cx = cx, cy = cy, count = 0, sx = 0, sy = 0, by_name = {}, types = {}, type_of = {} }
         cells[key] = cell
+        list[#list + 1] = cell
       end
       cell.count = cell.count + 1
-      cell.sx = cell.sx + e.position.x
-      cell.sy = cell.sy + e.position.y
+      cell.sx = cell.sx + p.x
+      cell.sy = cell.sy + p.y
       cell.by_name[e.name] = (cell.by_name[e.name] or 0) + 1
       cell.types[e.type] = (cell.types[e.type] or 0) + 1
       cell.type_of[e.name] = e.type
+end
+
+-- Resumable: st is the saved state, st.clusters the result.
+local function cluster_cells(job, st, cells, list)
+  st.clusters, st.i = st.clusters or {}, st.i or 1
+  while st.i <= #list do
+    local g = st.group
+    if not g then
+      local first = list[st.i]
+      if not first.seen then
+        first.seen = true
+        g = { count = 0, sx = 0, sy = 0, by_name = {}, types = {}, type_of = {}, stack = { first } }
+        st.group = g
+      end
     end
-  end
-  local clusters = {}
-  for key, cell in pairs(cells) do
-    if not cell.seen then
-      cell.seen = true
-      local stack = { cell }
-      local count, sx, sy, by_name, types, type_of = 0, 0, 0, {}, {}, {}
-      while #stack > 0 do
-        local cl = table.remove(stack)
-        count = count + cl.count
-        sx = sx + cl.sx
-        sy = sy + cl.sy
-        for n, k in pairs(cl.by_name) do by_name[n] = (by_name[n] or 0) + k end
-        for n, k in pairs(cl.types) do types[n] = (types[n] or 0) + k end
-        for n, t in pairs(cl.type_of) do type_of[n] = t end
-        for dx = -1, 1 do
-          for dy = -1, 1 do
-            if dx ~= 0 or dy ~= 0 then
-              local nc = cells[(cl.cx + dx) .. "," .. (cl.cy + dy)]
-              if nc and not nc.seen then
-                nc.seen = true
-                stack[#stack + 1] = nc
-              end
+    local pops = 0
+    while g and #g.stack > 0 do
+      if pops % 8 == 0 then job:check() end
+      pops = pops + 1
+      job:spend(25)
+      local cl = table.remove(g.stack)
+      g.count = g.count + cl.count
+      g.sx = g.sx + cl.sx
+      g.sy = g.sy + cl.sy
+      for n, k in pairs(cl.by_name) do g.by_name[n] = (g.by_name[n] or 0) + k end
+      for n, k in pairs(cl.types) do g.types[n] = (g.types[n] or 0) + k end
+      for n, t in pairs(cl.type_of) do g.type_of[n] = t end
+      for dx = -1, 1 do
+        for dy = -1, 1 do
+          if dx ~= 0 or dy ~= 0 then
+            local nc = cells[(cl.cx + dx) .. "," .. (cl.cy + dy)]
+            if nc and not nc.seen then
+              nc.seen = true
+              g.stack[#g.stack + 1] = nc
             end
           end
         end
       end
-      clusters[#clusters + 1] = {
-        count = count,
-        center = { x = round1(sx / count), y = round1(sy / count) },
-        by_name = by_name,
-        types = types,
-        type_of = type_of,
-      }
     end
+    if g then
+      st.clusters[#st.clusters + 1] = {
+        count = g.count,
+        center = { x = round1(g.sx / g.count), y = round1(g.sy / g.count) },
+        by_name = g.by_name,
+        types = g.types,
+        type_of = g.type_of,
+      }
+      st.group = nil
+    end
+    st.i = st.i + 1
   end
-  return clusters
+  return st.clusters
 end
 
-function M.report(params)
-  local c = companion.require_companion()
+function M.report(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local out = { surface = surface.name, tick = game.tick }
 
   -- damage layer: our entities below max health (combat/collision damage —
   -- healthy machines never lose health)
-  local damaged = {}
-  for _, e in ipairs(surface.find_entities_filtered({ force = force })) do
+  -- the ammo check only ever looked at the "turret" type; kept as it was
+  local acc = job:state("acc", function() return { damaged = {}, dry = {}, cells = {}, cell_list = {} } end)
+  local damaged, dry = acc.damaged, acc.dry
+  job:sweep("own", { surface = surface, filter = { force = force }, cost = 4, visit = function(e, p)
     local ok, hp, max_hp = pcall(function() return e.health, e.max_health end)
     if ok and hp and max_hp and max_hp > 0 and hp < max_hp then
       damaged[#damaged + 1] = {
         name = e.name,
-        x = round1(e.position.x),
-        y = round1(e.position.y),
+        x = round1(p.x),
+        y = round1(p.y),
         hp = math.floor(hp + 0.5),
         max_hp = math.floor(max_hp + 0.5),
         pct = math.floor(hp / max_hp * 100 + 0.5),
       }
     end
-  end
-  table.sort(damaged, function(a, b) return a.pct < b.pct end)
-  while #damaged > MAX_DAMAGED do table.remove(damaged) end
-  if #damaged > 0 then out.damaged = damaged end
-
-  -- turrets with an empty ammo inventory (the turret-out-of-ammo alert)
-  local dry = {}
-  for _, e in ipairs(surface.find_entities_filtered({ force = force, type = "turret" })) do
-    local ok, inv = pcall(e.get_inventory, defines.inventory.turret_ammo)
-    if ok and inv then
-      local ok2, empty = pcall(function() return inv.is_empty() end)
-      if ok2 and empty then
-        dry[#dry + 1] = { name = e.name, x = round1(e.position.x), y = round1(e.position.y) }
+    -- turrets with an empty ammo inventory (the turret-out-of-ammo alert)
+    if e.type == "turret" then
+      local ok1, inv = pcall(e.get_inventory, defines.inventory.turret_ammo)
+      if ok1 and inv then
+        local ok2, empty = pcall(function() return inv.is_empty() end)
+        if ok2 and empty then
+          dry[#dry + 1] = { name = e.name, x = round1(p.x), y = round1(p.y) }
+        end
       end
     end
-  end
+  end })
+  job:once("damaged", 2 * #damaged, function()
+    table.sort(damaged, function(a, b) return a.pct < b.pct end)
+    while #damaged > MAX_DAMAGED do table.remove(damaged) end
+  end)
+  if #damaged > 0 then out.damaged = damaged end
   if #dry > 0 then out.turrets_no_ammo = dry end
 
   -- enemy clusters on charted ground (the map rule: own-force vision)
   -- combat entities only: acid puddles, streams and projectiles are noise
-  local enemies = {}
-  for _, e in ipairs(surface.find_entities_filtered({ force = game.forces.enemy })) do
-    if e.valid and not NOT_COMBATANTS[e.type] then enemies[#enemies + 1] = e end
-  end
-  enemies = vision.filter_known(enemies, surface, force)
-  local clusters = cluster_enemies(enemies)
-  for _, cl in ipairs(clusters) do
-    local best, best_d = nil, nil
-    for _, e in ipairs(surface.find_entities_filtered({
-      position = { x = cl.center.x, y = cl.center.y }, radius = NEAREST_RADIUS, force = force,
-    })) do
-      local d = distance(cl.center.x, cl.center.y, e.position.x, e.position.y)
-      if not best_d or d < best_d then best_d, best = d, e.name end
-    end
-    cl.nearest = best and { name = best, distance = math.floor(best_d + 0.5) } or nil
-  end
+  job:sweep("enemies", { surface = surface, filter = { force = game.forces.enemy }, cost = 6,
+    chunk_ok = vision.known_fn(surface, force), visit = function(e, p)
+      if not NOT_COMBATANTS[e.type] then bucket_enemy(acc.cells, acc.cell_list, e, p) end
+    end })
+  local clusters = cluster_cells(job, job:state("clusters"), acc.cells, acc.cell_list)
+  job:each("nearest", 60, function() return clusters end, function(cl)
+    local best, best_d = slices.nearest(job, surface, cl.center, NEAREST_RADIUS, { force = force })
+    cl.nearest = best and { name = best.name, distance = math.floor(best_d + 0.5) } or nil
+  end)
   -- closest to our things first; clusters with nothing of ours nearby after
   -- them, closest to the character first (they used to come in table order
   -- and fell off the MAX_CLUSTERS cut at random)
@@ -207,6 +217,7 @@ function M.report(params)
     if da ~= db then return da < db end
     return a.distance_character < b.distance_character
   end)
+  -- nothing below pauses any more
   local more = math.max(0, #clusters - MAX_CLUSTERS)
   while #clusters > MAX_CLUSTERS do table.remove(clusters) end
   if #clusters > 0 then

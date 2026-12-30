@@ -24,17 +24,16 @@
 -- Sparse by design: a signal is raised only after its condition held for
 -- ENTER_TICKS and cleared only after its clear condition held for EXIT_TICKS
 -- (with a hysteresis band between the two), and consumers report
--- transitions, not levels. Samples are taken on demand (when an agent calls)
--- at most every SAMPLE_TICKS and kept in storage, so the latch survives a
+-- transitions, not levels. Samples are taken by the background watch
+-- (scripts/watch.lua) at the end of each of its passes, from the generators,
+-- drills, accumulators and poles it met on the way, and kept in storage, so the latch survives a
 -- save/load. Only entities on ground the force has explored or charted are
 -- read (fog of war, as the ALERTS counts). A reading that fails is neither
 -- raise nor clear: it keeps an active signal and restarts both delays.
 local compat = require("scripts.compat")
-local vision = require("scripts.vision")
 
 local M = {}
 
-M.SAMPLE_TICKS = 60
 M.ENTER_TICKS = 120
 M.EXIT_TICKS = 1800
 
@@ -47,8 +46,8 @@ local ACC_LOW, ACC_OK = 0.2, 0.3
 
 M.ORDER = { "death-spiral", "fuel-low", "fuel-balance", "near-capacity", "accumulators-low" }
 
-local BURNER_GENERATORS = { "boiler", "reactor", "burner-generator" }
-local FUELED_GENERATORS = { "generator", "burner-generator", "fusion-generator" }
+M.BURNER_GENERATORS = { "boiler", "reactor", "burner-generator" }
+M.FUELED_GENERATORS = { "generator", "burner-generator", "fusion-generator" }
 
 local function pct(x) return math.floor(x * 100 + 0.5) end
 
@@ -91,14 +90,20 @@ local function burning_name(b)
   return type(n) == "string" and n or nil
 end
 
-local function known(surface, force, filter)
-  filter.force = force
-  return vision.filter_known(surface.find_entities_filtered(filter), surface, force)
+-- What a pass collected may have been mined or destroyed since.
+local function standing(list)
+  local out = {}
+  for _, e in ipairs(list or {}) do
+    if e.valid then out[#out + 1] = e end
+  end
+  return out
 end
 
 -- Raw readings: { [signal] = { raw = bool, clear = bool, detail = string? } },
--- or { failed = true } when the signal could not be read.
-local function measure(surface, force, st)
+-- or { failed = true } when the signal could not be read. `seen` = what the
+-- pass collected: lists burners, generators, drills, accumulators, and poles
+-- (electric network id -> one of its poles).
+local function measure(surface, force, st, seen)
   local out = {}
 
   -- burner generators and their fuel
@@ -106,7 +111,7 @@ local function measure(surface, force, st)
   local kinds = {} -- name -> { fueled = n, low = n, low_fuels = { item = true } }
   local empty = {} -- name -> { n = generators with no fuel at all, cats = their fuel categories }
   local scan_ok = pcall(function()
-    for _, e in ipairs(known(surface, force, { type = BURNER_GENERATORS })) do
+    for _, e in ipairs(standing(seen.burners)) do
       local okb, b = pcall(function() return e.burner end)
       if okb and b then
         local n = 0
@@ -236,7 +241,7 @@ local function measure(surface, force, st)
   if spiral_ok and (fuel_raw or bal_raw or #enames > 0) then
     spiral_ok = pcall(function()
       local starving, total, fuel = 0, 0, nil
-      for _, e in ipairs(known(surface, force, { type = "mining-drill" })) do
+      for _, e in ipairs(standing(seen.drills)) do
         local okt, target = pcall(function() return e.mining_target end)
         local yields = okt and target and mined[target.name]
         local hit
@@ -278,7 +283,7 @@ local function measure(surface, force, st)
     -- the capacity (else idle turbines hide an overload of the engines).
     local starved = { [defines.entity_status.no_input_fluid or -1] = true, [defines.entity_status.no_fuel or -1] = true }
     local nets = {} -- id -> { cap = J/tick, names = {}, idle = n }
-    for _, g in ipairs(known(surface, force, { type = FUELED_GENERATORS })) do
+    for _, g in ipairs(standing(seen.generators)) do
       local okid, id = pcall(function() return g.electric_network_id end)
       local okc, j = pcall(function() return g.prototype.get_max_energy_production(g.quality) end)
       if okid and id and okc and j and j > 0 then
@@ -290,15 +295,10 @@ local function measure(surface, force, st)
       end
     end
     if next(nets) == nil then return end
-    local poles = {}
-    for _, p in ipairs(surface.find_entities_filtered({ force = force, type = "electric-pole" })) do
-      local okid, id = pcall(function() return p.electric_network_id end)
-      if okid and id and nets[id] and not poles[id] then poles[id] = p end
-    end
     local worst
     for id, n in pairs(nets) do
-      local p = poles[id]
-      if p then
+      local p = seen.poles[id]
+      if p and p.valid then
         local stats = p.electric_network_statistics
         local prod = 0
         for name in pairs(n.names) do
@@ -331,7 +331,7 @@ local function measure(surface, force, st)
   local acc_raw, acc_clear, acc_detail = false, true, nil
   local acc_ok = pcall(function()
     local energy, size, n = 0, 0, 0
-    for _, a in ipairs(known(surface, force, { type = "accumulator" })) do
+    for _, a in ipairs(standing(seen.accumulators)) do
       energy = energy + (a.energy or 0)
       size = size + (a.electric_buffer_size or 0)
       n = n + 1
@@ -364,11 +364,11 @@ local function state(surface, force)
   return st
 end
 
-local function sample(surface, force)
+-- One sample, taken by the watch when a pass is complete.
+function M.sample(surface, force, seen)
   local st = state(surface, force)
-  if st.tick and game.tick - st.tick < M.SAMPLE_TICKS then return st end
   st.tick = game.tick
-  local readings = measure(surface, force, st)
+  local readings = measure(surface, force, st, seen)
   for _, sig in ipairs(M.ORDER) do
     local r = readings[sig]
     local s = st.signals[sig] or { active = false }
@@ -396,12 +396,11 @@ local function sample(surface, force)
 end
 
 -- The active signals in report order: { { signal = name, detail = text } }.
--- Never raises; on an internal error it returns what it knew before.
+-- Reads the last sample only. Never raises.
 function M.active(surface, force)
   local out = {}
   pcall(function()
     local st = state(surface, force)
-    pcall(sample, surface, force)
     for _, sig in ipairs(M.ORDER) do
       local s = st.signals[sig]
       if s and s.active then out[#out + 1] = { signal = sig, detail = s.detail or "" } end

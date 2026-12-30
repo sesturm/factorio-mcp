@@ -19,6 +19,8 @@ _G.defines = { entity_status = S,
 _G.storage = {}
 _G.game = { tick = 1000 }
 _G.prototypes = {
+  entity = { { type = "boiler" }, { type = "reactor" }, { type = "generator" }, { type = "electric-pole" },
+    { type = "accumulator" }, { type = "mining-drill" }, { type = "assembling-machine" } },
   get_entity_filtered = function()
     return {
       coal = { name = "coal", mineable_properties = { products = { { type = "item", name = "coal" } } } },
@@ -51,10 +53,15 @@ local function by_type(types)
   return out
 end
 
-local nauvis = { name = "nauvis", index = 1 }
+local nauvis = { name = "nauvis", index = 1, valid = true }
+function nauvis.count_entities_filtered() return 1 end
+function nauvis.get_chunks()
+  local n = 0
+  return function() n = n + 1 if n == 1 then return { x = 0, y = 0 } end end
+end
 function nauvis.find_entities_filtered(f) return by_type(f.type) end
 
-local force = { name = "player" }
+local force = { name = "player", valid = true }
 function force.get_item_production_statistics()
   return {
     get_flow_count = function(p)
@@ -73,15 +80,13 @@ package.loaded["scripts.companion"] = {
   context = function() return "agent" end,
 }
 -- fog of war: entities flagged hidden stand on ground the force never saw
-package.loaded["scripts.vision"] = { filter_known = function(entities)
-  local out = {}
-  for _, e in ipairs(entities) do if not e.hidden then out[#out + 1] = e end end
-  return out
-end }
+local fog = false
+package.loaded["scripts.vision"] = { known_fn = function() return function() return not fog end end }
 package.loaded["scripts.perceive"] = {}
 
 local power_watch = require("scripts.power_watch")
 local alerts = require("scripts.alerts")
+local watch = require("scripts.watch")
 
 -- builders ----------------------------------------------------------------
 local function boiler(coal, burning)
@@ -129,12 +134,21 @@ local function drill(status, electric, ore)
 end
 
 local function advance(t) game.tick = game.tick + (t or 61) end
+-- the background watch reads the world (at most one reading per 60 ticks, so
+-- that a test's calls in a row see one state, as in the game)
+local read_tick
+local function pass()
+  if read_tick and game.tick - read_tick < 60 then return end
+  read_tick = game.tick
+  watch.refresh(nauvis, force)
+end
 local function active()
+  pass()
   local out = {}
   for _, w in ipairs(power_watch.active(nauvis, force)) do out[w.signal] = w.detail end
   return out
 end
-local function line() return alerts.line("agent") end
+local function line() pass() return alerts.line("agent") end
 
 -- 1: healthy boilers: nothing ------------------------------------------------
 set_boilers(4, 5, 2000000)
@@ -168,7 +182,7 @@ advance()
 check(line() == nil, "relapse while active: silent")
 set_boilers(4, 5, 2000000)
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(power_watch.EXIT_TICKS + 1)
 check(active()["fuel-low"] == nil, "clear for the whole exit delay drops fuel-low")
 l = line()
@@ -179,7 +193,7 @@ check(line() == nil, "and not again")
 -- 4: empty boilers are no-fuel (map_warnings' class), not fuel-low -----------
 set_boilers(4, 0, 0)
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(130)
 check(active()["fuel-low"] == nil, "boilers without any fuel are not fuel-low")
 
@@ -195,7 +209,7 @@ check(line() == nil, "nothing on the line for a flap")
 -- 6: negative coal balance --------------------------------------------------
 item_flow.coal = { input = 100, output = 200 }
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(130)
 local b = active()["fuel-balance"]
 check(b ~= nil, "coal used faster than mined raises fuel-balance")
@@ -206,12 +220,12 @@ advance(power_watch.EXIT_TICKS + 61)
 check(active()["fuel-balance"] ~= nil, "a small deficit keeps it (inside the hysteresis band)")
 item_flow.coal = { input = 205, output = 200 }
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(power_watch.EXIT_TICKS + 1)
 check(active()["fuel-balance"] == nil, "a surplus clears it")
 item_flow.coal = { input = 199, output = 200 }
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(130)
 check(active()["fuel-balance"] == nil, "a deficit inside the noise margin never raises")
 line() -- baseline
@@ -220,7 +234,7 @@ line() -- baseline
 set_boilers(4, 1, 2000000)
 world.drills = { drill(S.low_power, true), drill(S.no_power, true), drill(S.working, true), drill(S.low_power, false) }
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(130)
 local d = active()["death-spiral"]
 check(d ~= nil, "electric coal drills short of power while boilers run low: death-spiral")
@@ -232,7 +246,7 @@ check(l and l:find("POWER fuel-low: ", 1, true), "fuel-low rides along")
 world.drills = { drill(S.low_power, true) }
 set_boilers(4, 5, 2000000)
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(power_watch.EXIT_TICKS + 1)
 check(active()["death-spiral"] == nil, "drills short of power alone (boilers fine) is no spiral")
 -- the end of the spiral: the boilers are already out of fuel
@@ -263,7 +277,7 @@ world.engines = { engine(1), engine(1) }
 world.poles = { pole(1) }
 net_out[1] = { ["steam-engine"] = 28000 } -- of 30000
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(130)
 local n = active()["near-capacity"]
 check(n ~= nil, "fueled generators at >= 90% of capacity raise near-capacity")
@@ -274,7 +288,7 @@ advance(power_watch.EXIT_TICKS + 61)
 check(active()["near-capacity"] ~= nil, "83% keeps it (hysteresis band)")
 net_out[1] = { ["steam-engine"] = 20000 }
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(power_watch.EXIT_TICKS + 1)
 check(active()["near-capacity"] == nil, "under 80% clears it")
 -- generators starved of steam don't count as capacity: the rest is at its limit
@@ -315,7 +329,7 @@ advance(power_watch.EXIT_TICKS + 61)
 check(active()["accumulators-low"] ~= nil, "charging to 25% keeps it (band)")
 world.accs = { acc(2000000), acc(2000000) } -- 40%
 advance()
-active() -- first sample (samples are taken on demand)
+active() -- first sample (one pass)
 advance(power_watch.EXIT_TICKS + 1)
 check(active()["accumulators-low"] == nil, "40% clears it")
 world.accs = { acc(500000), acc(500000) }
@@ -338,21 +352,15 @@ check(l and l:match("^ALERTS: POWER fuel%-low: .-, no%-power 1 %(%+1 since your 
   "power part first, then the status counts: " .. tostring(l))
 
 -- 11: a broken power scan never breaks the digest ------------------------------
-local saved = nauvis.find_entities_filtered
 local booms = 0
-local function failing(f)
-  if f.type then
-    booms = booms + 1
-    error("boom")
-  end
-  return saved(f)
-end
-nauvis.find_entities_filtered = failing
-advance(power_watch.SAMPLE_TICKS + 1) -- past both the count cache and the power sample
+local broken = boiler(1, 2000000)
+broken.burner.inventory.get_contents = function() booms = booms + 1 error("boom") end
+world.gens[#world.gens + 1] = broken
+advance()
 world.other[2] = { valid = true, name = "assembling-machine-1", type = "assembling-machine", status = S.no_power,
   position = { x = 0, y = 0 } }
 l = line()
-check(booms > 0, "the power scan really raised")
+check(booms > 0, "the power reading really raised")
 check(l and l:find("no-power 2", 1, true) ~= nil, "status counts still reported when the power scan raises: " .. tostring(l))
 check(type(power_watch.active(nauvis, force)) == "table", "active() returns a list even when the scan raises")
 
@@ -365,7 +373,6 @@ end
 check(active()["fuel-low"] ~= nil, "failed scans for longer than the exit delay do not clear fuel-low")
 l = line()
 check(not (l and l:find("cleared", 1, true)), "no 'cleared' without a healthy reading: " .. tostring(l))
-nauvis.find_entities_filtered = saved
 set_boilers(4, 5, 2000000)
 advance()
 active()
@@ -390,12 +397,10 @@ advance()
 active()
 advance(130)
 check(active()["fuel-low"] ~= nil, "fuel-low raised")
-nauvis.find_entities_filtered = function(f)
-  if not f.type then error("count scan down") end
-  return saved(f)
-end
-check(line() == nil, "a digest whose count scan raises is dropped")
-nauvis.find_entities_filtered = saved
+local seen = storage.alert_seen
+storage.alert_seen = 5 -- not a table: the digest fails half-way
+check(line() == nil, "a digest that raises is dropped")
+storage.alert_seen = seen
 advance()
 l = line()
 check(l and l:find("POWER fuel-low: ", 1, true) ~= nil, "the next digest still reports the raise: " .. tostring(l))
@@ -411,11 +416,12 @@ settle()
 
 -- 15: fog of war: generators on unseen ground are not read ---------------------
 set_boilers(4, 1, 2000000)
-for _, g in ipairs(world.gens) do g.hidden = true end
+fog = true
 advance()
 active()
 advance(130)
 check(active()["fuel-low"] == nil, "low boilers on ground the force never saw raise nothing")
+fog = false
 settle()
 
 -- 16: the death spiral needs a shortage of the drills' own fuel ----------------

@@ -11,6 +11,8 @@
 local companion = require("scripts.companion")
 local alerts = require("scripts.alerts")
 local pending = require("scripts.pending")
+local slices = require("scripts.slices")
+slices.companion = companion
 
 local M = {}
 
@@ -28,6 +30,16 @@ function M.clean_error(err)
 end
 
 function M.register(name, fn)
+  M.handlers[name] = fn
+end
+
+-- A query that may read thousands of entities: fn(params, job) does its loops
+-- through the job (scripts/slices.lua). A client that sends async = true gets
+-- {pending_scan = id} when the answer needs more than this tick and collects
+-- it with scan_result; any other caller gets the whole answer at once, as
+-- before (and the freeze that comes with it).
+function M.register_sliced(name, fn)
+  slices.handlers[name] = fn
   M.handlers[name] = fn
 end
 
@@ -93,9 +105,18 @@ function M.dispatch(method, params_json)
       companion.set_context(params.companion)
       if note then pcall(pending.before, params.companion, note) end
     end
-    local r = handler(params)
+    local r
+    if params.async == true and slices.handlers[method] then
+      params.async, params.session, params.pending = nil, nil, nil
+      r = M.scan_reply(slices.start(params.companion, method, params))
+    else
+      r = handler(params)
+    end
     if note then pcall(pending.after, params.companion, note, method, r) end
-    if scoped then
+    -- "not ready yet" is transport the agent never sees: like heartbeat it
+    -- must not consume the digest
+    if scoped and not (type(r) == "table" and r.pending_scan) then
+      companion.set_context(params.companion) -- a slice ran under its own context
       alert_line = alerts.line(params.companion)
     end
     return r
@@ -118,6 +139,22 @@ function M.dispatch(method, params_json)
     respond(env)
   end
 end
+
+-- What a scan's record answers: the result, its error, or "not ready yet".
+function M.scan_reply(rec)
+  if not rec.status then return { pending_scan = rec.id } end
+  if rec.status == "error" then error(rec.error, 0) end
+  return rec.result
+end
+
+-- scan_result {id}: collect a sliced query's answer. The answer stays for a
+-- minute, so a reply lost on the way can be asked for again.
+M.register("scan_result", function(params)
+  local rec = slices.get(params.companion, params.id)
+  if not rec then error("unknown scan " .. tostring(params.id) .. " — run the query again") end
+  slices.poll(rec)
+  return M.scan_reply(rec)
+end)
 
 -- Built-in transport helpers; everything else registers from control.lua.
 

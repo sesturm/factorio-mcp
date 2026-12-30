@@ -120,6 +120,24 @@ function M.is_known(surface, force, pos)
   return ok and charted or false
 end
 
+-- known(cx, cy) for one query: is_known per chunk, each chunk looked up once.
+function M.known_fn(surface, force)
+  local memo, set = {}, explored_set(force, surface)
+  return function(cx, cy)
+    local k = cx * 65536 + cy
+    local v = memo[k]
+    if v == nil then
+      v = set[key(cx, cy)] == true
+      if not v then
+        local ok, charted = pcall(function() return force.is_chunk_charted(surface, { cx, cy }) end)
+        v = ok and charted or false
+      end
+      memo[k] = v
+    end
+    return v
+  end
+end
+
 -- Viewers: our characters on the force plus connected players' characters.
 local function viewers(surface, force)
   local out = {}

@@ -3,6 +3,8 @@
 -- `default_radius` around the character. Returns a table with the bounding
 -- box (for find_entities_filtered), the centre, and contains(pos) for the
 -- exact shape.
+local slices = require("scripts.slices")
+
 local M = {}
 
 -- opts: { default_radius, max_radius, max_side, what }
@@ -57,51 +59,76 @@ function M.distance(a, b)
   return math.sqrt(dx * dx + dy * dy)
 end
 
--- Union-find clustering of points {x, y}: points closer than `gap` (Chebyshev)
--- end up in one group. Grid-bucketed, near-linear. Returns arrays of indices.
-function M.cluster(points, gap)
-  local n = #points
-  local parent = {}
-  for i = 1, n do parent[i] = i end
-  local function find(i)
-    while parent[i] ~= i do parent[i] = parent[parent[i]]; i = parent[i] end
-    return i
-  end
-  local cells = {}
-  local function ck(cx, cy) return cx .. "," .. cy end
-  for i, p in ipairs(points) do
-    local k = ck(math.floor(p.x / gap), math.floor(p.y / gap))
+-- Clustering of points {x, y}: points closer than `gap` (Chebyshev) end up in
+-- one group. Grid-bucketed, near-linear. on_group gets each group as an array
+-- of indices (ascending). Runs through a job (scripts/slices.lua), so a long
+-- list is spread over ticks.
+function M.cluster_sliced(job, key, points, gap, on_group)
+  local floor, abs = math.floor, math.abs
+  local st = job:state(key, function() return { cells = {}, cx = {}, cy = {}, of = {}, groups = {} } end)
+  local cells, of, groups = st.cells, st.of, st.groups
+  job:range(key .. ".bucket", 1, #points, 1, function(i)
+    local p = points[i]
+    local cx, cy = floor(p.x / gap), floor(p.y / gap)
+    st.cx[i], st.cy[i] = cx, cy
+    local k = cx * 1048576 + cy
     local list = cells[k]
     if not list then list = {}; cells[k] = list end
     list[#list + 1] = i
-  end
-  for i, p in ipairs(points) do
-    local cx, cy = math.floor(p.x / gap), math.floor(p.y / gap)
-    for dx = -1, 1 do
-      for dy = -1, 1 do
-        local list = cells[ck(cx + dx, cy + dy)]
-        if list then
-          for _, j in ipairs(list) do
-            if j > i then
-              local q = points[j]
-              if math.abs(q.x - p.x) <= gap and math.abs(q.y - p.y) <= gap then
-                local ri, rj = find(i), find(j)
-                if ri ~= rj then parent[ri] = rj end
+  end)
+  -- flood fill from every point not in a group yet; st.g is the group being
+  -- filled, st.at its next frontier entry
+  st.i = st.i or 1
+  while st.i <= #points do
+    local g = st.g
+    if not g then
+      job:check()
+      local i = st.i
+      while i <= #points and of[i] do i = i + 1 end
+      st.i = i
+      if i > #points then break end
+      g = { i }
+      groups[#groups + 1] = g
+      of[i] = #groups
+      st.g, st.at = g, 1
+    end
+    while st.at <= #g do
+      if st.at % 16 == 0 then job:check() end
+      local a = g[st.at]
+      st.at = st.at + 1
+      local pa = points[a]
+      job:spend(5)
+      for dx = -1, 1 do
+        for dy = -1, 1 do
+          local list = cells[(st.cx[a] + dx) * 1048576 + st.cy[a] + dy]
+          if list then
+            for _, b in ipairs(list) do
+              if not of[b] then
+                local pb = points[b]
+                if abs(pb.x - pa.x) <= gap and abs(pb.y - pa.y) <= gap then
+                  of[b] = #groups
+                  g[#g + 1] = b
+                end
               end
             end
           end
         end
       end
     end
+    st.g = nil
   end
-  local groups, by_root = {}, {}
-  for i = 1, n do
-    local r = find(i)
-    local g = by_root[r]
-    if not g then g = {}; by_root[r] = g; groups[#groups + 1] = g end
-    g[#g + 1] = i
-  end
-  return groups
+  job:each(key .. ".groups", 5, function() return groups end, function(g)
+    job:spend(#g)
+    table.sort(g)
+    on_group(g)
+  end)
+end
+
+-- The same at once, as a list of groups (short lists).
+function M.cluster(points, gap)
+  local out = {}
+  M.cluster_sliced(slices.job(), "c", points, gap, function(g) out[#out + 1] = g end)
+  return out
 end
 
 return M

@@ -5,6 +5,7 @@ local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local core = require("scripts.route.core")
 local scan = require("scripts.route.scan")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -163,7 +164,7 @@ end
 -- Decide the route's fluid, keep the endpoint candidates that may carry it
 -- and are legal, and fill endpoint/endpoint_src. Returns starts, goal_tiles,
 -- fluid (or nil when unknown), notes. Errors explain an unusable end.
-function M.pipe_endpoints(c, g, from, to, params, endpoint, endpoint_src)
+function M.pipe_endpoints(view, g, from, to, params, endpoint, endpoint_src)
   local notes = {}
   local fluid = params.fluid
   if fluid ~= nil then
@@ -248,7 +249,7 @@ function M.pipe_endpoints(c, g, from, to, params, endpoint, endpoint_src)
     local where = fmt_pos(tx + 0.5, ty + 0.5)
     if not i then return nil, "tile " .. where .. " is outside the routing area" end
     if g.blocked[i] or (g.belt and g.belt[i]) then
-      local what = c.surface.find_entities_filtered({ area = { { tx + 0.1, ty + 0.1 }, { tx + 0.9, ty + 0.9 } }, limit = 1 })[1]
+      local what = view.surface.find_entities_filtered({ area = { { tx + 0.1, ty + 0.1 }, { tx + 0.9, ty + 0.9 } }, limit = 1 })[1]
       return nil, string.format("tile %s is not free%s", where,
         what and (": " .. what.name .. " is there") or " (unexplored, water, cliff or kept free)")
     end
@@ -410,8 +411,10 @@ function M.belt_failure(g, opts, stats, expansions, from, to, why)
   return table.concat(parts, "; ")
 end
 
-function M.route(params, kind)
+function M.route(params, kind, job)
+  job = slices.job(job)
   local c = companion.require_companion()
+  local view = job:view(c)
   local is_belt = kind == "belt"
   local place = is_belt and (params.belt or "transport-belt") or (params.pipe or "pipe")
   local ug_name = params.underground or (is_belt and underground_for(place) or "pipe-to-ground")
@@ -433,6 +436,8 @@ function M.route(params, kind)
     end
   end
 
+  -- the ends and the area are settled once, at the start
+  local ends = job:once("ends", 100, function()
   local from = resolve(c, params.from, "from", kind)
   local to = resolve(c, params.to, "to", kind)
   if from.belt then
@@ -470,16 +475,23 @@ function M.route(params, kind)
     error(string.format("the endpoints are too far apart for one route (area %dx%d > %d) — route it in segments",
       x2 - x1 + 1, y2 - y1 + 1, MAX_SIDE))
   end
-  local g = scan.build({ surface = c.surface, force = c.force, place_name = place, fluid = not is_belt,
+  return { from = from, to = to, x1 = x1, y1 = y1, x2 = x2, y2 = y2 }
+  end)
+  local from, to, x1, y1, x2, y2 = ends.from, ends.to, ends.x1, ends.y1, ends.x2, ends.y2
+  for _, e in pairs({ from.continues or false, from.entity or false, to.belt or false, to.entity or false }) do
+    if e and not e.valid then error("the entity at one end of the route was removed while it was planned") end
+  end
+  local g = scan.build({ surface = view.surface, force = view.force, place_name = place, fluid = not is_belt,
     clear_obstacles = params.clear_obstacles ~= false, avoid = params.avoid, planned = params.planned_belts,
     -- replace=true cancels this character's queue before the route is built: its queued belts don't count
-    skip_lane = params.replace_queue == true and companion.context() or nil }, x1, y1, x2, y2)
+    skip_lane = params.replace_queue == true and companion.context() or nil }, x1, y1, x2, y2, job)
 
+  local plan = job:once("plan", 200, function()
   local endpoint, endpoint_src, feed_ok = {}, {}, {}
   local route_fluid, pipe_notes
   local s_i, goal_tiles, goal_dirs, join_info, starts
   if not is_belt then
-    starts, goal_tiles, route_fluid, pipe_notes = M.pipe_endpoints(c, g, from, to, params, endpoint, endpoint_src)
+    starts, goal_tiles, route_fluid, pipe_notes = M.pipe_endpoints(view, g, from, to, params, endpoint, endpoint_src)
     goal_dirs, join_info = nil, {}
   else
   s_i = from.tile and g.idx(from.tile[1], from.tile[2])
@@ -502,7 +514,7 @@ function M.route(params, kind)
   end
   if g.blocked[s_i] then
     local tx, ty = from.tile[1] + 0.5, from.tile[2] + 0.5
-    local what = c.surface.find_entities_filtered({ position = { tx, ty }, radius = 0.5, limit = 1 })[1]
+    local what = view.surface.find_entities_filtered({ position = { tx, ty }, radius = 0.5, limit = 1 })[1]
     error(string.format("the start tile (%.1f, %.1f) is not free%s — start on a free tile next to it, or use a port "
       .. "(drop/pickup/belt) of the entity there", tx, ty, what and (": " .. what.name .. " is there") or ""))
   end
@@ -556,38 +568,77 @@ function M.route(params, kind)
   if s_i and goal_tiles[s_i] then error("from and to are the same tile") end
   starts = { { tile = s_i, dirs = from.dirs } }
   end
+  return { endpoint = endpoint, endpoint_src = endpoint_src, feed_ok = feed_ok, starts = starts, goal_tiles = goal_tiles,
+    goal_dirs = goal_dirs, join_info = join_info, fluid = route_fluid, notes = pipe_notes }
+  end)
+  local route_fluid, pipe_notes, join_info = plan.fluid, plan.notes, plan.join_info
 
   local cost = params.costs or {}
   local opts = {
-    kind = kind, starts = starts, goal_tiles = goal_tiles, goal_dirs = goal_dirs, fluid = route_fluid,
-    endpoint = endpoint, endpoint_src = endpoint_src, allow_ug = allow_ug, ug_name = ug_name, ug_max = ug_max,
+    kind = kind, starts = plan.starts, goal_tiles = plan.goal_tiles, goal_dirs = plan.goal_dirs, fluid = route_fluid,
+    endpoint = plan.endpoint, endpoint_src = plan.endpoint_src, allow_ug = allow_ug, ug_name = ug_name, ug_max = ug_max,
     cost = { step = cost.step, turn = cost.turn, ug = cost.underground, soft = cost.obstacle, near_belt = cost.near_belt },
     max_expansions = math.min(tonumber(params.max_expansions) or 60000, 200000), banned = {},
-    allow_touch = params.through_inserters == true, feed_ok = feed_ok,
+    allow_touch = params.through_inserters == true, feed_ok = plan.feed_ok,
   }
 
-  local path, stats, pl, why
-  local expansions = 0
-  for attempt = 1, (is_belt and MAX_RETRIES or MAX_PIPE_RETRIES) + 1 do
-    path, stats = core.search(g, opts)
-    expansions = expansions + (stats.expansions or 0)
-    if not path then break end
-    pl = core.placements(g, path, kind)
-    local bad
-    if is_belt then
-      bad, why = core.validate_belts(g, pl, ug_max, ug_name)
-    else
-      bad, why = core.validate_pipes(g, pl, ug_max)
+  local try = job:state("try", function() return { attempt = 1, expansions = 0, banned = opts.banned } end)
+  opts.banned = try.banned
+  while not try.done do
+    local path, stats = core.search(g, opts, job, "search")
+    try.expansions = try.expansions + (stats.expansions or 0)
+    try.stats, try.pl = stats, nil
+    if path then
+      job:spend(5 * #path)
+      local pl = core.placements(g, path, kind)
+      local bad
+      if is_belt then
+        bad, try.why = core.validate_belts(g, pl, ug_max, ug_name)
+      else
+        bad, try.why = core.validate_pipes(g, pl, ug_max)
+      end
+      if bad then opts.banned[bad] = true else try.pl = pl end
     end
-    if not bad then break end
-    opts.banned[bad] = true
-    path = nil
+    job:drop("search")
+    try.attempt = try.attempt + 1
+    try.done = not path or try.pl ~= nil or try.attempt > (is_belt and MAX_RETRIES or MAX_PIPE_RETRIES) + 1
   end
-  if not path then
+  local stats, pl, why, expansions = try.stats, try.pl, try.why, try.expansions
+  if not pl then
     if not is_belt then error(M.pipe_failure(g, opts, stats, expansions, from, to, route_fluid, why)) end
     error(M.belt_failure(g, opts, stats, expansions, from, to, why))
   end
 
+  -- Did avoiding inserter/drill tiles make the route longer? Say so (it used
+  -- to detour silently): a quick second search that may pass through them.
+  local detour = job:state("detour")
+  if is_belt and not opts.allow_touch and next(g.touch) ~= nil and not detour.done then
+    local o2 = {}
+    for k, v in pairs(opts) do o2[k] = v end
+    o2.allow_touch, o2.banned, o2.max_expansions = true, {}, math.min(opts.max_expansions, 30000)
+    local p2 = core.search(g, o2, job, "search2")
+    if p2 then detour.tiles = #pl - #core.placements(g, p2, kind) end
+    detour.done = true
+    job:drop("search2")
+  end
+
+  -- Safety net: nothing may stand on a tile of the route (checked against the
+  -- live map, not the grid). hits[k] = what stands on the k-th tile.
+  local hits = job:state("hits")
+  if is_belt then
+    job:range("live_check", 1, #pl, 30, function(k)
+      local lx, ly = core.xy(g, pl[k].tile)
+      local box = { { lx + x1 + 0.05, ly + y1 + 0.05 }, { lx + x1 + 0.95, ly + y1 + 0.95 } }
+      local hit = view.surface.find_entities_filtered({ area = box, type = scan.BELT_TYPES, limit = 1 })[1]
+      if hit then hits[k] = hit.name .. " at " .. fmt_pos(hit.position.x, hit.position.y) return end
+      local gh
+      pcall(function() gh = view.surface.find_entities_filtered({ area = box, ghost_type = scan.BELT_TYPES, limit = 1 })[1] end)
+      if gh then hits[k] = "a ghost of " .. gh.ghost_name .. " at " .. fmt_pos(gh.position.x, gh.position.y) return end
+      if g.belt[pl[k].tile] then hits[k] = who_text(g.belt_who[pl[k].tile], g) end
+    end)
+  end
+
+  -- from here on nothing yields
   -- placements -> steps in map coordinates
   local steps, bill, turns, ug_pairs = {}, {}, 0, 0
   local mine_first, mine_seen = {}, {}
@@ -662,22 +713,8 @@ function M.route(params, kind)
           .. "is the plan", tile_text(g, last.tile), who_text(g.belt_who[o], g))
       end
     end
-    -- safety net: nothing may stand on a tile of the route (checked against the live map, not the grid)
-    for _, st in ipairs(steps) do
-      local tx, ty = math.floor(st.x), math.floor(st.y)
-      local box = { { tx + 0.05, ty + 0.05 }, { tx + 0.95, ty + 0.95 } }
-      local hit = c.surface.find_entities_filtered({ area = box, type = scan.BELT_TYPES, limit = 1 })[1]
-      local w
-      if hit then w = hit.name .. " at " .. fmt_pos(hit.position.x, hit.position.y) end
-      if not w then
-        local gh
-        pcall(function() gh = c.surface.find_entities_filtered({ area = box, ghost_type = scan.BELT_TYPES, limit = 1 })[1] end)
-        if gh then w = "a ghost of " .. gh.ghost_name .. " at " .. fmt_pos(gh.position.x, gh.position.y) end
-      end
-      if not w then
-        local i = g.idx(tx, ty)
-        if i and g.belt[i] then w = who_text(g.belt_who[i], g) end
-      end
+    for k, st in ipairs(steps) do
+      local w = hits[k]
       if w then
         overbuild[#overbuild + 1] = w
         warnings[#warnings + 1] = string.format("the route places %s on %s where %s already is — building it would "
@@ -708,6 +745,12 @@ function M.route(params, kind)
     end
   end
 
+  if (detour.tiles or 0) > 0 then
+    effects[#effects + 1] = string.format("detoured %d tile(s) to keep clear of inserter pickup/drop and drill "
+      .. "drop tiles; pass through_inserters=true to route through them (a belt through an inserter's pickup "
+      .. "tile feeds that inserter)", detour.tiles)
+  end
+
   -- inventory check: missing = not carried; unavailable = missing and not craftable now
   local missing, unavailable = {}, {}
   for item, n in pairs(bill) do
@@ -716,23 +759,6 @@ function M.route(params, kind)
       missing[item] = n - have
       local r = c.force.recipes[item]
       if not (r and r.enabled) then unavailable[#unavailable + 1] = item end
-    end
-  end
-
-  -- Did avoiding inserter/drill tiles make the route longer? Say so (it used
-  -- to detour silently): a quick second search that may pass through them.
-  if is_belt and not opts.allow_touch and next(g.touch) ~= nil then
-    local o2 = {}
-    for k, v in pairs(opts) do o2[k] = v end
-    o2.allow_touch, o2.banned, o2.max_expansions = true, {}, math.min(opts.max_expansions, 30000)
-    local p2 = core.search(g, o2)
-    if p2 then
-      local pl2 = core.placements(g, p2, kind)
-      if #pl2 < #pl then
-        effects[#effects + 1] = string.format("detoured %d tile(s) to keep clear of inserter pickup/drop and drill "
-          .. "drop tiles; pass through_inserters=true to route through them (a belt through an inserter's pickup "
-          .. "tile feeds that inserter)", #pl - #pl2)
-      end
     end
   end
 
@@ -746,7 +772,7 @@ function M.route(params, kind)
   }
 end
 
-function M.route_belt(params) return M.route(params, "belt") end
-function M.route_pipe(params) return M.route(params, "pipe") end
+function M.route_belt(params, job) return M.route(params, "belt", job) end
+function M.route_pipe(params, job) return M.route(params, "pipe", job) end
 
 return M
