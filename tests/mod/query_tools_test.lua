@@ -107,6 +107,11 @@ local surface = {
   find_logistic_network_by_position = function() return nil end,
 }
 surface.count_entities_filtered = function(o) return #surface.find_entities_filtered(o) end
+surface.get_chunks = function()
+  local list, n = {}, 0
+  for cx = -40, 40, 4 do for cy = -40, 40, 4 do list[#list + 1] = { x = cx, y = cy } end end
+  return function() n = n + 1 return list[n] end
+end
 
 _G.game = {
   tick = 1000,
@@ -140,6 +145,8 @@ package.preload["scripts.vision"] = function()
       return out
     end,
     is_known = function(_, _, p) return known[ck(p)] == true end,
+    is_visible = function(_, _, p) return visible[ck(p)] == true end,
+    known_fn = function() return function(cx, cy) return known[cx .. "," .. cy] == true end end,
     require_known = function(_, _, p, what)
       if not known[ck(p)] then error("(" .. p.x .. ", " .. p.y .. ") is unexplored — walk closer to see " .. (what or "it")) end
     end,

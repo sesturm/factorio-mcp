@@ -31,7 +31,8 @@ local in_area_drills, in_area_belts, scan_box = {}, {}, {}
 
 local surface = {
   name = "nauvis",
-  get_tile = function() error("no tiles in the stub") end,
+  valid = true,
+  find_tiles_filtered = function() return {} end,
   find_entities_filtered = function(filter)
     if filter.position then
       local e = AT[string.format("%.2f,%.2f", filter.position.x, filter.position.y)]
@@ -54,6 +55,8 @@ package.loaded["scripts.companion"] = {
 }
 package.loaded["scripts.vision"] = {
   is_known = function(_, _, pos) return pos.x < 46 end, -- beyond x=46 is fog
+  is_visible = function() return true end,
+  known_fn = function() return function() return true end end,
   filter_perceivable = function(entities) return entities end,
   filter_known = function(entities) return entities end,
 }
@@ -115,7 +118,10 @@ for _, row in ipairs(r.grid) do
   end
 end
 check(#missing == 0, "scan: every lowercase letter in the grid has a legend entry")
-check(r.legend.a == "electric-mining-drill" and r.legend.b == "burner-mining-drill",
+local letter_of = {}
+for ch, name in pairs(r.legend) do letter_of[name] = ch end
+check((letter_of["electric-mining-drill"] or ""):find("^%l$") and (letter_of["burner-mining-drill"] or ""):find("^%l$")
+  and letter_of["electric-mining-drill"] ~= letter_of["burner-mining-drill"],
   "scan: drill letters are assigned and explained")
 
 -- the inserter footer shows the direction WITH its ends: direction 0

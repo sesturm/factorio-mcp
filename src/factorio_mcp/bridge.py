@@ -29,8 +29,19 @@ RETRY_SAFE = {
     "get_state", "check_inventory", "inspect", "analyze_factory", "scan_area", "can_place",
     "find_buildable_area", "describe_prototype", "production_stats", "list_trains", "list_blueprints",
     "read_blueprint", "import_blueprint", "export_blueprint", "route_belt", "route_pipe", "get_task",
-    "list_tasks", "layout_context", "map_overview", "plan_rail_signal", "take_pending",
+    "list_tasks", "layout_context", "map_overview", "plan_rail_signal", "take_pending", "scan_result",
 }
+# Queries the mod spreads over game ticks (its rpc.register_sliced, mod
+# 0.5.0+): asked with async = true, they answer {"pending_scan": id} when the
+# result needs more than one tick, and it is collected with scan_result. An
+# older mod ignores the flag and answers at once.
+SCAN_METHODS = frozenset({
+    "get_state", "analyze_factory", "factory_overview", "area_report", "map_warnings", "battle_report", "scan_area",
+    "layout_context", "map_overview", "trace_belt", "find_buildable_area", "production_stats", "route_belt",
+    "route_pipe", "resource_report", "enemy_overview", "find_items",
+})
+SCAN_POLL_S = (0.05, 0.05, 0.1, 0.1, 0.2)  # waits between two looks; the last one repeats
+SCAN_TIMEOUT_S = 120.0
 # Never sent twice: the ack is the last step before a reply goes out, and a
 # lost one only leaves a stale note behind (reported once later), so it must
 # not hold the reply up with the retry waits below.
@@ -55,6 +66,7 @@ READ_METHODS = frozenset({
     "list_trains", "import_blueprint", "list_blueprints", "read_blueprint", "export_blueprint", "route_belt",
     "route_pipe", "resource_report", "enemy_overview", "logistic_network", "find_items", "trace_rail",
     "plan_rail_signal", "plan_distribution", "list_technologies", "get_task", "list_tasks",
+    "scan_result",
 })
 # transport and binding: never part of what a tool did
 SESSION_METHODS = frozenset(UNSCOPED | {"heartbeat", "unbind", "retire", "take_pending", "ack_pending"})
@@ -176,6 +188,35 @@ class Bridge:
                 attempt += 1
 
     async def call(self, method: str, params: dict[str, Any] | None = None, _rebound: bool = False) -> Any:
+        """One RPC; a query the mod works on over several ticks is waited for."""
+        if method not in SCAN_METHODS:
+            return await self._call(method, params, _rebound)
+        for attempt in (1, 2):
+            data = await self._call(method, {**(params or {}), "async": True}, _rebound)
+            if not (isinstance(data, dict) and "pending_scan" in data):
+                return data
+            try:
+                return await self._scan_result(method, data["pending_scan"])
+            except ModError as e:
+                # the game restarted or the mod was updated meanwhile: ask again, once
+                if attempt == 2 or "unknown scan" not in str(e):
+                    raise
+        raise AssertionError("unreachable")
+
+    async def _scan_result(self, method: str, scan_id: Any) -> Any:
+        deadline = time.monotonic() + SCAN_TIMEOUT_S
+        looks = 0
+        while True:
+            await asyncio.sleep(SCAN_POLL_S[min(looks, len(SCAN_POLL_S) - 1)])
+            looks += 1
+            data = await self._call("scan_result", {"id": scan_id})
+            if not (isinstance(data, dict) and "pending_scan" in data):
+                return data
+            if time.monotonic() > deadline:
+                raise ModError(f"{method} is still being worked on after {SCAN_TIMEOUT_S:.0f} s — the game is "
+                               "very busy; try again, or ask about a smaller area")
+
+    async def _call(self, method: str, params: dict[str, Any] | None = None, _rebound: bool = False) -> Any:
         body = dict(params or {})
         if method not in UNSCOPED:
             body["companion"] = self.character
@@ -221,7 +262,7 @@ class Bridge:
                 call.action_errors += 1
             if (not _rebound and self.rebind is not None and method not in UNSCOPED and held):
                 await self.rebind()
-                return await self.call(method, params, _rebound=True)
+                return await self._call(method, params, _rebound=True)
             raise ModError(err)
         return env.get("data") or {}
 

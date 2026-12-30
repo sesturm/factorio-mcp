@@ -137,8 +137,66 @@ async def test_scoped_calls_carry_character_and_session(fake):
     b = Bridge(RconClient("127.0.0.1", port, "pw"), "scout-1", "session-1234")
     await b.call("get_state", {"radius": 10})
     await b.call("ping")
-    assert seen["get_state"] == {"radius": 10, "companion": "scout-1", "session": "session-1234"}
+    assert seen["get_state"] == {"radius": 10, "async": True, "companion": "scout-1", "session": "session-1234"}
     assert "companion" not in seen["ping"] and "session" not in seen["ping"]
+
+
+async def test_a_scan_over_several_ticks_is_collected(fake, monkeypatch):
+    monkeypatch.setattr("factorio_mcp.bridge.SCAN_POLL_S", (0.01,))
+    looks = []
+
+    def handler(method, params):
+        if method == "scan_area":
+            return {"ok": True, "data": {"pending_scan": 7}}
+        assert method == "scan_result"
+        looks.append(params["id"])
+        if len(looks) < 4:
+            return {"ok": True, "data": {"pending_scan": 7}}
+        return {"ok": True, "data": {"grid": ["."]}, "alerts": "ALERTS: no-power 1 (+1 since your last call)"}
+
+    _, port = await fake(handler)
+    b = Bridge(RconClient("127.0.0.1", port, "pw"), "scout-1")
+    assert await b.call("scan_area", {"radius": 120}) == {"grid": ["."]}
+    assert looks == [7] * 4
+    assert b.drain_alerts() == ["ALERTS: no-power 1 (+1 since your last call)"]
+
+
+async def test_a_lost_scan_is_asked_again_once(fake, monkeypatch):
+    monkeypatch.setattr("factorio_mcp.bridge.SCAN_POLL_S", (0.01,))
+    asked = []
+
+    def handler(method, params):
+        if method == "find_items":
+            asked.append(params)
+            return {"ok": True, "data": {"pending_scan": len(asked)}}
+        if params["id"] == 1 or params["id"] > 2:  # the game was restarted
+            return {"ok": False, "error": f"unknown scan {params['id']} — run the query again"}
+        return {"ok": True, "data": {"total": 5}}
+
+    _, port = await fake(handler)
+    b = Bridge(RconClient("127.0.0.1", port, "pw"), "scout-1")
+    assert (await b.call("find_items", {"name": "coal"}))["total"] == 5
+    assert len(asked) == 2
+    with pytest.raises(ModError, match="unknown scan"):
+        await b.call("find_items", {"name": "coal"})
+    assert len(asked) == 4
+
+
+async def test_a_scan_gives_up_and_a_failed_one_raises(fake, monkeypatch):
+    monkeypatch.setattr("factorio_mcp.bridge.SCAN_POLL_S", (0.01,))
+    monkeypatch.setattr("factorio_mcp.bridge.SCAN_TIMEOUT_S", 0.1)
+
+    def handler(method, params):
+        if method == "scan_result" and params["id"] == 2:
+            return {"ok": False, "error": "no route"}
+        return {"ok": True, "data": {"pending_scan": 2 if method == "route_belt" else 1}}
+
+    _, port = await fake(handler)
+    b = Bridge(RconClient("127.0.0.1", port, "pw"), "scout-1")
+    with pytest.raises(ModError, match="still being worked on"):
+        await b.call("map_warnings")
+    with pytest.raises(ModError, match="no route"):
+        await b.call("route_belt", {})
 
 
 async def test_chunked_envelope(fake):

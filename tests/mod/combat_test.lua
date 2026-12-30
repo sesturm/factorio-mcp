@@ -34,7 +34,7 @@ package.preload["scripts.companion"] = function()
   }
 end
 package.preload["scripts.vision"] = function()
-  return { filter_known = function(list) return list end }
+  return { filter_known = function(list) return list end, known_fn = function() return function() return true end end }
 end
 
 local events = require("scripts.events")
@@ -103,6 +103,12 @@ local surface = {
     end
     return force_ents
   end,
+  count_entities_filtered = function() return 1 end,
+  get_chunks = function()
+      local list, n = {}, 0
+      for cx = -8, 8 do for cy = -8, 8 do list[#list + 1] = { x = cx, y = cy } end end
+      return function() n = n + 1 return list[n] end
+    end,
 }
 c = { force = pf, surface = surface, position = { x = 0, y = 0 } }
 

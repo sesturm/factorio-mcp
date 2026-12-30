@@ -6,6 +6,7 @@
 local companion = require("scripts.companion")
 local vision = require("scripts.vision")
 local area = require("scripts.area")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -15,40 +16,35 @@ local MAX_FIELDS = 60
 
 local function r1(v) return math.floor(v * 10 + 0.5) / 10 end
 
-function M.resource_report(params)
-  local c = companion.require_companion()
+function M.resource_report(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local a = area.parse(params, c, { default_radius = 64, max_radius = 500, max_side = 1000, what = "resource_report" })
   local want = type(params.name) == "string" and params.name ~= "" and params.name or nil
 
-  local chunks = vision.known_chunks(surface, force, a.x1, a.y1, a.x2, a.y2)
+  local chunks = job:once("chunks", 500, function() return #vision.known_chunks(surface, force, a.x1, a.y1, a.x2, a.y2) end)
   local total_chunks = (math.floor(a.x2 / 32) - math.floor(a.x1 / 32) + 1) * (math.floor(a.y2 / 32) - math.floor(a.y1 / 32) + 1)
 
-  -- every resource entity once: a chunk owns the entities whose centre lies in it
-  local by_name, protos = {}, {}
-  for _, ch in ipairs(chunks) do
-    local cx, cy = ch[1], ch[2]
-    local bx1, by1 = math.max(cx * 32, a.x1), math.max(cy * 32, a.y1)
-    local bx2, by2 = math.min(cx * 32 + 32, a.x2), math.min(cy * 32 + 32, a.y2)
-    local filter = { area = { { bx1, by1 }, { bx2, by2 } }, type = "resource" }
-    if want then filter.name = want end
-    for _, e in ipairs(surface.find_entities_filtered(filter)) do
-      local p = e.position
-      if e.valid and math.floor(p.x / 32) == cx and math.floor(p.y / 32) == cy and a.contains(p) then
-        local list = by_name[e.name]
-        if not list then list = {}; by_name[e.name] = list; protos[e.name] = e.prototype end
-        list[#list + 1] = { x = p.x, y = p.y, amount = e.amount or 0, e = e }
-      end
-    end
-  end
+  local acc = job:state("acc", function() return { by_name = {}, protos = {}, fields = {}, totals = {} } end)
+  local by_name, protos = acc.by_name, acc.protos
+  local filter = { type = "resource" }
+  if want then filter.name = want end
+  job:sweep("ore", { surface = surface, box = { a.x1, a.y1, a.x2, a.y2 }, contains = a.contains, filter = filter,
+    chunk_ok = vision.known_fn(surface, force), cost = 4, visit = function(e, p)
+      local n = e.name
+      local list = by_name[n]
+      if not list then list = {}; by_name[n] = list; protos[n] = e.prototype end
+      list[#list + 1] = { x = p.x, y = p.y, amount = e.amount or 0 }
+    end })
 
-  local fields, totals = {}, {}
+  local fields, totals = acc.fields, acc.totals
   for name, list in pairs(by_name) do
     local proto = protos[name]
     local fluid = false
     pcall(function() fluid = proto.infinite_resource == true end)
-    local groups = area.cluster(list, fluid and FLUID_GAP or ORE_GAP)
-    for _, g in ipairs(groups) do
+    area.cluster_sliced(job, "fields:" .. name, list, fluid and FLUID_GAP or ORE_GAP, function(g)
+      job:spend(100 + 3 * #g)
       local amount, sx, sy = 0, 0, 0
       local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
       local tiles = {}
@@ -110,7 +106,7 @@ function M.resource_report(params)
       if not t then t = { amount = 0, tiles = 0, fields = 0, kind = f.kind }; totals[name] = t end
       t.amount, t.tiles, t.fields = t.amount + amount, t.tiles + n, t.fields + 1
       if fluid then t.yield_pct = r1((t.yield_pct or 0) + f.yield_pct); t.per_s = r1((t.per_s or 0) + f.per_s) end
-    end
+    end)
   end
   table.sort(fields, function(p, q)
     if p.amount ~= q.amount then return p.amount > q.amount end
@@ -120,7 +116,7 @@ function M.resource_report(params)
   for i = 1, math.min(#fields, MAX_FIELDS) do out[i] = fields[i] end
   return {
     area = area.describe(a), name = want,
-    known_chunks = #chunks, unknown_chunks = math.max(0, total_chunks - #chunks),
+    known_chunks = chunks, unknown_chunks = math.max(0, total_chunks - chunks),
     fields = out, more = math.max(0, #fields - #out), totals = totals,
     you = { x = r1(c.position.x), y = r1(c.position.y) },
   }

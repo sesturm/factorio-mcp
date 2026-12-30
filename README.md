@@ -59,6 +59,7 @@ The mod and the MCP server share one version: the Python package reads it from t
 | chart radius | 2 chunks | Explored area around each agent character |
 | view radius | 32 tiles | How close enemies must be to be seen |
 | explore radius | 64 tiles | How far into unexplored land a walk goal may be |
+| scan work per tick | 3000 µs | How much of a tick (16667 µs) all scans together may use, estimated; a scan that needs more goes on over the next ticks |
 
 ### 2. The MCP server for each agent
 

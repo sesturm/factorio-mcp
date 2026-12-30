@@ -314,7 +314,7 @@ async def cancel_when(task, event):
 def registered_methods() -> set[str]:
     names = set()
     for f in (MOD / "control.lua", MOD / "scripts" / "rpc.lua"):
-        names |= set(re.findall(r'^\s*(?:rpc|M)\.register\("(\w+)"', f.read_text(), re.M))
+        names |= set(re.findall(r'^\s*(?:rpc|M)\.register(?:_sliced)?\("(\w+)"', f.read_text(), re.M))
     return names
 
 
@@ -330,6 +330,13 @@ def test_every_mod_method_is_classified_once():
     for i, a in enumerate(groups):
         for b in groups[i + 1:]:
             assert not (a & b), a & b
+
+
+def test_scan_methods_are_the_mods_sliced_ones():
+    text = (MOD / "control.lua").read_text()
+    sliced = set(re.findall(r'^\s*rpc\.register_sliced\("(\w+)"', text, re.M))
+    assert sliced == B.SCAN_METHODS
+    assert sliced <= B.READ_METHODS
 
 
 def test_actions_carry_the_note_reads_never():

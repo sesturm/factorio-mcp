@@ -8,6 +8,7 @@
 --       full-speed output/input per minute, how many actually work, belts
 --       crossing the border and what they carry, chest-fed machines.
 local companion = require("scripts.companion")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -42,6 +43,7 @@ end
 local function r1(v) return math.floor(v * 10 + 0.5) / 10 end
 
 local function clusters(list, gap)
+  local floor, abs = math.floor, math.abs
   local n = #list
   local parent = {}
   for i = 1, n do parent[i] = i end
@@ -51,20 +53,19 @@ local function clusters(list, gap)
   end
   -- grid bucketing keeps this near-linear
   local cell = {}
-  local function ck(x, y) return math.floor(x / gap) .. "," .. math.floor(y / gap) end
   for i, m in ipairs(list) do
-    local k = ck(m.x, m.y)
+    local k = floor(m.x / gap) * 65536 + floor(m.y / gap)
     cell[k] = cell[k] or {}
     table.insert(cell[k], i)
   end
   for i, m in ipairs(list) do
-    local cx, cy = math.floor(m.x / gap), math.floor(m.y / gap)
+    local cx, cy = floor(m.x / gap), floor(m.y / gap)
     for dx = -1, 1 do
       for dy = -1, 1 do
-        for _, j in ipairs(cell[(cx + dx) .. "," .. (cy + dy)] or {}) do
+        for _, j in ipairs(cell[(cx + dx) * 65536 + cy + dy] or {}) do
           if j > i then
             local o = list[j]
-            if math.abs(m.x - o.x) <= gap and math.abs(m.y - o.y) <= gap then parent[find(i)] = find(j) end
+            if abs(m.x - o.x) <= gap and abs(m.y - o.y) <= gap then parent[find(i)] = find(j) end
           end
         end
       end
@@ -92,11 +93,8 @@ local function clusters(list, gap)
   return out
 end
 
-local function chest_fed(surface, force, area)
-  local out = {}
-  local f = { force = force, type = "inserter" }
-  if area then f.area = area end
-  for _, i in ipairs(surface.find_entities_filtered(f)) do
+-- One inserter: a machine it feeds out of a chest, added to `out`.
+local function chest_fed(out, i)
     local pt, dt = nil, nil
     pcall(function() pt, dt = i.pickup_target, i.drop_target end)
     if pt and dt and (pt.type == "container" or pt.type == "logistic-container")
@@ -105,48 +103,59 @@ local function chest_fed(surface, force, area)
       out[#out + 1] = { name = dt.name, x = dt.position.x, y = dt.position.y, recipe = r and r.name,
         chest = pt.name, cx = pt.position.x, cy = pt.position.y }
     end
-  end
-  return out
 end
 
-function M.factory_overview(params)
-  local c = companion.require_companion()
+local CRAFTER_SET = {}
+for _, t in ipairs(CRAFTERS) do CRAFTER_SET[t] = true end
+local GENERATORS = { generator = true, reactor = true, boiler = true, ["solar-panel"] = true, accumulator = true,
+  ["burner-generator"] = true }
+
+function M.factory_overview(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local gap = math.max(2, math.min(tonumber(params.gap) or 7, 30))
 
-  local crafters, drills, dead, unpowered = {}, {}, {}, {}
-  for _, e in ipairs(surface.find_entities_filtered({ force = force, type = CRAFTERS })) do
-    local r = recipe_of(e)
-    crafters[#crafters + 1] = { x = e.position.x, y = e.position.y, what = r and r.name or e.name, status = status_name(e) }
-  end
-  for _, e in ipairs(surface.find_entities_filtered({ force = force, type = "mining-drill" })) do
-    local res = nil
-    pcall(function() if e.mining_target then res = e.mining_target.name end end)
-    local st = status_name(e)
-    drills[#drills + 1] = { x = e.position.x, y = e.position.y, what = res or "nothing", status = st }
-    if st == "no_minable_resources" then dead[#dead + 1] = { name = e.name, x = e.position.x, y = e.position.y } end
-  end
-  local no_power = 0
-  for _, e in ipairs(surface.find_entities_filtered({ force = force })) do
+  local acc = job:state("acc", function()
+    return { crafters = {}, drills = {}, dead = {}, unpowered = {}, no_power = 0, gens = {}, chest_fed = {} }
+  end)
+  local NO_POWER = defines.entity_status.no_power
+  job:sweep("own", { surface = surface, filter = { force = force }, cost = 4, visit = function(e, p)
+    local t = e.type
+    if CRAFTER_SET[t] then
+      job:spend(6)
+      local r = recipe_of(e)
+      acc.crafters[#acc.crafters + 1] = { x = p.x, y = p.y, what = r and r.name or e.name, status = status_name(e) }
+    elseif t == "mining-drill" then
+      job:spend(6)
+      local res = nil
+      pcall(function() if e.mining_target then res = e.mining_target.name end end)
+      local st = status_name(e)
+      acc.drills[#acc.drills + 1] = { x = p.x, y = p.y, what = res or "nothing", status = st }
+      if st == "no_minable_resources" then acc.dead[#acc.dead + 1] = { name = e.name, x = p.x, y = p.y } end
+    elseif t == "inserter" then
+      job:spend(6)
+      chest_fed(acc.chest_fed, e)
+    elseif GENERATORS[t] then
+      acc.gens[e.name] = (acc.gens[e.name] or 0) + 1
+    end
     local st = nil
     pcall(function() st = e.status end)
-    if st == defines.entity_status.no_power then
-      no_power = no_power + 1
-      if #unpowered < 15 then unpowered[#unpowered + 1] = { name = e.name, x = e.position.x, y = e.position.y } end
+    if st == NO_POWER then
+      acc.no_power = acc.no_power + 1
+      if #acc.unpowered < 15 then acc.unpowered[#acc.unpowered + 1] = { name = e.name, x = p.x, y = p.y } end
     end
-  end
-  local gens = {}
-  for _, e in ipairs(surface.find_entities_filtered({ force = force, type = { "generator", "reactor", "boiler", "solar-panel", "accumulator", "burner-generator" } })) do
-    gens[e.name] = (gens[e.name] or 0) + 1
-  end
+  end })
+  local blocks = job:once("blocks", 3 * #acc.crafters, function() return clusters(acc.crafters, gap) end)
+  local mining = job:once("mining", 4 * #acc.drills, function() return clusters(acc.drills, 12) end)
   return {
     gap = gap,
-    blocks = clusters(crafters, gap),
-    mining = clusters(drills, 12),
-    chest_fed = chest_fed(surface, force, nil),
-    dead_drills = dead,
-    no_power = no_power, unpowered = unpowered,
-    generators = gens,
+    blocks = blocks,
+    mining = mining,
+    chest_fed = acc.chest_fed,
+    dead_drills = acc.dead,
+    no_power = acc.no_power, unpowered = acc.unpowered,
+    generators = acc.gens,
   }
 end
 
@@ -164,8 +173,9 @@ local function amount(p)
   return a * (p.probability or 1)
 end
 
-function M.area_report(params)
-  local c = companion.require_companion()
+function M.area_report(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local x1, y1, x2, y2 = tonumber(params.x1), tonumber(params.y1), tonumber(params.x2), tonumber(params.y2)
   if not (x1 and y1 and x2 and y2) then error("area_report needs x1, y1, x2, y2") end
@@ -174,13 +184,15 @@ function M.area_report(params)
   if (x2 - x1) > 300 or (y2 - y1) > 300 then error("area too large (max 300 x 300 tiles)") end
   local area = { { x1, y1 }, { x2, y2 } }
 
-  local by = {}
-  local flows = {}
+  local acc = job:state("acc", function() return { by = {}, flows = {}, crossings = {}, chest_fed = {} } end)
+  local by, flows = acc.by, acc.flows
+  local box = { x1, y1, x2, y2 }
   local function flow(name, v)
     flows[name] = flows[name] or { made = 0, used = 0 }
     if v > 0 then flows[name].made = flows[name].made + v else flows[name].used = flows[name].used - v end
   end
-  for _, e in ipairs(surface.find_entities_filtered({ force = force, area = area, type = { "assembling-machine", "furnace", "rocket-silo" } })) do
+  job:sweep("crafters", { surface = surface, box = box, cost = 25,
+    filter = { force = force, type = { "assembling-machine", "furnace", "rocket-silo" } }, visit = function(e)
     local r = recipe_of(e)
     local key = (r and r.name or "no recipe") .. " @ " .. e.name
     local g = by[key]
@@ -194,8 +206,9 @@ function M.area_report(params)
       for _, p in pairs(r.products) do flow(p.name, cpm * amount(p)) end
       for _, i in pairs(r.ingredients) do flow(i.name, -cpm * i.amount) end
     end
-  end
-  for _, e in ipairs(surface.find_entities_filtered({ force = force, area = area, type = "mining-drill" })) do
+  end })
+  job:sweep("drills", { surface = surface, box = box, cost = 25, filter = { force = force, type = "mining-drill" },
+    visit = function(e)
     local res, mpm = nil, 0
     pcall(function()
       if e.mining_target then
@@ -216,21 +229,31 @@ function M.area_report(params)
         for _, p in pairs(e.mining_target.prototype.mineable_properties.products) do flow(p.name, mpm * amount(p)) end
       end)
     end
-  end
-  local labs = surface.count_entities_filtered({ force = force, area = area, type = "lab" })
-  local ghosts = surface.count_entities_filtered({ force = force, area = area, type = "entity-ghost" })
-  local to_remove = 0
-  pcall(function() to_remove = surface.count_entities_filtered({ area = area, to_be_deconstructed = true }) end)
+  end })
+  -- counting is cheap: the game does it without handing anything to Lua
+  local count_us = 100 + (x2 - x1) * (y2 - y1) / 30
+  local labs = job:once("labs", count_us, function()
+    return surface.count_entities_filtered({ force = force, area = area, type = "lab" })
+  end)
+  local ghosts = job:once("ghosts", count_us, function()
+    return surface.count_entities_filtered({ force = force, area = area, type = "entity-ghost" })
+  end)
+  local to_remove = job:once("to_remove", count_us, function()
+    local n = 0
+    pcall(function() n = surface.count_entities_filtered({ area = area, to_be_deconstructed = true }) end)
+    return n
+  end)
 
   -- belts crossing the border: a belt inside whose front tile is outside
   -- (leaves) or whose back tile is outside and holds a belt facing in (enters)
   local DX = { [0] = 0, [4] = 1, [8] = 0, [12] = -1 }
   local DY = { [0] = -1, [4] = 0, [8] = 1, [12] = 0 }
   local function inside(x, y) return x >= x1 and x <= x2 and y >= y1 and y <= y2 end
-  local crossings = {}
-  for _, b in ipairs(surface.find_entities_filtered({ force = force, area = area, type = { "transport-belt", "underground-belt" } })) do
+  local crossings = acc.crossings
+  job:sweep("belts", { surface = surface, box = box, cost = 4,
+    filter = { force = force, type = { "transport-belt", "underground-belt" } }, visit = function(b, p)
     local d = b.direction
-    local px, py = b.position.x, b.position.y
+    local px, py = p.x, p.y
     local fx, fy = px + (DX[d] or 0), py + (DY[d] or 0)
     local bx, by_ = px - (DX[d] or 0), py - (DY[d] or 0)
     local kind = nil
@@ -259,7 +282,9 @@ function M.area_report(params)
         crossings[#crossings + 1] = { kind = kind, x = px, y = py, dir = d, items = items }
       end
     end
-  end
+  end })
+  job:sweep("inserters", { surface = surface, box = box, cost = 8, filter = { force = force, type = "inserter" },
+    visit = function(e) chest_fed(acc.chest_fed, e) end })
 
   local groups = {}
   for _, g in pairs(by) do groups[#groups + 1] = g end
@@ -268,7 +293,7 @@ function M.area_report(params)
   for name, f in pairs(flows) do fl[#fl + 1] = { item = name, made = f.made, used = f.used } end
   table.sort(fl, function(a, b) return math.abs(a.made - a.used) > math.abs(b.made - b.used) end)
   return { x1 = x1, y1 = y1, x2 = x2, y2 = y2, groups = groups, flows = fl, labs = labs, ghosts = ghosts, to_remove = to_remove,
-    crossings = crossings, chest_fed = chest_fed(surface, force, area) }
+    crossings = crossings, chest_fed = acc.chest_fed }
 end
 
 return M

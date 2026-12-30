@@ -13,6 +13,7 @@
 -- networks) and adds a timeline, oldest first, so an outage shows when it
 -- started.
 local companion = require("scripts.companion")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -38,19 +39,21 @@ local function window_total(stats, name, category, precision)
 end
 
 local function collect(stats, kind, precision, minutes, wanted, out)
+  -- each read of these builds the whole table: once, not once per name
+  local input_counts, output_counts = stats.input_counts, stats.output_counts
   local names = {}
   if wanted then
     for _, n in ipairs(wanted) do names[#names + 1] = n end
   else
     local seen = {}
-    for n in pairs(stats.input_counts) do if not seen[n] then seen[n] = true; names[#names + 1] = n end end
-    for n in pairs(stats.output_counts) do if not seen[n] then seen[n] = true; names[#names + 1] = n end end
+    for n in pairs(input_counts) do if not seen[n] then seen[n] = true; names[#names + 1] = n end end
+    for n in pairs(output_counts) do if not seen[n] then seen[n] = true; names[#names + 1] = n end end
   end
   for _, name in ipairs(names) do
     local produced = window_total(stats, name, "input", precision)
     local consumed = window_total(stats, name, "output", precision)
-    local total_p = stats.input_counts[name] or 0
-    local total_c = stats.output_counts[name] or 0
+    local total_p = input_counts[name] or 0
+    local total_c = output_counts[name] or 0
     if wanted or produced > 0 or consumed > 0 or total_p > 0 or total_c > 0 then
       out[#out + 1] = {
         name = name,
@@ -79,7 +82,7 @@ end
 local SAMPLES = 300 -- samples per precision window (index 1 = newest)
 local function kw(j_per_tick) return math.floor(j_per_tick * 60 / 1000 + 0.5) end
 
-local function electric(c, wname, w, precision, params)
+local function electric(c, wname, w, precision, params, job)
   local wanted
   if type(params.names) == "table" and #params.names > 0 then
     wanted = {}
@@ -89,17 +92,21 @@ local function electric(c, wname, w, precision, params)
     end
   end
   local buckets = math.floor(math.max(1, math.min(tonumber(params.buckets) or 10, 30)))
-  local nets, order = {}, {}
-  for _, p in ipairs(c.surface.find_entities_filtered({ force = c.force, type = "electric-pole" })) do
+  local acc = job:state("acc", function() return { nets = {}, order = {}, per = {}, tl = {} } end)
+  local nets, order = acc.nets, acc.order
+  job:sweep("poles", { surface = c.surface, filter = { force = c.force, type = "electric-pole" }, cost = 6, visit = function(p)
     local ok, id = pcall(function() return p.electric_network_id end)
     if ok and id and not nets[id] then
       nets[id] = p
       order[#order + 1] = id
     end
-  end
+  end })
+  local per = acc.per -- name -> { produced = J/tick, consumed = J/tick }
+  local tl = acc.tl
+  -- what to read: every {network, name, category, field}
+  local reads = job:once("reads", 100 + 20 * #order, function()
+  local reads = {}
   table.sort(order)
-  local per = {} -- name -> { produced = J/tick, consumed = J/tick }
-  local tl = {}
   for b = 1, buckets do tl[b] = { produced = 0, consumed = 0, n = 0 } end
   for b = 1, buckets do
     local n = 0
@@ -108,9 +115,24 @@ local function electric(c, wname, w, precision, params)
     end
     tl[b].n = n
   end
-  local function read(st, counts, category, field)
-    for name in pairs(counts) do
-      if not wanted or wanted[name] then
+  for _, id in ipairs(order) do
+    local ok, st = pcall(function() return nets[id].electric_network_statistics end)
+    if ok and st then
+      -- input = energy drawn by consumers, output = energy made by producers
+      for name in pairs(st.input_counts or {}) do
+        if not wanted or wanted[name] then reads[#reads + 1] = { id, name, "input", "consumed" } end
+      end
+      for name in pairs(st.output_counts or {}) do
+        if not wanted or wanted[name] then reads[#reads + 1] = { id, name, "output", "produced" } end
+      end
+    end
+  end
+  return reads
+  end)
+  job:range("read", 1, #reads, 400, function(k)
+    local name, category, field = reads[k][2], reads[k][3], reads[k][4]
+    local ok, st = pcall(function() return nets[reads[k][1]].electric_network_statistics end)
+    if ok and st then
         local row = per[name] or { produced = 0, consumed = 0 }
         per[name] = row
         local total = 0
@@ -127,17 +149,8 @@ local function electric(c, wname, w, precision, params)
           local b = math.floor((SAMPLES - i) * buckets / SAMPLES) + 1
           tl[b][field] = tl[b][field] + (v or 0)
         end
-      end
     end
-  end
-  for _, id in ipairs(order) do
-    local ok, st = pcall(function() return nets[id].electric_network_statistics end)
-    if ok and st then
-      -- input = energy drawn by consumers, output = energy made by producers
-      read(st, st.input_counts or {}, "input", "consumed")
-      read(st, st.output_counts or {}, "output", "produced")
-    end
-  end
+  end)
   local rows, tot_p, tot_c = {}, 0, 0
   for name, v in pairs(per) do
     tot_p, tot_c = tot_p + v.produced, tot_c + v.consumed
@@ -174,14 +187,15 @@ local function electric(c, wname, w, precision, params)
   }
 end
 
-function M.production_stats(params)
-  local c = companion.require_companion()
+function M.production_stats(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local wname = params.window or "1m"
   local w = WINDOWS[wname]
   if not w then error("window must be one of 5s, 1m, 10m, 1h, 10h, 50h, 250h, 1000h") end
   local precision = defines.flow_precision_index[w.index]
   local kind = params.kind or "both"
-  if kind == "electric" then return electric(c, wname, w, precision, params) end
+  if kind == "electric" then return electric(c, wname, w, precision, params, job) end
   if kind ~= "both" and kind ~= "item" and kind ~= "fluid" then
     error("kind must be one of both, item, fluid, electric")
   end
@@ -200,12 +214,12 @@ function M.production_stats(params)
     end
   end
 
-  local rows = {}
+  local rows = job:state("rows")
   if kind == "both" or kind == "item" then
-    collect(c.force.get_item_production_statistics(c.surface), "item", precision, w.minutes, wanted_items, rows)
+    job:once("items", 1500, function() collect(c.force.get_item_production_statistics(c.surface), "item", precision, w.minutes, wanted_items, rows) end)
   end
   if kind == "both" or kind == "fluid" then
-    collect(c.force.get_fluid_production_statistics(c.surface), "fluid", precision, w.minutes, wanted_fluids, rows)
+    job:once("fluids", 300, function() collect(c.force.get_fluid_production_statistics(c.surface), "fluid", precision, w.minutes, wanted_fluids, rows) end)
   end
 
   table.sort(rows, function(a, b)

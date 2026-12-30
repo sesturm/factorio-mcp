@@ -12,6 +12,8 @@
 -- Pipes: state = (tile, d) where d is the direction we arrived from (only
 -- matters for pipe-to-ground). Pipes connect on all four sides; a pipe-to-ground
 -- has one normal connection and one underground connection.
+local slices = require("scripts.slices")
+
 local M = {}
 
 M.DX = { [0] = 0, 1, 0, -1 }
@@ -103,8 +105,9 @@ M.same_axis_ug = same_axis_ug
 -- A same-named foreign underground anywhere on the line near the span would
 -- pair with (or steal) one of our ends: reject conservatively. Undergrounds on
 -- the crossing axis never pair with ours (a crossing bus is fine).
-local function ug_conflict(g, a, b, d, name, maxd)
+local function ug_conflict(g, a, b, d, name, maxd, job)
   if not g.ug then return false end
+  job:spend(3 + maxd * 0.4)
   local lo = -maxd
   local x, y = a % g.W, math.floor(a / g.W)
   local dist = 0
@@ -137,7 +140,14 @@ end
 --   max_expansions, weight,
 --   banned = {[state]=true},                 -- states excluded (validator feedback)
 -- }
-function M.search(g, opts)
+-- job, key: a sliced job and the name this search's state is kept under; the
+-- search then goes on over as many ticks as it needs. Without: in one go.
+function M.search(g, opts, job, key)
+  job = slices.job(job)
+  local st = job:state(key or "search", function()
+    return { belt_refused = {}, feed_refused = {}, into_refused = {}, fluid_refused = {}, ug_refused = 0,
+      gscore = {}, parent = {}, move = {}, closed = {}, open = heap_new(), expansions = 0 }
+  end)
   local cost = opts.cost or {}
   local c_step, c_turn = cost.step or 1, cost.turn or 0.5
   -- an underground pair costs its span plus a surcharge, so plain belts/pipes
@@ -153,8 +163,7 @@ function M.search(g, opts)
   local allow_touch = opts.allow_touch == true -- belts may pass inserter pickup/drop and drill drop tiles
   local feed_ok = opts.feed_ok or {}
   -- why tiles were refused (for the "no route" explanation)
-  local belt_refused, feed_refused, into_refused = {}, {}, {}
-  local ug_refused = 0
+  local belt_refused, feed_refused, into_refused = st.belt_refused, st.feed_refused, st.into_refused
   local is_belt = opts.kind ~= "pipe"
 
   -- heuristic target: centroid-free — take the nearest goal tile by Manhattan
@@ -191,7 +200,7 @@ function M.search(g, opts)
   -- May our pipe on tile i connect to the k-th foreign connection pointing at
   -- it? Only an endpoint's own connection, or one holding the route's fluid.
   local route_fluid = opts.fluid
-  local fluid_refused = {}
+  local fluid_refused = st.fluid_refused
   local function joinable(i, k, s)
     if ep_src[s] then return true end
     local fl = g.fluid_src_fluid and g.fluid_src_fluid[i]
@@ -242,9 +251,8 @@ function M.search(g, opts)
   -- arrival must not block a plain-pipe arrival at the same tile.
   local N4 = g.W * g.H * 4
   local function tile_of(st) return math.floor((st % N4) / 4) end
-  local gscore, parent, move = {}, {}, {}
-  local open = heap_new()
-  for _, s in ipairs(opts.starts) do
+  local gscore, parent, move, open, closed = st.gscore, st.parent, st.move, st.open, st.closed
+  for _, s in ipairs(st.started and {} or opts.starts) do
     local dirs = s.dirs or { 0, 1, 2, 3 }
     for _, d in ipairs(dirs) do
       local ok = is_belt and belt_ok(s.tile, d) or (not is_belt and pipe_ok(s.tile))
@@ -261,8 +269,7 @@ function M.search(g, opts)
     end
   end
 
-  local closed = {}
-  local expansions = 0
+  st.started = true
   local function relax(from, to, c, mv)
     if banned[to] or closed[to] then return end
     local ng = gscore[from] + c
@@ -274,14 +281,15 @@ function M.search(g, opts)
     end
   end
 
-  local found
-  while true do
-    local st = heap_pop(open)
-    if not st then break end
-    if not closed[st] then
-      closed[st] = true
-      local i, d = tile_of(st), st % 4
-      local from_ptg = st >= N4
+  local found = st.found
+  while not st.done do
+    if st.expansions % 4 == 0 then job:check() end
+    local at = heap_pop(open)
+    if not at then break end
+    if not closed[at] then
+      closed[at] = true
+      local i, d = tile_of(at), at % 4
+      local from_ptg = at >= N4
       local goal_ok = opts.goal_tiles[i] and not from_ptg -- a pipe route never ends on an exit
       if goal_ok and opts.goal_dirs and opts.goal_dirs[i] then
         goal_ok = opts.goal_dirs[i][d]
@@ -290,16 +298,17 @@ function M.search(g, opts)
         local o = neighbour(g, i, d)
         if o and g.belt[o] then goal_ok = false; into_refused[o] = true end
       end
-      if goal_ok then found = st break end
-      expansions = expansions + 1
-      if expansions > max_exp then break end
+      if goal_ok then found = at break end
+      st.expansions = st.expansions + 1
+      job:spend(20)
+      if st.expansions > max_exp then break end
 
       if is_belt then
         local n = neighbour(g, i, d)
         if n then
           for _, d2 in ipairs({ d, (d + 1) % 4, (d + 3) % 4 }) do
             if belt_ok(n, d2) then
-              relax(st, n * 4 + d2, c_step + (d2 ~= d and c_turn or 0) + extra(n), 0)
+              relax(at, n * 4 + d2, c_step + (d2 ~= d and c_turn or 0) + extra(n), 0)
             end
           end
           if opts.allow_ug and belt_ok(n, d) then
@@ -307,10 +316,10 @@ function M.search(g, opts)
               local m = step_to(g, n, d, k)
               if not m then break end
               if belt_ok(m, d) then
-                if ug_conflict(g, n, m, d, opts.ug_name, opts.ug_max or 5) then
-                  ug_refused = ug_refused + 1
+                if ug_conflict(g, n, m, d, opts.ug_name, opts.ug_max or 5, job) then
+                  st.ug_refused = st.ug_refused + 1
                 else
-                  relax(st, m * 4 + d, k * c_step + c_ug + extra(n) + extra(m), k)
+                  relax(at, m * 4 + d, k * c_step + c_ug + extra(n) + extra(m), k)
                 end
               end
             end
@@ -321,13 +330,13 @@ function M.search(g, opts)
         for d2 = 0, 3 do
           local n = (not from_ptg or d2 == d) and neighbour(g, i, d2) or nil
           if n then
-            if pipe_ok(n) then relax(st, n * 4 + d2, c_step + extra(n), 0) end
+            if pipe_ok(n) then relax(at, n * 4 + d2, c_step + extra(n), 0) end
             if opts.allow_ug and ptg_ok(n, M.opposite(d2)) then
               for k = 2, opts.ug_max or 10 do
                 local m = step_to(g, n, d2, k)
                 if not m then break end
-                if ptg_ok(m, d2) and not ug_conflict(g, n, m, d2, opts.ug_name, opts.ug_max or 10) then
-                  relax(st, N4 + m * 4 + d2, k * c_step + c_ug + extra(n) + extra(m), k)
+                if ptg_ok(m, d2) and not ug_conflict(g, n, m, d2, opts.ug_name, opts.ug_max or 10, job) then
+                  relax(at, N4 + m * 4 + d2, k * c_step + c_ug + extra(n) + extra(m), k)
                 end
               end
             end
@@ -337,6 +346,8 @@ function M.search(g, opts)
     end
   end
 
+  st.found, st.done = found, true
+  local expansions, ug_refused = st.expansions, st.ug_refused
   if not found then
     return nil, { expansions = expansions, exhausted = expansions > max_exp, fluid_refused = fluid_refused,
       belt_refused = belt_refused, feed_refused = feed_refused, into_refused = into_refused, ug_refused = ug_refused }
@@ -344,10 +355,10 @@ function M.search(g, opts)
 
   -- reconstruct: list of {tile, d, move}
   local rev = {}
-  local st = found
-  while st ~= -1 do
-    rev[#rev + 1] = st
-    st = parent[st]
+  local at = found
+  while at ~= -1 do
+    rev[#rev + 1] = at
+    at = parent[at]
   end
   local path = {}
   for k = #rev, 1, -1 do

@@ -27,11 +27,19 @@ local function surface_of()
   return companion.require_companion().surface
 end
 
+-- The force's train stops on a surface. The train manager keeps that list; a
+-- search by type reads every entity of the surface (15 ms on a large base).
+function M.stops(surface, force)
+  local ok, list = pcall(function() return game.train_manager.get_train_stops({ surface = surface, force = force }) end)
+  if ok and type(list) == "table" then return list end
+  return surface.find_entities_filtered({ type = "train-stop", force = force })
+end
+
 -- Stations the force knows about (explored/charted chunks only).
 local function station_names(surface)
   local names, seen = {}, {}
   local c = companion.require_companion()
-  for _, stop in ipairs(vision.filter_known(surface.find_entities_filtered({ type = "train-stop", force = c.force }),
+  for _, stop in ipairs(vision.filter_known(M.stops(surface, c.force),
     surface, c.force)) do
     if stop.valid and not seen[stop.backer_name] then
       seen[stop.backer_name] = true

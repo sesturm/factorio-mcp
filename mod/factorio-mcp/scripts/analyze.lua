@@ -5,6 +5,7 @@ local companion = require("scripts.companion")
 local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local perceive = require("scripts.perceive")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -91,9 +92,10 @@ local function missing_ingredients(e)
   return result
 end
 
-function M.analyze_factory(params)
+function M.analyze_factory(params, job)
+  job = slices.job(job)
   local radius = math.max(1, math.min(tonumber(params.radius) or DEFAULT_RADIUS, MAX_RADIUS))
-  local c = companion.require_companion()
+  local c = job:view(companion.require_companion())
   local origin, surface, force = c.position, c.surface, c.force
 
   local status_names = {}
@@ -101,19 +103,17 @@ function M.analyze_factory(params)
     status_names[value] = name
   end
 
-  local groups = {}
-  local others = {}
-  local working, checked = 0, 0
-  for _, e in ipairs(vision.filter_known(surface.find_entities_filtered({
-    position = origin, radius = radius, force = force,
-  }), surface, force)) do
-    if e.valid and e.type ~= "character" then
+  local acc = job:state("acc", function() return { groups = {}, others = {}, working = 0, checked = 0 } end)
+  local groups, others = acc.groups, acc.others
+  job:sweep("own", slices.circle(origin, radius, { surface = surface, filter = { force = force },
+    chunk_ok = vision.known_fn(surface, force), cost = 4, visit = function(e, p)
+    if e.type ~= "character" then
       local ok, st = pcall(function() return e.status end)
       if ok and st ~= nil then
-        checked = checked + 1
+        acc.checked = acc.checked + 1
         local sname = status_names[st] or tostring(st)
         if WORKING[sname] then
-          working = working + 1
+          acc.working = acc.working + 1
         elseif not PROBLEM_STATUSES[sname] then
           local okey = e.name .. "|" .. sname
           others[okey] = (others[okey] or 0) + 1
@@ -125,22 +125,24 @@ function M.analyze_factory(params)
               name = e.name,
               problem = sname,
               count = 0,
-              _d = math.huge,
+              _d = 1e18,
               _sample_entity = nil,
             }
             groups[key] = g
           end
           g.count = g.count + 1
-          local d = dist_sq(e.position, origin)
+          local d = dist_sq(p, origin)
           if d < g._d then
             g._d = d
-            g.sample = { x = round_half(e.position.x), y = round_half(e.position.y) }
+            g.sample = { x = round_half(p.x), y = round_half(p.y) }
             g._sample_entity = e
           end
         end
       end
     end
-  end
+  end }))
+  -- before the groups are tidied up below, so a pause here changes nothing
+  local power = perceive.power_summary(surface, force, origin, radius, nil, job)
 
   local problems = {}
   for _, g in pairs(groups) do
@@ -171,15 +173,14 @@ function M.analyze_factory(params)
   table.sort(other_list, function(a, b) return a.count > b.count end)
   local out = {
     radius = radius,
-    machines_checked = checked,
-    working = working,
+    machines_checked = acc.checked,
+    working = acc.working,
     with_problems = problem_count,
     in_other_states = other_count,
   }
   if #problems > 0 then out.problems = problems end
   if #other_list > 0 then out.other_states = other_list end
 
-  local power = perceive.power_summary(surface, force, origin, radius, nil)
   if power then out.power = power end
 
   return out

@@ -10,7 +10,7 @@ import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
 from factorio_mcp import tools as T
-from factorio_mcp.bridge import Bridge
+from factorio_mcp.bridge import SCAN_METHODS, Bridge
 from test_research_tools import FakeApp, FakeGame, FakeRcon, env
 
 
@@ -32,6 +32,7 @@ def sent(rcon) -> tuple[str, dict]:
     p = json.loads(raw.replace('\\"', '"'))
     p.pop("companion", None)
     p.pop("session", None)
+    assert p.pop("async", False) == (method in SCAN_METHODS)  # long queries may be answered over several ticks
     return method, p  # with "pending" when the request carried a note (#62): reads never do
 
 

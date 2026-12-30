@@ -6,6 +6,7 @@ local companion = require("scripts.companion")
 local compat = require("scripts.compat")
 local vision = require("scripts.vision")
 local placement = require("scripts.placement")
+local slices = require("scripts.slices")
 
 local M = {}
 
@@ -65,10 +66,29 @@ local function tile_is_water(tile)
   return false
 end
 
-local function is_water_at(surface, x, y)
-  local ok, tile = pcall(surface.get_tile, x, y)
-  if not ok or not tile then return false end
-  return tile_is_water(tile)
+-- The water tiles in [x1, x2) x [y1, y2), as {x, y} tile coordinates.
+local function water_tiles(surface, x1, y1, x2, y2)
+  local out = {}
+  local ok, found = pcall(surface.find_tiles_filtered, { area = { { x1, y1 }, { x2, y2 } }, collision_mask = "water_tile" })
+  if ok then
+    for i, t in ipairs(found) do out[i] = t.position end
+    return out
+  end
+  -- the layer has another name in this version: tile by tile
+  for y = y1, y2 - 1 do
+    for x = x1, x2 - 1 do
+      local got, tile = pcall(surface.get_tile, x, y)
+      if got and tile and tile_is_water(tile) then out[#out + 1] = { x = x, y = y } end
+    end
+  end
+  return out
+end
+
+local function any_water(surface, x1, y1, x2, y2)
+  local ok, n = pcall(surface.count_tiles_filtered,
+    { area = { { x1, y1 }, { x2, y2 } }, collision_mask = "water_tile", limit = 1 })
+  if ok then return n > 0 end
+  return #water_tiles(surface, x1, y1, x2, y2) > 0
 end
 
 -- Normalize a Factorio Vector ({x=,y=} or {1,2}) to a plain {x, y} table.
@@ -98,14 +118,16 @@ local PRIORITY = {
   resource = 5, building = 6, enemy = 7, player = 8, companion = 9,
 }
 
-function M.scan_area(params)
+function M.scan_area(params, job)
+  job = slices.job(job)
   local c = companion.require_companion()
-  local surface = c.surface
+  local view = job:view(c)
+  local surface, force = view.surface, view.force
 
   local radius = math.floor(tonumber(params.radius) or SCAN_DEFAULT_RADIUS)
   radius = math.max(SCAN_MIN_RADIUS, math.min(radius, SCAN_MAX_RADIUS))
 
-  local center = c.position
+  local center = view.position
   if params.center ~= nil then
     center = require_position(params.center, "scan_area center must be {x, y}")
   end
@@ -116,7 +138,8 @@ function M.scan_area(params)
 
   -- Fixed symbols are pre-registered so dynamically assigned letters can
   -- never collide with them (T/R/E/P and lowercase c are reserved).
-  local legend = {
+  local acc = job:state("acc", function() return { arrows = {}, chars = {}, prio = {}, inserters = {}, drills = {}, grid = {} } end)
+  acc.legend = acc.legend or {
     ["?"] = "unexplored (fog of war)",
     ["."] = "buildable land",
     ["~"] = "water",
@@ -131,15 +154,16 @@ function M.scan_area(params)
     ["v"] = "your transport belt moving south (toward larger y)",
     ["<"] = "your transport belt moving west",
   }
+  local legend = acc.legend
   local BELT_ARROW = { [0] = "^", [4] = ">", [8] = "v", [12] = "<" }
   -- Arrow keys are only listed when a belt is on screen.
-  local arrows_used = {}
+  local arrows_used = acc.arrows
 
   -- Letters are remembered per force, so the same building/resource keeps its
   -- symbol across scans and is the same letter for every agent of the force
   -- (storage.scan_letters["force:<name>"][name]).
   storage.scan_letters = storage.scan_letters or {}
-  local fkey = "force:" .. c.force.name
+  local fkey = "force:" .. force.name
   local mine = storage.scan_letters[fkey] or {}
   storage.scan_letters[fkey] = mine
   local taken = {}
@@ -170,109 +194,104 @@ function M.scan_area(params)
 
   -- Terrain pass: unexplored / land / water. Unexplored tiles stay "?" —
   -- nothing paints over them (fog of war, see scripts/vision.lua).
-  local known_memo = {}
-  local function known_tile(x, y)
-    local k = math.floor(x / 32) .. "," .. math.floor(y / 32)
-    local v = known_memo[k]
-    if v == nil then
-      v = vision.is_known(surface, c.force, { x = x, y = y })
-      known_memo[k] = v
-    end
-    return v
-  end
+  local known = vision.known_fn(surface, force)
   local UNKNOWN = 1000
-  local chars, prio = {}, {}
-  for row = 1, size do
+  local chars, prio = acc.chars, acc.prio
+  local floor = math.floor
+  job:range("terrain", 1, size, 4 + size * 0.3, function(row)
     local crow, prow = {}, {}
     chars[row], prio[row] = crow, prow
+    local cy, cx, ok = floor((oy + row - 1) / 32), nil, nil
     for col = 1, size do
-      if not known_tile(ox + col - 1, oy + row - 1) then
-        crow[col], prow[col] = "?", UNKNOWN
-      elseif is_water_at(surface, ox + col - 1, oy + row - 1) then
-        crow[col], prow[col] = "~", PRIORITY.water
-      else
-        crow[col], prow[col] = ".", PRIORITY.land
-      end
+      local x = floor((ox + col - 1) / 32)
+      if x ~= cx then cx, ok = x, known(x, cy) end
+      if ok then crow[col], prow[col] = ".", PRIORITY.land else crow[col], prow[col] = "?", UNKNOWN end
     end
-  end
+  end)
+  -- Water, one query per chunk.
+  local cx1, cy1 = floor(ox / 32), floor(oy / 32)
+  local cw = floor((ox + size - 1) / 32) - cx1 + 1
+  local ch_n = cw * (floor((oy + size - 1) / 32) - cy1 + 1)
+  job:range("water", 1, ch_n, 60, function(k)
+    local cx, cy = cx1 + (k - 1) % cw, cy1 + floor((k - 1) / cw)
+    if not known(cx, cy) then return end
+    local x1, y1 = math.max(cx * 32, ox), math.max(cy * 32, oy)
+    local x2, y2 = math.min(cx * 32 + 32, ox + size), math.min(cy * 32 + 32, oy + size)
+    local tiles = water_tiles(surface, x1, y1, x2, y2)
+    job:spend(#tiles * 1.5)
+    for _, t in ipairs(tiles) do
+      local col, row = t.x - ox + 1, t.y - oy + 1
+      chars[row][col], prio[row][col] = "~", PRIORITY.water
+    end
+  end)
 
-  -- Entity pass: one scan over the whole box. Buildings paint every tile of
-  -- their footprint; everything else paints its center tile.
+  -- Entity pass: every entity of the box once. Buildings paint every tile of
+  -- their footprint; everything else paints its center tile. Entities of other
+  -- forces must be in view, except enemy bases (spawners, worms): those are on
+  -- the map wherever it is charted, as for a player.
   local enemy_force = game.forces.enemy
-  local in_box = surface.find_entities_filtered({ area = { { ox, oy }, { ox + size, oy + size } } })
-  local entities = vision.filter_perceivable(in_box, surface, c.force)
-  -- Enemy bases (spawners, worms) are on the map wherever it is charted, as
-  -- for a player; moving enemies still need to be in view.
-  do
-    local have = {}
-    for _, e in ipairs(entities) do have[e] = true end
-    local static = {}
-    for _, e in ipairs(in_box) do
-      if e.valid and e.force == enemy_force and (e.type == "unit-spawner" or e.type == "turret") then
-        static[#static + 1] = e
+  local seen_by = {}
+  local function paint(e, at)
+    local kind, eforce = e.type, e.force
+    if eforce and eforce ~= force and eforce.name ~= "neutral"
+      and not (eforce == enemy_force and (kind == "unit-spawner" or kind == "turret"))
+      and not vision.is_visible(surface, force, at, seen_by) then return end
+    local ours = eforce == force
+    if ours and kind == "inserter" and #acc.inserters < 40 then acc.inserters[#acc.inserters + 1] = e end
+    if ours and kind == "mining-drill" and #acc.drills < 40 then acc.drills[#acc.drills + 1] = e end
+    local ch, p
+    local footprint = false
+    if e == c then
+      ch, p = "@", PRIORITY.companion
+    elseif kind == "character" then
+      ch, p = "P", PRIORITY.player
+    elseif eforce == enemy_force then
+      ch, p = "E", PRIORITY.enemy
+    elseif ours and kind == "transport-belt" and BELT_ARROW[e.direction] then
+      ch, p = BELT_ARROW[e.direction], PRIORITY.building
+      arrows_used[ch] = true
+    elseif ours then
+      ch, p = letter_for(e.name, LOWER_LETTERS), PRIORITY.building
+      footprint = true
+    elseif kind == "resource" then
+      ch, p = letter_for(e.name, UPPER_LETTERS), PRIORITY.resource
+    elseif kind == "tree" then
+      ch, p = "T", PRIORITY.tree
+    elseif kind == "simple-entity" then
+      ch, p = "R", PRIORITY.rock
+    elseif kind == "cliff" then
+      ch, p = "c", PRIORITY.cliff
+    end
+    if not ch then return end
+    local x1, y1, x2, y2 = at.x, at.y, at.x, at.y
+    if footprint then
+      local bb = e.bounding_box
+      x1, y1 = bb.left_top.x + 0.01, bb.left_top.y + 0.01
+      x2, y2 = bb.right_bottom.x - 0.01, bb.right_bottom.y - 0.01
+    end
+    for ty = floor(y1), floor(y2) do
+      for tx = floor(x1), floor(x2) do
+        local col, row = tx - ox + 1, ty - oy + 1
+        if col >= 1 and col <= size and row >= 1 and row <= size and p > prio[row][col] then
+          chars[row][col], prio[row][col] = ch, p
+        end
       end
     end
-    for _, e in ipairs(vision.filter_known(static, surface, c.force)) do
-      if not have[e] then entities[#entities + 1] = e end
-    end
   end
-  for _, e in ipairs(entities) do
-    if e.valid then
-        local ch, p
-        local footprint = false
-        if e == c then
-          ch, p = "@", PRIORITY.companion
-        elseif e.type == "character" then
-          ch, p = "P", PRIORITY.player
-        elseif e.force == enemy_force then
-          ch, p = "E", PRIORITY.enemy
-        elseif e.force == c.force and e.type == "transport-belt" and BELT_ARROW[e.direction] then
-          ch, p = BELT_ARROW[e.direction], PRIORITY.building
-          arrows_used[ch] = true
-        elseif e.force == c.force then
-          ch, p = letter_for(e.name, LOWER_LETTERS), PRIORITY.building
-          footprint = true
-        elseif e.type == "resource" then
-          ch, p = letter_for(e.name, UPPER_LETTERS), PRIORITY.resource
-        elseif e.type == "tree" then
-          ch, p = "T", PRIORITY.tree
-        elseif e.type == "simple-entity" then
-          ch, p = "R", PRIORITY.rock
-        elseif e.type == "cliff" then
-          ch, p = "c", PRIORITY.cliff
-        end
-        if ch then
-          local x1, y1, x2, y2 = e.position.x, e.position.y, e.position.x, e.position.y
-          if footprint then
-            local bb = e.bounding_box
-            x1, y1 = bb.left_top.x + 0.01, bb.left_top.y + 0.01
-            x2, y2 = bb.right_bottom.x - 0.01, bb.right_bottom.y - 0.01
-          end
-          for ty = math.floor(y1), math.floor(y2) do
-            for tx = math.floor(x1), math.floor(x2) do
-              local col, row = tx - ox + 1, ty - oy + 1
-              if col >= 1 and col <= size and row >= 1 and row <= size and p > prio[row][col] then
-                chars[row][col], prio[row][col] = ch, p
-              end
-            end
-          end
-        end
-    end
-  end
+  job:sweep("entities", { surface = surface, box = { ox, oy, ox + size, oy + size }, filter = {}, chunk_ok = known,
+    cost = 8, visit = paint })
 
   -- Large scans: one character per scale x scale tiles, showing the most
   -- important known thing in the cell ("?" only if the whole cell is unknown).
   local scale = math.floor(tonumber(params.scale) or 0)
   if scale < 1 then scale = math.max(1, math.ceil(size / SCAN_MAX_COLUMNS)) end
   scale = math.min(scale, 8)
-  local grid = {}
+  local grid = acc.grid
   if scale == 1 then
-    for row = 1, size do
-      grid[row] = table.concat(chars[row])
-    end
+    job:range("grid", 1, size, 5, function(row) grid[row] = table.concat(chars[row]) end)
   else
     local cells = math.ceil(size / scale)
-    for R = 1, cells do
+    job:range("grid", 1, cells, 5 + size * scale * 0.05, function(R)
       local line = {}
       for C = 1, cells do
         local best, bp = "?", -1
@@ -285,10 +304,7 @@ function M.scan_area(params)
         line[C] = best
       end
       grid[R] = table.concat(line)
-    end
-  end
-  for ch in pairs(BELT_ARROW_SET) do
-    if not arrows_used[ch] then legend[ch] = nil end
+    end)
   end
 
   -- Inserters, with what is at each end: belt/inserter directions are the
@@ -297,16 +313,16 @@ function M.scan_area(params)
   -- hard way otherwise: an inserter's direction is the side it PICKS UP
   -- FROM (facing north it picks from the north tile and drops south) —
   -- verified against the game, but the opposite of what "facing" suggests.
-  local inserters = {}
+  local inserters = job:state("inserters")
   -- rails last: an inserter loading a wagon picks into the wagon, not the
   -- straight-rail under it
   local function thing_at(pos)
     local t = placement.first_off_rails(vision.filter_perceivable(
-      surface.find_entities_filtered({ position = pos, limit = 8 }), surface, c.force), standing)
+      surface.find_entities_filtered({ position = pos, limit = 8 }), surface, force), standing)
     return t and t.name or "nothing"
   end
-  for _, e in ipairs(entities) do
-    if e.valid and e.type == "inserter" and e.force == c.force and #inserters < 40 then
+  job:each("inserter_ends", 50, function() return acc.inserters end, function(e)
+    if e.valid then
       local ok = pcall(function()
         inserters[#inserters + 1] = {
           position = { x = e.position.x, y = e.position.y },
@@ -320,7 +336,7 @@ function M.scan_area(params)
       end)
       if not ok then end
     end
-  end
+  end)
 
   -- Mining drills, with the ONE tile each outputs onto (e.drop_position
   -- points into it — the middle tile of the facing side, next to the
@@ -330,9 +346,9 @@ function M.scan_area(params)
   -- states a planning agent must see, so those drills come first.
   local status_names = {}
   for name, value in pairs(defines.entity_status) do status_names[value] = name end
-  local drills, rest = {}, {}
-  for _, e in ipairs(entities) do
-    if e.valid and e.type == "mining-drill" and e.force == c.force and #drills + #rest < 40 then
+  local drills, rest = job:state("drills_first"), job:state("drills_rest")
+  job:each("drill_ends", 40, function() return acc.drills end, function(e)
+    if e.valid then
       local ok = pcall(function()
         local status
         local ok_s, st = pcall(function() return e.status end)
@@ -356,6 +372,10 @@ function M.scan_area(params)
       end)
       if not ok then end
     end
+  end)
+  -- from here on nothing yields
+  for ch in pairs(BELT_ARROW_SET) do
+    if not arrows_used[ch] then legend[ch] = nil end
   end
   for i = 1, #rest do drills[#drills + 1] = rest[i] end
 
@@ -437,35 +457,49 @@ local MAX_PLACEMENTS = 24
 -- a player's map too).
 local OVERVIEW_DEFAULT_RADIUS, OVERVIEW_MAX_RADIUS = 320, 640
 
-function M.map_overview(params)
-  local c = companion.require_companion()
+function M.map_overview(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
   local surface, force = c.surface, c.force
   local center = c.position
   if params.center ~= nil then center = require_position(params.center, "map_overview center must be {x, y}") end
   local r = math.max(32, math.min(tonumber(params.radius) or OVERVIEW_DEFAULT_RADIUS, OVERVIEW_MAX_RADIUS))
-  local chunks = vision.known_chunks(surface, force, center.x - r, center.y - r, center.x + r, center.y + r)
-
-  local names = {}
-  pcall(function()
-    for name, n in pairs(surface.get_resource_counts()) do
-      if n > 0 then names[#names + 1] = name end
-    end
+  local chunks = job:once("chunks", (r / 16) ^ 2, function()
+    return vision.known_chunks(surface, force, center.x - r, center.y - r, center.x + r, center.y + r)
   end)
-  table.sort(names)
 
   -- per category: chunk key -> count
-  local cats = {}
+  local cats = job:state("cats")
   local function add(cat, cx, cy, n)
     if n <= 0 then return end
     cats[cat] = cats[cat] or {}
     cats[cat][cx .. "," .. cy] = { cx = cx, cy = cy, n = n }
   end
-  for _, ch in ipairs(chunks) do
-    local cx, cy = ch[1], ch[2]
+  local names = job:state("names") -- the resources seen, in the order they were met
+  job:range("counts", 1, #chunks, 70, function(k)
+    local cx, cy = chunks[k][1], chunks[k][2]
     local area = { { cx * 32, cy * 32 }, { cx * 32 + 32, cy * 32 + 32 } }
     if surface.count_entities_filtered({ area = area, type = "resource", limit = 1 }) > 0 then
+      local left = surface.count_entities_filtered({ area = area, type = "resource" })
+      -- known names first; reading the entities is only needed for a new one
       for _, name in ipairs(names) do
-        add(name, cx, cy, surface.count_entities_filtered({ area = area, name = name }))
+        if left <= 0 then break end
+        local n = surface.count_entities_filtered({ area = area, name = name })
+        add(name, cx, cy, n)
+        left = left - n
+        job:spend(10)
+      end
+      if left > 0 then
+        local per = {}
+        local list = surface.find_entities_filtered({ area = area, type = "resource" })
+        job:spend(#list * 1.5)
+        for _, e in ipairs(list) do per[e.name] = (per[e.name] or 0) + 1 end
+        for name, n in pairs(per) do
+          if not (cats[name] and cats[name][cx .. "," .. cy]) then
+            names[#names + 1] = name
+            add(name, cx, cy, n)
+          end
+        end
       end
     end
     add("rocks", cx, cy, surface.count_entities_filtered({ area = area, type = "simple-entity" }))
@@ -474,11 +508,17 @@ function M.map_overview(params)
       add("water", cx, cy, surface.count_tiles_filtered({ area = area, collision_mask = "water_tile" }))
     end)
     add("enemy base", cx, cy, surface.count_entities_filtered({ area = area, force = "enemy", type = { "unit-spawner", "turret" } }))
-  end
+  end)
 
   -- group each category into 4-connected chunk components
-  local groups = {}
-  for cat, cells in pairs(cats) do
+  local groups = job:state("groups")
+  job:each("group", 50, function()
+    local list = {}
+    for cat in pairs(cats) do list[#list + 1] = cat end
+    table.sort(list)
+    return list
+  end, function(cat)
+    local cells = cats[cat]
     local seen = {}
     for k, cell in pairs(cells) do
       if not seen[k] then
@@ -495,6 +535,7 @@ function M.map_overview(params)
             end
           end
         end
+        job:spend(60 + 8 * #comp)
         local total, sx, sy = 0, 0, 0
         local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
         for _, cell in ipairs(comp) do
@@ -525,7 +566,7 @@ function M.map_overview(params)
         }
       end
     end
-  end
+  end)
   table.sort(groups, function(a, b) return a.distance < b.distance end)
   local out = {}
   for i = 1, math.min(#groups, 60) do out[i] = groups[i] end
@@ -557,39 +598,41 @@ end
 -- outputs onto and what stands there) and the entity standing at each
 -- point. Known ground only; points on unexplored ground report
 -- "unexplored".
-function M.layout_context(params)
-  local c = companion.require_companion()
-  local surface = c.surface
+function M.layout_context(params, job)
+  job = slices.job(job)
+  local c = job:view(companion.require_companion())
+  local surface, force = c.surface, c.force
   local a = params.area
-  local belts = {}
-  local drills = {}
+  local belts = job:state("belts")
+  local drills = job:state("drills")
   if type(a) == "table" and #a == 4 then
     local x1, y1 = math.min(a[1], a[3]), math.min(a[2], a[4])
     local x2, y2 = math.max(a[1], a[3]), math.max(a[2], a[4])
     x2, y2 = math.min(x2, x1 + 200), math.min(y2, y1 + 200)
-    local found = vision.filter_perceivable(surface.find_entities_filtered({
-      area = { { x1, y1 }, { x2, y2 } },
-      type = { "transport-belt", "underground-belt", "splitter" },
-    }), surface, c.force)
-    for _, e in ipairs(found) do
-      local b = { x = e.position.x, y = e.position.y, direction = e.direction, type = e.type, name = e.name }
-      if e.type == "underground-belt" then b.underground_type = e.belt_to_ground_type end
-      belts[#belts + 1] = b
-      if #belts >= 2000 then break end
+    local known, seen_by = vision.known_fn(surface, force), {}
+    local function perceivable(e, p)
+      local f = e.force
+      return f == nil or f == force or f.name == "neutral" or vision.is_visible(surface, force, p, seen_by)
     end
+    job:sweep("belt_scan", { surface = surface, box = { x1, y1, x2, y2 }, chunk_ok = known, cost = 7,
+      filter = { type = { "transport-belt", "underground-belt", "splitter" } }, visit = function(e, p)
+        if #belts >= 2000 or not perceivable(e, p) then return end
+        local b = { x = p.x, y = p.y, direction = e.direction, type = e.type, name = e.name }
+        if b.type == "underground-belt" then b.underground_type = e.belt_to_ground_type end
+        belts[#belts + 1] = b
+      end })
     -- Mining drills: a drill outputs onto ONE tile (its drop_position), so a
     -- build check needs the drill, that tile and what receives there.
     local status_names = {}
     for name, value in pairs(defines.entity_status) do status_names[value] = name end
-    local found_drills = vision.filter_perceivable(surface.find_entities_filtered({
-      area = { { x1, y1 }, { x2, y2 } }, type = "mining-drill",
-    }), surface, c.force)
-    for _, e in ipairs(found_drills) do
+    job:sweep("drill_scan", { surface = surface, box = { x1, y1, x2, y2 }, chunk_ok = known, cost = 40,
+      filter = { type = "mining-drill" }, visit = function(e, p)
+      if #drills >= 400 or not perceivable(e, p) then return end
       local ok = pcall(function()
         local status
         local ok_s, st = pcall(function() return e.status end)
         if ok_s and st ~= nil then status = status_names[st] or tostring(st) end
-        local into, into_type = what_at(surface, c.force, e.drop_position)
+        local into, into_type = what_at(surface, force, e.drop_position)
         drills[#drills + 1] = {
           x = e.position.x, y = e.position.y,
           name = e.name,
@@ -601,15 +644,15 @@ function M.layout_context(params)
         }
       end)
       if not ok then end
-      if #drills >= 400 then break end
-    end
+    end })
   end
-  local at = {}
-  for i, pt in ipairs(params.points or {}) do
-    if i > 400 then break end
+  local at = job:state("at")
+  local points = params.points or {}
+  job:range("points", 1, math.min(#points, 400), 25, function(i)
+    local pt = points[i]
     local pos = { x = tonumber(pt.x) or tonumber(pt[1]) or 0, y = tonumber(pt.y) or tonumber(pt[2]) or 0 }
-    at[i] = what_at(surface, c.force, pos)
-  end
+    at[i] = what_at(surface, force, pos)
+  end)
   return { belts = belts, drills = drills, at = at }
 end
 
@@ -660,9 +703,11 @@ local function ring_offsets(d)
   return offsets
 end
 
-function M.find_buildable_area(params)
+function M.find_buildable_area(params, job)
+  job = slices.job(job)
   local c = companion.require_companion()
-  local surface = c.surface
+  local view = job:view(c)
+  local surface = view.surface
 
   local width = math.floor(tonumber(params.width) or 0)
   local height = math.floor(tonumber(params.height) or 0)
@@ -678,64 +723,43 @@ function M.find_buildable_area(params)
   max_distance = math.max(0, math.min(max_distance, AREA_MAX_DISTANCE))
 
   -- Candidate rectangles are centered on `near`, then shifted in expanding
-  -- rings. Water is memoized per tile since neighboring candidates overlap.
+  -- rings.
   local base_x = math.floor(near.x) - math.floor(width / 2)
   local base_y = math.floor(near.y) - math.floor(height / 2)
 
-  local water_memo = {}
-  local function memo_water(x, y)
-    local key = x .. "," .. y
-    local v = water_memo[key]
-    if v == nil then
-      v = is_water_at(surface, x, y)
-      water_memo[key] = v
-    end
-    return v
-  end
-
-  local known_memo = {}
+  local known = vision.known_fn(surface, view.force)
   local function rect_known(tlx, tly)
     for cy = math.floor(tly / 32), math.floor((tly + height - 1) / 32) do
       for cx = math.floor(tlx / 32), math.floor((tlx + width - 1) / 32) do
-        local k = cx .. "," .. cy
-        local v = known_memo[k]
-        if v == nil then
-          v = vision.is_known(surface, c.force, { x = cx * 32, y = cy * 32 })
-          known_memo[k] = v
-        end
-        if not v then return false end
+        if not known(cx, cy) then return false end
       end
     end
     return true
   end
 
   -- Returns the tree count when the rect works, nil when it doesn't.
-  -- Only explored ground counts (fog of war).
+  -- Only explored ground counts (fog of war). Asks for the first thing in the
+  -- way instead of reading everything there.
   local function try_spot(tlx, tly)
+    job:spend(3)
     if not rect_known(tlx, tly) then return nil end
-    local trees = 0
-    local found = surface.find_entities_filtered({
-      area = { { tlx, tly }, { tlx + width, tly + height } },
-    })
-    for _, e in ipairs(found) do
-      if e.valid and e ~= c then
-        if e.type == "tree" then
-          trees = trees + 1
-        else
-          return nil
-        end
-      end
+    local area = { { tlx, tly }, { tlx + width, tly + height } }
+    job:spend(20)
+    for _, e in ipairs(surface.find_entities_filtered({ area = area, type = "tree", invert = true, limit = 2 })) do
+      if e ~= c then return nil end
     end
-    for ty = tly, tly + height - 1 do
-      for tx = tlx, tlx + width - 1 do
-        if memo_water(tx, ty) then return nil end
-      end
-    end
-    return trees
+    job:spend(20)
+    if any_water(surface, tlx, tly, tlx + width, tly + height) then return nil end
+    return surface.count_entities_filtered({ area = area, type = "tree" })
   end
 
-  for d = 0, max_distance, AREA_RING_STEP do
-    for _, off in ipairs(ring_offsets(d)) do
+  local st = job:state("rings", function() return { d = 0, i = 1 } end)
+  while st.d <= max_distance do
+    local offsets = ring_offsets(st.d)
+    while st.i <= #offsets do
+      if st.i % 8 == 0 then job:check() end
+      local off = offsets[st.i]
+      st.i = st.i + 1
       local tlx, tly = base_x + off[1], base_y + off[2]
       local trees = try_spot(tlx, tly)
       if trees then
@@ -746,6 +770,7 @@ function M.find_buildable_area(params)
         }
       end
     end
+    st.d, st.i = st.d + AREA_RING_STEP, 1
   end
 
   error(string.format(
